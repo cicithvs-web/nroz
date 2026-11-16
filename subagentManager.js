@@ -13,6 +13,7 @@ const { createChatCompletionWithRetry } = require("./bot/config");
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "run_command",
   "check_command_output",
+  "wait_command_output",
   "run_code",
   "file_read",
   "file_write",

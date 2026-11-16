@@ -151,6 +151,68 @@ test("file_edit multi-edit, fuzzy indentation match, dan workspace_undo", async 
     const undoWrite = await executeTool("workspace_undo", { steps: 1 }, ctx);
     assert.match(undoWrite, /^⏪/);
     assert.equal(fs.existsSync(path.join(ws, "app.js")), false);
+
+    // 5. Toleransi tanda petik (' vs ")
+    await executeTool("file_write", { path: "quote.js", content: 'const greeting = "Halo Dunia";' }, ctx);
+    const quoteRes = await executeTool(
+      "file_edit",
+      { path: "quote.js", target: "const greeting = 'Halo Dunia';", replacement: "const greeting = 'Hai Semesta';" },
+      ctx
+    );
+    assert.match(quoteRes, /^✅/);
+    assert.match(quoteRes, /toleransi tanda petik/);
+    assert.equal(fs.readFileSync(path.join(ws, "quote.js"), "utf-8"), "const greeting = 'Hai Semesta';");
+
+    // 6. Diagnostik cerdas saat target meleset (kemiripan baris & nomor baris)
+    const failRes = await executeTool(
+      "file_edit",
+      { path: "quote.js", target: "const greeting = 'Halo Dunia Lama';", replacement: "const greeting = 'New';" },
+      ctx
+    );
+    assert.match(failRes, /^❌/);
+    assert.match(failRes, /🔍 Kemiripan tertinggi/);
+    assert.match(failRes, /Hai Semesta/);
+    assert.match(failRes, /baris 1-1/);
+
+    // 7. Multi-edit pembatalan total saat salah satu edits gagal
+    const multiFail = await executeTool(
+      "file_edit",
+      {
+        path: "quote.js",
+        edits: [
+          { target: "const greeting = 'Hai Semesta';", replacement: "const greeting = 'Hello';" },
+          { target: "const nonExistent = true;", replacement: "const nonExistent = false;" }
+        ]
+      },
+      ctx
+    );
+    assert.match(multiFail, /^❌/);
+    assert.match(multiFail, /DIBATALKAN; isi file di disk TIDAK BERUBAH/);
+    assert.equal(fs.readFileSync(path.join(ws, "quote.js"), "utf-8"), "const greeting = 'Hai Semesta';");
+
+    // 8. file_read dengan nomor baris dan pagination (start_line, limit)
+    const longContent = Array.from({ length: 20 }, (_, idx) => `baris ${idx + 1}`).join("\n");
+    await executeTool("file_write", { path: "lines.txt", content: longContent }, ctx);
+    const readPage = await executeTool("file_read", { path: "lines.txt", start_line: 5, limit: 3 }, ctx);
+    assert.match(readPage, /baris 5-7 dari total 20 baris/);
+    assert.match(readPage, /5 \| baris 5/);
+    assert.match(readPage, /6 \| baris 6/);
+    assert.match(readPage, /7 \| baris 7/);
+
+    // 9. file_edit auto-stripping nomor baris jika model tidak sengaja menyalin nomor baris
+    const editWithLineNums = await executeTool(
+      "file_edit",
+      {
+        path: "lines.txt",
+        target: "  5 | baris 5\n  6 | baris 6",
+        replacement: "  5 | baris LIMA\n  6 | baris ENAM"
+      },
+      ctx
+    );
+    assert.match(editWithLineNums, /^✅/);
+    const readAfter = fs.readFileSync(path.join(ws, "lines.txt"), "utf-8");
+    assert.ok(readAfter.includes("baris LIMA\nbaris ENAM"));
+    assert.ok(!readAfter.includes("5 |"));
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
   }

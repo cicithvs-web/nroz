@@ -188,7 +188,8 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "file_read",
       description:
-        "Membaca isi file di workspace (/workspace/...). Maks 4000 karakter. " +
+        "Membaca isi file di workspace (/workspace/...) lengkap dengan nomor baris visual untuk acuan presisi file_edit. " +
+        "Mendukung pagination via 'start_line' dan 'limit' untuk membaca file panjang secara hemat token. " +
         "Path di luar /workspace ditolak, file sensitif (.env, private key) diblokir.",
       parameters: {
         type: "object",
@@ -196,6 +197,14 @@ const TOOL_DEFINITIONS = [
           path: {
             type: "string",
             description: "Path absolut atau relatif ke file yang akan dibaca",
+          },
+          start_line: {
+            type: "integer",
+            description: "Nomor baris awal pembacaan (1-based, default 1)",
+          },
+          limit: {
+            type: "integer",
+            description: "Jumlah baris maksimal yang dibaca (default 150 baris)",
           },
         },
         required: ["path"],
@@ -236,7 +245,7 @@ const TOOL_DEFINITIONS = [
       description:
         "Melakukan pengeditan bedah presisi (surgical replacement) pada file yang sudah ada di workspace (/workspace/...). " +
         "Mendukung pengeditan tunggal ('target' & 'replacement') maupun multi-edit sekaligus dalam satu panggilan ('edits': [{target, replacement}]). " +
-        "Dilengkapi toleransi indentasi otomatis (fuzzy-indent match) jika spasi tepi sedikit berbeda namun barisnya unik, serta otomatis menyimpan snapshot untuk 'workspace_undo'. " +
+        "Dilengkapi toleransi indentasi otomatis (fuzzy-indent), toleransi tanda petik otomatis (' vs \"), petunjuk diagnosa cerdas jika target tidak cocok, serta otomatis menyimpan snapshot untuk 'workspace_undo'. " +
         "SANGAT DIREKOMENDASIKAN daripada file_write untuk mengubah kode yang sudah ada.",
       parameters: {
         type: "object",
@@ -247,7 +256,7 @@ const TOOL_DEFINITIONS = [
           },
           target: {
             type: "string",
-            description: "Blok teks yang ingin diganti (untuk edit tunggal; opsional jika memakai 'edits')",
+            description: "Blok teks yang ingin diganti (wajib persis sesuai isi file; gunakan file_read terlebih dahulu jika belum memeriksa kodenya; opsional jika memakai 'edits')",
           },
           replacement: {
             type: "string",
@@ -255,7 +264,7 @@ const TOOL_DEFINITIONS = [
           },
           edits: {
             type: "array",
-            description: "Daftar beberapa blok pengeditan berurutan dalam satu file: [{ target, replacement }]",
+            description: "Daftar beberapa blok pengeditan berurutan dalam satu file: [{ target, replacement }]. Perhatian: semua target diperiksa berurutan; jika salah satu gagal, seluruh pengeditan dalam panggilan ini dibatalkan.",
             items: {
               type: "object",
               properties: {
