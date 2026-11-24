@@ -1,16 +1,19 @@
 /**
- * bot/text.js — Fungsi teks murni (tanpa Telegram) untuk format jawaban dan potongan pesan.
+ * bot/text.js — Fungsi teks murni (tanpa Telegram) untuk format jawaban, Rich Markdown, dan potongan pesan.
  */
 
 const path = require("path");
 
-/** Batas teks per pesan. Bot API maksimal 4096; sisanya cadangan untuk penutup code block dan penanda. */
+/** Batas teks per pesan legacy sendMessage (maks 4096). */
 const MESSAGE_LIMIT = 4000;
+
+/** Batas aman per pesan sendRichMessage (maks API 32.768 UTF-8 karakter; sisakan ruang <details> & <footer>). */
+const RICH_MESSAGE_LIMIT = 26000;
 
 function cleanAnswer(text) {
   return String(text || "")
-    .replace(/\*\*/g, "*") // Ubah **bold** (OpenAI) menjadi *bold* (Telegram Markdown)
-    .replace(/### /g, ""); // Hapus simbol heading ###
+    .replace(/\*\*/g, "*") // Ubah **bold** (OpenAI) menjadi *bold* (Telegram Markdown legacy)
+    .replace(/### /g, ""); // Hapus simbol heading ### pada mode legacy
 }
 
 function cleanFileTags(text) {
@@ -26,6 +29,16 @@ function cleanFileTags(text) {
     });
 }
 
+/** Bersihkan tag internal AI pada teks yang masih mengalir (belum tentu tertutup >>>). */
+function cleanStreamingFileTags(text) {
+  if (!text) return "";
+  return cleanFileTags(text)
+    .replace(/<<<(?:ZIP|SENDFILE|SENDPHOTO|SENDIMAGE|SENDVIDEO):[^\n>]*>?/gi, "")
+    .replace(/<<<FILE:\s*([^\n>]+)>>>?/gi, "\n```text\n// File: $1\n")
+    .replace(/<<<ENDFILE>>>?/gi, "\n```\n")
+    .replace(/<<<[A-Z]*:?[^\n>]*$/i, ""); // potong tag parsial di ekor stream
+}
+
 function cleanDraftPreview(text) {
   if (!text) return "";
   return cleanAnswer(cleanFileTags(text))
@@ -34,15 +47,265 @@ function cleanDraftPreview(text) {
     .replace(/<<<ENDFILE>>>?/gi, "");
 }
 
+function escapeHtmlBasic(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Tutup code fence ``` yang masih ganjil saat streaming agar blok kode tampil rapi secara live. */
+function closeUnbalancedFences(mdText) {
+  const input = String(mdText || "");
+  const fences = input.match(/^[ \t]*```/gm) || [];
+  if (fences.length % 2 === 1) {
+    return input + "\n```";
+  }
+  return input;
+}
+
+/**
+ * Menyiapkan teks Markdown dari LLM agar 100% aman untuk InputRichMessage(markdown):
+ * - Mempertahankan GFM utuh (**bold**, # Heading, | Tabel |, ```kode```, $LaTeX$, > kutipan, link).
+ * - Menutup code fence terbuka bila `isDraft: true`.
+ * - Meng-escape `<` dan `>` liar di luar code/math (misal `vector<int>` atau `a < b`) agar parser
+ *   Rich Markdown Telegram tidak mengiranya sebagai tag HTML ilegal.
+ */
+function sanitizeRichMarkdown(mdText, { isDraft = false } = {}) {
+  if (!mdText) return "";
+
+  let working = isDraft ? cleanStreamingFileTags(mdText) : cleanFileTags(mdText);
+  if (isDraft) {
+    working = closeUnbalancedFences(working);
+  }
+
+  const placeholders = [];
+  const stash = (frag) => {
+    const idx = placeholders.length;
+    placeholders.push(frag);
+    return `\x00RMPH${idx}END\x00`;
+  };
+
+  // 1. Amankan fenced code block ```...```
+  working = working.replace(/```[^\n`]*\n[\s\S]*?```/g, (m) => stash(m));
+
+  // 2. Amankan blok rumus $$...$$
+  working = working.replace(/\$\$[\s\S]*?\$\$/g, (m) => stash(m));
+
+  // 3. Amankan inline code `...`
+  working = working.replace(/`[^`\n]+`/g, (m) => stash(m));
+
+  // 4. Amankan tautan Markdown [label](url) agar '&' di query URL tidak berubah
+  working = working.replace(/\[[^\]]+\]\([^\)\n]+\)/g, (m) => stash(m));
+
+  // 5. Amankan rumus inline $...$ (hindari nominal uang seperti $100)
+  working = working.replace(/(?<!\w)\$(?!\s)[^\$\n]+?(?<!\s)\$(?!\d)/g, (m) => stash(m));
+
+  // 6. Amankan tag HTML inline yang memang didukung resmi oleh Rich Markdown
+  const allowedTags = [];
+  working = working.replace(/<\/?(?:u|ins|s|del|strike|sub|sup|mark|br|tg-spoiler)\s*\/?>/gi, (m) => {
+    const idx = allowedTags.length;
+    allowedTags.push(m);
+    return `\x00RMTAG${idx}END\x00`;
+  });
+
+  // 7. Escape '&' liar (selain entitas valid), '<', dan '>'
+  working = working
+    .replace(
+      /&(?!lt;|gt;|amp;|quot;|apos;|nbsp;|hellip;|mdash;|ndash;|lsquo;|rsquo;|ldquo;|rdquo;|#\d+;|#x[0-9a-fA-F]+;)/g,
+      "&amp;"
+    )
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+
+  // 8. Pulihkan tanda blockquote Markdown '>' atau '>>' di awal baris
+  working = working.replace(/^([ \t]*(?:&gt;[ \t]*)+)/gm, (m) => m.replace(/&gt;/g, ">"));
+
+  for (let i = 0; i < allowedTags.length; i++) {
+    working = working.replace(`\x00RMTAG${i}END\x00`, allowedTags[i]);
+  }
+  for (let i = 0; i < placeholders.length; i++) {
+    working = working.replace(`\x00RMPH${i}END\x00`, placeholders[i]);
+  }
+
+  return working.trim();
+}
+
+/** Susun ringkasan langkah tool agent ke dalam blok lipat <details> untuk Rich Message. */
+function formatToolStepsDetails(steps = [], { open = false } = {}) {
+  if (!Array.isArray(steps) || steps.length === 0) return "";
+  const recent = steps.slice(-15);
+  const lines = recent.map((s) => {
+    const icon = s.ok === false ? "❌" : "✅";
+    const desc = sanitizeRichMarkdown(String(s.desc || "").replace(/\s+/g, " ").trim());
+    const res = s.result ? ` — _${sanitizeRichMarkdown(String(s.result).slice(0, 80))}_` : "";
+    return `- ${icon} **#${s.n}** ${desc}${res}`;
+  });
+  if (steps.length > recent.length) {
+    lines.unshift(`- _… ${steps.length - recent.length} langkah sebelumnya_`);
+  }
+  const openAttr = open ? " open" : "";
+  return `<details${openAttr}><summary>🔧 **Langkah Agent (${steps.length} tool)**</summary>\n\n${lines.join("\n")}\n\n</details>`;
+}
+
+/**
+ * Menyusun payload Markdown untuk `sendRichMessageDraft` (khusus chat pribadi):
+ * memanfaatkan `<tg-thinking>`, `<details>` reasoning/langkah tool, dan Rich Markdown live.
+ */
+function buildRichDraftMarkdown({
+  content = "",
+  reasoning = "",
+  steps = [],
+  statusText = "",
+  showThinking = true,
+  showSteps = true
+} = {}) {
+  const c = String(content || "").trim();
+  const r = String(reasoning || "").trim();
+  const parts = [];
+
+  if (!c && !r) {
+    const label = escapeHtmlBasic(statusText || "🧠 Memproses permintaan...");
+    parts.push(`<tg-thinking>${label}</tg-thinking>`);
+    if (showSteps && steps.length > 0) {
+      parts.push(formatToolStepsDetails(steps, { open: false }));
+    }
+    return parts.join("\n\n");
+  }
+
+  if (r && !c) {
+    const label = escapeHtmlBasic(statusText || "💭 Sedang bernalar...");
+    parts.push(`<tg-thinking>${label}</tg-thinking>`);
+    if (showSteps && steps.length > 0) {
+      parts.push(formatToolStepsDetails(steps, { open: false }));
+    }
+    if (showThinking) {
+      const rTail = r.length > 2500 ? r.slice(-2500) : r;
+      const safeR = sanitizeRichMarkdown(rTail, { isDraft: true });
+      if (safeR) {
+        parts.push(`<details open><summary>💭 **Proses Berpikir**</summary>\n\n${safeR}\n\n</details>`);
+      }
+    }
+    return parts.join("\n\n");
+  }
+
+  // Konten utama sedang mengalir (streaming)
+  if (statusText) {
+    parts.push(`<tg-thinking>${escapeHtmlBasic(statusText)}</tg-thinking>`);
+  }
+  if (showSteps && steps.length > 0) {
+    parts.push(formatToolStepsDetails(steps, { open: false }));
+  }
+  if (showThinking && r) {
+    const rTrim = r.length > 3500 ? r.slice(0, 3500) + "…" : r;
+    const safeR = sanitizeRichMarkdown(rTrim, { isDraft: false });
+    if (safeR) {
+      parts.push(`<details><summary>💭 **Reasoning (${r.length} karakter)**</summary>\n\n${safeR}\n\n</details>`);
+    }
+  }
+
+  const cWindow = c.length > 23000 ? c.slice(-23000) : c;
+  const safeC = sanitizeRichMarkdown(cWindow, { isDraft: true });
+  if (safeC) parts.push(safeC);
+
+  return parts.join("\n\n") || `<tg-thinking>🧠 Menyusun jawaban...</tg-thinking>`;
+}
+
+/**
+ * Menyusun payload Markdown final untuk `sendRichMessage` (berfungsi di Chat Pribadi & Grup!).
+ */
+function buildRichFinalMarkdown({
+  content = "",
+  reasoning = "",
+  steps = [],
+  footer = "",
+  showThinking = true,
+  showSteps = true
+} = {}) {
+  const c = String(content || "").trim();
+  const r = String(reasoning || "").trim();
+  const parts = [];
+
+  if (showSteps && steps.length > 0) {
+    parts.push(formatToolStepsDetails(steps, { open: false }));
+  }
+
+  if (showThinking && r) {
+    const rTrim = r.length > 4500 ? r.slice(0, 4500) + "…" : r;
+    const safeR = sanitizeRichMarkdown(rTrim, { isDraft: false });
+    if (safeR) {
+      parts.push(`<details><summary>💭 **Reasoning (${r.length} karakter)**</summary>\n\n${safeR}\n\n</details>`);
+    }
+  }
+
+  const body = c || r;
+  if (body) {
+    const safeBody = sanitizeRichMarkdown(body.slice(0, RICH_MESSAGE_LIMIT), { isDraft: false });
+    if (safeBody) parts.push(safeBody);
+  }
+
+  if (footer) {
+    parts.push(`<footer>${escapeHtmlBasic(footer)}</footer>`);
+  }
+
+  return parts.join("\n\n") || "(AI mengembalikan jawaban kosong)";
+}
+
+/** Blok terstruktur anti-gagal (InputRichBlock[]) bila sintaks Markdown eksotis ditolak parser. */
+function buildFallbackRichBlocks({
+  content = "",
+  reasoning = "",
+  steps = [],
+  footer = "",
+  showThinking = true,
+  showSteps = true
+} = {}) {
+  const blocks = [];
+  const c = cleanFileTags(String(content || "")).trim();
+  const r = String(reasoning || "").trim();
+
+  if (showSteps && Array.isArray(steps) && steps.length > 0) {
+    const summaryLines = steps
+      .slice(-15)
+      .map((s) => `${s.ok === false ? "❌" : "✅"} #${s.n} ${s.desc}${s.result ? ` (${s.result.slice(0, 60)})` : ""}`)
+      .join("\n");
+    blocks.push({
+      type: "details",
+      summary: `🔧 Langkah Agent (${steps.length} tool)`,
+      blocks: [{ type: "paragraph", text: summaryLines.slice(0, 4000) }]
+    });
+  }
+
+  if (showThinking && r) {
+    blocks.push({
+      type: "details",
+      summary: `💭 Reasoning (${r.length} karakter)`,
+      blocks: [{ type: "paragraph", text: r.slice(0, 4000) }]
+    });
+  }
+
+  blocks.push({
+    type: "paragraph",
+    text: (c || r || "(AI mengembalikan jawaban kosong)").slice(0, RICH_MESSAGE_LIMIT)
+  });
+
+  if (footer) {
+    blocks.push({ type: "footer", text: String(footer).slice(0, 500) });
+  }
+  return blocks;
+}
+
 /** Deteksi tabel Markdown (| Kolom | Kolom |\n|---|---|). */
 function hasMarkdownTable(text) {
   if (!text) return false;
   return /\|[^\n\r]+\|\r?\n\|[\s\-:|]+\|\r?\n\|[^\n\r]+\|/.test(text);
 }
 
-/** Error Telegram karena Markdown tidak valid (misalnya `_` atau `*` yang tidak berpasangan). */
+/** Error Telegram karena Markdown / Rich Message tidak valid. */
 function isParseError(err) {
-  return /can't parse entities|can't find end of|unsupported start tag|entity beginning/i.test(String(err?.message || err));
+  return /can't parse|can't find end of|unsupported start tag|entity beginning|invalid rich|unclosed|tag/i.test(
+    String(err?.message || err)
+  );
 }
 
 /** Error Telegram karena teks terlalu panjang. */
@@ -121,9 +384,18 @@ function humanizeSeconds(sec) {
 
 module.exports = {
   MESSAGE_LIMIT,
+  RICH_MESSAGE_LIMIT,
   cleanAnswer,
   cleanFileTags,
+  cleanStreamingFileTags,
   cleanDraftPreview,
+  escapeHtmlBasic,
+  closeUnbalancedFences,
+  sanitizeRichMarkdown,
+  formatToolStepsDetails,
+  buildRichDraftMarkdown,
+  buildRichFinalMarkdown,
+  buildFallbackRichBlocks,
   hasMarkdownTable,
   isParseError,
   isTooLongError,

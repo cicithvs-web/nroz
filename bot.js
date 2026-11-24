@@ -51,13 +51,19 @@ if (!process.env.BOT_TOKEN) {
   process.exit(1);
 }
 
-const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
+const bot = new TelegramBot(process.env.BOT_TOKEN, {
+  polling: {
+    autoStart: true,
+    params: {
+      timeout: 25,
+      allowed_updates: JSON.stringify([])
+    }
+  }
+});
 ctx.bot = bot;
 
-// Update `stopped_message_generation` (Bot API 10.3: user menekan stop pada draft
-// yang bisa dihentikan) belum dikenal node-telegram-bot-api — tanpa ini update-nya
-// dibuang diam-diam. Draft terminal streaming men-stop job-nya; draft respons AI
-// yang distop dianggap seperti /stop.
+// Update `stopped_message_generation` (user menekan tombol Stop native pada sendRichMessageDraft)
+// belum dikenal node-telegram-bot-api — diintersep langsung di sini.
 const origProcessUpdate = bot.processUpdate.bind(bot);
 bot.processUpdate = (update) => {
   try {
@@ -67,7 +73,11 @@ bot.processUpdate = (update) => {
         if (handled) return;
         const chatId = String(stopped.chat?.id ?? "");
         const sessionId = stopped.message_thread_id ? `${chatId}_t${stopped.message_thread_id}` : chatId;
-        if (activeTurnSessions.has(sessionId)) activeTurnSessions.get(sessionId).cancelled = true;
+        if (activeTurnSessions.has(sessionId)) {
+          const ts = activeTurnSessions.get(sessionId);
+          ts.cancelled = true;
+          if (typeof ts.abort === "function") ts.abort();
+        }
       });
     }
   } catch (err) {

@@ -375,7 +375,9 @@ function registerCommands(bot) {
     const dropped = turnQueue.cancelPending(sessionId);
     const askedDropped = cancelPendingAsks(sessionId, "dihentikan lewat /stop");
     if (activeTurnSessions.has(sessionId)) {
-      activeTurnSessions.get(sessionId).cancelled = true;
+      const ts = activeTurnSessions.get(sessionId);
+      ts.cancelled = true;
+      if (typeof ts.abort === "function") ts.abort();
       await replyText(
         msg,
         "🛑 Menghentikan proses AI yang sedang berjalan..." +

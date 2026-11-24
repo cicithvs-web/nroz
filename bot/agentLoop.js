@@ -1,9 +1,7 @@
 /**
- * bot/agentLoop.js — Loop tool-calling AI (maraton sampai MAX_TOOL_ROUNDS langkah).
- *
- * Kalau giliran berhenti sebelum ada jawaban final (batas langkah, /stop, AI gagal dihubungi),
- * langkah yang sudah dikerjakan disimpan sebagai checkpoint (.memory/last_turn.json) dan ikut
- * masuk ke system prompt giliran berikutnya, jadi "lanjutkan" meneruskan dari titik terakhir.
+ * bot/agentLoop.js — Loop tool-calling AI (maraton sampai MAX_TOOL_ROUNDS langkah)
+ * dengan dukungan Native `sendRichMessageDraft` (streaming mulus + `<tg-thinking>` + tombol Stop)
+ * serta finalisasi `sendRichMessage` (Chat Pribadi & Grup).
  */
 
 const { getAllToolDefinitions, executeTool, describeToolCall } = require("../agentTools.js");
@@ -11,15 +9,20 @@ const { saveMemory } = require("../dbHelper.js");
 const { appendRawLog, saveTurnCheckpoint, clearTurnCheckpoint } = require("../workspaceMemoryManager.js");
 const ctx = require("./context");
 const { getClient, getConfig, createChatCompletionWithRetry } = require("./config");
-const { cleanAnswer, cleanFileTags, cleanDraftPreview } = require("./text");
-const { sendLongMessage, getSendOptions, replyText, sendDraft, stopTyping } = require("./send");
+const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
+const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
 const { triggerBackgroundCompaction } = require("./compaction");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
 
-// Sesi AI yang sedang berjalan (untuk /stop): sessionId -> { cancelled: boolean }
+// Sesi AI yang sedang berjalan (untuk /stop & tombol Stop native): sessionId -> { cancelled, abort }
 const activeTurnSessions = new Map();
+
+// Interval update sendRichMessageDraft (~320ms = ~3 fps, jauh di bawah batas rate limit 20/5s & 40/30s)
+const RICH_DRAFT_INTERVAL_MS = Number(process.env.RICH_DRAFT_MS) || 320;
+const SHOW_THINKING_ON = (process.env.RICH_SHOW_THINKING || "on").toLowerCase() !== "off";
+const SHOW_STEPS_ON = (process.env.RICH_SHOW_STEPS || "on").toLowerCase() !== "off";
 
 /** Tool baca/query independen yang aman dijalankan serentak (Promise.all) dalam satu langkah. */
 const PARALLEL_SAFE_TOOLS = new Set([
@@ -68,20 +71,34 @@ function isFailedResult(result) {
   return t.startsWith("❌") || t.startsWith("⛔") || t.startsWith("⏱️");
 }
 
+function extractDeltaText(val) {
+  if (!val) return "";
+  if (typeof val === "string") return val;
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => (typeof item === "string" ? item : item?.text || item?.thinking || item?.content || ""))
+      .join("");
+  }
+  return String(val);
+}
+
 async function executeAICompletionAndReply({ msg, sessionId, messages, userPromptForFiles, typing }) {
   const chatId = msg.chat.id;
-  const isPrivate = msg.chat?.type === "private" || chatId > 0;
+  const isPrivate = msg.chat?.type === "private" && Number(chatId) > 0;
   const client = getClient();
   const model = getConfig().model;
+  const turnStartMs = Date.now();
+
   let rawAnswer = "";
+  let finalReasoning = "";
   const turnMediaSent = { photos: 0, files: 0 };
 
   // Loop tool-calling maraton (default 100 iterasi ala Kiro/Qoder CLI)
   const MAX_TOOL_ROUNDS = Number(process.env.MAX_TOOL_ROUNDS) || 100;
   const currentMessages = [...messages];
   let finalAnswerReceived = false;
-  // Satu draft dipakai sepanjang giliran ini, jadi user melihat perintah yang sebenarnya
-  // dijalankan AI (bukan hanya nama tool) tanpa menambah pesan baru ke chat.
+
+  // Satu turnDraftId konsisten sepanjang giliran agar transisi <tg-thinking> -> tool -> jawaban mulus!
   const turnDraftId = Math.floor(Math.random() * 2000000000) + 1;
   let stepIndex = 0;
   const steps = [];
@@ -92,21 +109,46 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     saveTurnCheckpoint(sessionId, { status, userRequest: userPromptForFiles, steps, lastAssistantNote });
   };
 
-  const turnState = { cancelled: false };
+  let currentStreamAbort = null;
+  const turnState = {
+    cancelled: false,
+    draftId: turnDraftId,
+    abort: () => {
+      if (currentStreamAbort) {
+        try {
+          currentStreamAbort.abort();
+        } catch (_) {}
+      }
+    }
+  };
   activeTurnSessions.set(sessionId, turnState);
 
-  // Klien Telegram belum semua mendukung beberapa draft bersamaan — selagi draft
-  // terminal aktif di chat ini, draft progres giliran AI ditunda (pesan final tetap terkirim).
-  const draftToChat = (draftId, text, threadId) => {
-    if (!isDraftStreaming(chatId)) return sendDraft(chatId, draftId, text, threadId);
-    return Promise.resolve();
+  // Di chat pribadi, push ke sendRichMessageDraft selama tidak sedang dipakai live terminal stream
+  const pushRichDraft = (payloadOpts) => {
+    if (!isPrivate || isDraftStreaming(chatId)) return Promise.resolve(false);
+    const md = buildRichDraftMarkdown({
+      showThinking: SHOW_THINKING_ON,
+      showSteps: SHOW_STEPS_ON,
+      steps,
+      ...payloadOpts
+    });
+    return sendRichDraft(chatId, turnDraftId, md, msg.message_thread_id, {
+      can_stop: true,
+      keep_on_stop: true
+    });
   };
 
   try {
+    // Di chat pribadi, matikan typing biasa dan tampilkan placeholder native <tg-thinking> seketika!
+    if (isPrivate && !isDraftStreaming(chatId)) {
+      stopTyping(typing);
+      await pushRichDraft({ statusText: `🧠 Menghubungi ${model || "AI"}...` });
+    }
+
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-      // Cek apakah user mengirim perintah /stop atau /cancel di tengah jalan
+      // Cek apakah user menekan tombol Stop native atau mengirim /stop
       if (turnState.cancelled) {
-        console.log(`[Tool Loop] Dihentikan oleh user (/stop) di sesi ${sessionId}`);
+        console.log(`[Tool Loop] Dihentikan oleh user di sesi ${sessionId}`);
         stopTyping(typing);
         checkpoint("stopped");
         await replyText(
@@ -127,41 +169,54 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
       let isStreamSuccess = false;
       let assistantContent = "";
+      let assistantReasoning = "";
       let toolCalls = [];
 
-      // 1. Coba streaming terlebih dahulu
+      // 1. Streaming real-time ke sendRichMessageDraft (chat pribadi) + pengumpul token (grup)
+      currentStreamAbort = new AbortController();
       try {
-        const stream = await client.chat.completions.create({
-          model,
-          messages: currentMessages,
-          tools: getAllToolDefinitions(),
-          tool_choice: "auto",
-          stream: true
-        });
+        const stream = await client.chat.completions.create(
+          {
+            model,
+            messages: currentMessages,
+            tools: getAllToolDefinitions(),
+            tool_choice: "auto",
+            stream: true
+          },
+          { signal: currentStreamAbort.signal }
+        );
 
-        const draftId = isPrivate ? Math.floor(Math.random() * 2000000000) + 1 : null;
         let lastDraftTime = 0;
+        let lastDraftLen = 0;
         const toolCallAccumulator = {};
 
         for await (const chunk of stream) {
-          const choice = chunk.choices[0];
+          if (turnState.cancelled) {
+            currentStreamAbort.abort();
+            break;
+          }
+
+          const choice = chunk.choices && chunk.choices[0];
           if (!choice) continue;
 
-          const delta = choice.delta;
-          if (delta.content) {
-            assistantContent += delta.content;
+          const delta = choice.delta || {};
+          const rDelta = extractDeltaText(delta.reasoning_content || delta.reasoning);
+          const cDelta = extractDeltaText(delta.content);
 
-            // Preview draft (streaming ke Telegram)
-            if (isPrivate && assistantContent.length > 0) {
-              const now = Date.now();
-              if (now - lastDraftTime > 1000) {
-                lastDraftTime = now;
-                const preview = cleanDraftPreview(assistantContent).trim();
-                if (preview) {
-                  const previewText = preview.length > 4000 ? preview.slice(-4000) : preview;
-                  await draftToChat(draftId, previewText, msg.message_thread_id);
-                }
-              }
+          if (rDelta) assistantReasoning += rDelta;
+          if (cDelta) assistantContent += cDelta;
+
+          if (isPrivate && (rDelta || cDelta)) {
+            const now = Date.now();
+            const totalLen = assistantReasoning.length + assistantContent.length;
+            if (now - lastDraftTime >= RICH_DRAFT_INTERVAL_MS && totalLen !== lastDraftLen) {
+              lastDraftTime = now;
+              lastDraftLen = totalLen;
+              await pushRichDraft({
+                content: assistantContent,
+                reasoning: assistantReasoning,
+                statusText: assistantContent ? "" : "💭 Sedang bernalar..."
+              });
             }
           }
 
@@ -181,7 +236,39 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         toolCalls = Object.values(toolCallAccumulator);
         isStreamSuccess = true;
       } catch (streamErr) {
-        console.warn(`[Stream AI] Streaming gagal: ${streamErr.message}`);
+        if (turnState.cancelled) {
+          isStreamSuccess = true; // sengaja di-abort oleh tombol Stop / /stop
+        } else {
+          console.warn(`[Stream AI] Streaming gagal: ${streamErr.message}`);
+        }
+      } finally {
+        currentStreamAbort = null;
+      }
+
+      // Jika user menekan Stop saat teks sedang mengalir, simpan & kirim jawaban parsialnya dengan rapi!
+      if (turnState.cancelled) {
+        stopTyping(typing);
+        if (assistantContent.trim() || assistantReasoning.trim()) {
+          const elapsedSec = ((Date.now() - turnStartMs) / 1000).toFixed(1);
+          const partialText = assistantContent.trim() || "_Generasi dihentikan saat proses berpikir._";
+          const sentPartial = await sendRichLongMessage(chatId, partialText, getSendOptions(msg), {
+            reasoning: assistantReasoning,
+            steps,
+            footer: `🛑 Dihentikan pengguna • 🤖 ${model} • ⏱ ${elapsedSec}s`,
+            showThinking: SHOW_THINKING_ON,
+            showSteps: SHOW_STEPS_ON
+          });
+          await saveMemory(sessionId, "assistant", partialText, sentPartial?.message_id);
+          appendRawLog(sessionId, "assistant", partialText, { messageId: sentPartial?.message_id });
+          return;
+        }
+        checkpoint("stopped");
+        await replyText(
+          msg,
+          "🛑 Pekerjaan mandiri AI berhasil dihentikan atas permintaanmu." +
+            (steps.length ? `\n\n${steps.length} langkah yang sudah dikerjakan tercatat; ketik *lanjutkan* untuk meneruskan.` : "")
+        );
+        return;
       }
 
       // 2. Fallback non-streaming jika stream gagal (dilengkapi Auto-Retry Exponential Backoff)
@@ -200,6 +287,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           );
           const choice = fallbackRes.choices[0];
           assistantContent = choice.message?.content || "";
+          assistantReasoning = extractDeltaText(choice.message?.reasoning_content || choice.message?.reasoning);
           toolCalls = choice.message?.tool_calls || [];
         } catch (fallbackErr) {
           console.error("[AI Fallback] Gagal total:", fallbackErr.message);
@@ -214,9 +302,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         }
       }
 
-      // Tidak ada tool call = jawaban final
+      // Tidak ada tool call = jawaban final!
       if (!toolCalls || toolCalls.length === 0) {
         rawAnswer = assistantContent;
+        finalReasoning = assistantReasoning;
         finalAnswerReceived = true;
         break;
       }
@@ -239,11 +328,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         },
         onSubagentProgress: async ({ role, tool, args }) => {
           if (isPrivate) {
-            await draftToChat(
-              turnDraftId,
-              `Subagent (${role}): sedang ${describeToolCall(tool, args)}...`,
-              msg.message_thread_id
-            );
+            await pushRichDraft({
+              statusText: `🤖 Subagent (${role}): sedang ${describeToolCall(tool, args)}...`
+            });
           }
         }
       };
@@ -266,12 +353,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         });
 
         if (isPrivate) {
-          const ringkasanParalel = prepared.map((p) => p.langkah).join(" · ").slice(0, 220);
-          await draftToChat(
-            turnDraftId,
-            `⚡ Menjalankan ${prepared.length} tool secara paralel: ${ringkasanParalel}...`,
-            msg.message_thread_id
-          );
+          const ringkasanParalel = prepared.map((p) => p.langkah).join(" · ").slice(0, 180);
+          await pushRichDraft({
+            statusText: `⚡ Menjalankan ${prepared.length} tool paralel: ${ringkasanParalel}...`
+          });
         }
 
         const results = await Promise.all(
@@ -291,8 +376,14 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           steps.push({ n: item.stepNo, desc: item.langkah.slice(0, 140), ok, result: ringkas });
           currentMessages.push({ role: "tool", tool_call_id: item.toolCall.id, content: result });
         }
+
+        if (isPrivate) {
+          await pushRichDraft({ statusText: `🧠 Menganalisis hasil ${prepared.length} tool...` });
+        }
       } else {
         for (const toolCall of toolCalls) {
+          if (turnState.cancelled) break;
+
           const fnName = toolCall.function?.name;
           let fnArgs = {};
           try {
@@ -304,10 +395,11 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           stepIndex++;
           const langkah = describeToolCall(fnName, fnArgs);
           if (isPrivate) {
-            const actionText = langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
-              ? `Sedang ${langkah}...`
-              : `Sedang melakukan ${langkah}...`;
-            await draftToChat(turnDraftId, actionText, msg.message_thread_id);
+            const actionText =
+              langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
+                ? `⚡ Sedang ${langkah}...`
+                : `⚡ Sedang melakukan ${langkah}...`;
+            await pushRichDraft({ statusText: actionText });
           }
 
           console.log(`[Agent Tool] Executing: ${fnName}(${JSON.stringify(fnArgs).slice(0, 200)})`);
@@ -319,9 +411,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           steps.push({ n: stepIndex, desc: langkah.slice(0, 140), ok, result: ringkas });
 
           if (isPrivate) {
-            const prefix = ok ? "Selesai: " : "Gagal: ";
-            const draftDetail = ringkas ? `${prefix}${langkah} (${ringkas.slice(0, 70)})` : `${prefix}${langkah}...`;
-            await draftToChat(turnDraftId, draftDetail, msg.message_thread_id);
+            const prefix = ok ? "✅ Selesai: " : "⚠️ Gagal: ";
+            const draftDetail = ringkas ? `${prefix}${langkah} (${ringkas.slice(0, 60)})` : `${prefix}${langkah}...`;
+            await pushRichDraft({ statusText: draftDetail });
           }
 
           currentMessages.push({ role: "tool", tool_call_id: toolCall.id, content: result });
@@ -333,9 +425,11 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
     stopTyping(typing);
 
-    // 3. Bersihkan jawaban dan kirim pesan permanen
-    let answer = cleanAnswer(cleanFileTags(rawAnswer));
-    if (!answer && rawAnswer) answer = rawAnswer;
+    // 3. Siapkan jawaban final (TANPA merusak GFM **bold** atau ### heading agar sendRichMessage merendernya sempurna!)
+    let answer = cleanFileTags(rawAnswer).trim();
+    if (!answer && rawAnswer) answer = rawAnswer.trim();
+    if (!answer && finalReasoning) answer = finalReasoning.trim();
+
     if (finalAnswerReceived) {
       clearTurnCheckpoint(sessionId);
       if (!answer) answer = "(AI mengembalikan jawaban kosong)";
@@ -343,14 +437,28 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       console.warn(`[Tool Loop] Batas maraton ${MAX_TOOL_ROUNDS} ronde tool tercapai.`);
       checkpoint("limit");
       if (!answer) {
-        answer = `⏱️ *Batas Maraton (${MAX_TOOL_ROUNDS} langkah) tercapai.*\n\n` +
+        answer =
+          `⏱️ **Batas Maraton (${MAX_TOOL_ROUNDS} langkah) tercapai.**\n\n` +
           `Pekerjaan telah berjalan hingga langkah ke-${stepIndex}. Seluruh file dan perubahan tersimpan aman di workspace, ` +
           `dan daftar langkahnya sudah dicatat.\n\n` +
-          `Ketik *"lanjutkan"* jika kamu ingin saya meneruskan tugas ini dari titik terakhir.`;
+          `Ketik **"lanjutkan"** jika kamu ingin saya meneruskan tugas ini dari titik terakhir.`;
       }
     }
 
-    const sent = await sendLongMessage(chatId, answer, getSendOptions(msg));
+    const elapsedSec = ((Date.now() - turnStartMs) / 1000).toFixed(1);
+    const footerText =
+      (process.env.RICH_FOOTER || "on").toLowerCase() === "off"
+        ? ""
+        : `🤖 ${model}${steps.length ? ` • 🔧 ${steps.length} tool` : ""} • ⏱ ${elapsedSec}s`;
+
+    const sent = await sendRichLongMessage(chatId, answer, getSendOptions(msg), {
+      reasoning: finalReasoning,
+      steps,
+      footer: footerText,
+      showThinking: SHOW_THINKING_ON,
+      showSteps: SHOW_STEPS_ON
+    });
+
     if (sent && sent.message_id) {
       await saveMemory(sessionId, "assistant", answer, sent.message_id);
       appendRawLog(sessionId, "assistant", answer, { messageId: sent.message_id });
@@ -358,6 +466,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       await saveMemory(sessionId, "assistant", answer);
       appendRawLog(sessionId, "assistant", answer);
     }
+
     // Memori semantik (RAG): jawaban final masuk indeks pencarian. Fire-and-forget.
     ingestChatMessage(sessionId, "assistant", answer).catch((e) =>
       console.warn("[Knowledge] ingest jawaban gagal:", e.message)
@@ -369,7 +478,6 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     // 5. Padatkan riwayat ke Summary di background jika obrolan sudah banyak
     triggerBackgroundCompaction(sessionId);
   } finally {
-    // Jangan hapus token giliran lain yang mungkin sudah menggantikan giliran ini.
     if (activeTurnSessions.get(sessionId) === turnState) activeTurnSessions.delete(sessionId);
   }
 }

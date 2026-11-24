@@ -20,7 +20,8 @@
 
 const fs = require("fs");
 const ctx = require("./context");
-const { sendDraft, sendMessageSafe } = require("./send");
+const { sendRichDraft, sendRichMessage, sendMessageSafe } = require("./send");
+const { escapeHtmlBasic } = require("./text");
 const { killBackgroundJob } = require("../sandboxManager.js");
 
 const DRAFT_PUSH_MS = Number(process.env.TERMINAL_STREAM_DRAFT_MS) || 1500;
@@ -213,7 +214,12 @@ async function pushSession(session, state, exitCode = null) {
 
   if (session.draftMode) {
     const extra = STOP_PARAMS_ON ? { can_stop: true, keep_on_stop: true } : {};
-    await sendDraft(session.chatId, session.draftId, text, session.threadId, extra);
+    const cmdShort = escapeHtmlBasic(String(session.command || "").replace(/\s+/g, " ").trim().slice(0, 70));
+    const elapsed = Math.round((Date.now() - session.startedAt) / 1000);
+    const richDraftMd =
+      `<tg-thinking>⏳ Terminal — ${escapeHtmlBasic(session.jobId)} · ${cmdShort} (${elapsed}s)</tg-thinking>` +
+      (tail ? `\n\n\`\`\`bash\n${tail}\n\`\`\`` : "");
+    await sendRichDraft(session.chatId, session.draftId, richDraftMd, session.threadId, extra);
   } else if (!session.messageId) {
     const sent = await sendMessageSafe(session.chatId, text, {
       ...(session.threadId ? { message_thread_id: session.threadId } : {}),
@@ -280,8 +286,13 @@ async function finalizeTerminalStream(session, exitCode, { stopped = false } = {
 
   try {
     if (session.draftMode) {
-      // Pesan normal membuat draft streaming hilang otomatis (perilaku Telegram).
-      await sendMessageSafe(session.chatId, text, session.threadId ? { message_thread_id: session.threadId } : {});
+      // Pesan final Rich Message membuat draft streaming hilang otomatis dengan tampilan blok kode rapi.
+      const opts = session.threadId ? { message_thread_id: session.threadId } : {};
+      try {
+        await sendRichMessage(session.chatId, { markdown: text }, opts);
+      } catch (_) {
+        await sendMessageSafe(session.chatId, text, opts);
+      }
     } else if (session.messageId) {
       await ctx.bot.editMessageText(text, {
         chat_id: session.chatId,
