@@ -75,11 +75,11 @@ test("buildRichFinalMarkdown dan buildFallbackRichBlocks menyertakan <details> d
     content: "| A | B |\n|---|---|\n| 1 | 2 |",
     reasoning: "Analisis singkat",
     steps: [{ n: 1, desc: "web_search", ok: true, result: "OK" }],
-    footer: "🤖 glm-5.3 • 🔧 1 tool • ⏱ 2.3s"
+    footer: "glm-5.3 • 1 tool • 2.3s"
   });
   assert.ok(finalMd.includes("<details><summary>🔧 **Langkah Agent (1 tool)**</summary>"));
   assert.ok(finalMd.includes("<details><summary>💭 **Reasoning"));
-  assert.ok(finalMd.includes("<footer>🤖 glm-5.3 • 🔧 1 tool • ⏱ 2.3s</footer>"));
+  assert.ok(finalMd.includes("<footer>glm-5.3 • 1 tool • 2.3s</footer>"));
 
   const blocks = buildFallbackRichBlocks({
     content: "Jawaban aman",

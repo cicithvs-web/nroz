@@ -264,7 +264,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           const sentPartial = await sendRichLongMessage(chatId, partialText, getSendOptions(msg), {
             reasoning: assistantReasoning,
             steps,
-            footer: `🛑 Dihentikan pengguna • 🤖 ${model} • ⏱ ${elapsedSec}s`,
+            footer: `Dihentikan pengguna • ${model} • ${elapsedSec}s`,
             showThinking: SHOW_THINKING_ON,
             showSteps: SHOW_STEPS_ON
           });
@@ -473,7 +473,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     const footerText =
       (process.env.RICH_FOOTER || "on").toLowerCase() === "off"
         ? ""
-        : `🤖 ${model}${steps.length ? ` • 🔧 ${steps.length} tool` : ""} • ⏱ ${elapsedSec}s`;
+        : `${model}${steps.length ? ` • ${steps.length} tool` : ""} • ${elapsedSec}s`;
 
     const sent = await sendRichLongMessage(chatId, answer, getSendOptions(msg), {
       reasoning: finalReasoning,
