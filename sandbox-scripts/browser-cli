@@ -1,0 +1,415 @@
+#!/usr/bin/env node
+/**
+ * browser-cli — Jembatan CLI <-> Browser GUI noVNC di dalam Docker Sandbox Nroz
+ *
+ * Terhubung langsung ke instance Chromium GUI yang sedang aktif di DISPLAY=:99 (CDP 127.0.0.1:9222),
+ * tanpa bentrok SingletonLock, sehingga sesi web yang sudah login di noVNC langsung sinkron dengan CLI!
+ *
+ * Perintah utama:
+ *   browser-cli status                           -> Status browser, CDP, profil, & jumlah tab
+ *   browser-cli tabs [--json]                    -> Daftar semua tab terbuka
+ *   browser-cli open <url> [--new-tab]           -> Buka URL di browser GUI noVNC
+ *   browser-cli switch <index|keyword>           -> Aktifkan tab tertentu
+ *   browser-cli close <index|keyword>            -> Tutup tab tertentu
+ *   browser-cli auth [domain_or_tab]             -> Ekstrak semua token/auth/key (localStorage + sessionStorage + cookies)
+ *   browser-cli storage [tab_index_or_keyword]   -> Baca localStorage & sessionStorage dari tab aktif
+ *   browser-cli cookies [domain] [--format json|header|netscape] [--out file] -> Ekstrak semua cookie (termasuk HttpOnly!)
+ *   browser-cli eval "<js>" [--tab <n>]          -> Jalankan ekspresi JS async di konteks tab yang sudah login
+ *   browser-cli text [--tab <n>]                 -> Ambil teks bersih halaman aktif
+ *   browser-cli html [--tab <n>]                 -> Ambil HTML penuh halaman aktif
+ */
+
+const { execFileSync } = require("child_process");
+const fs = require("fs");
+
+const CDP_BASE = process.env.NROZ_CDP_URL || "http://127.0.0.1:9222";
+
+function ensureBrowserRunning() {
+  try {
+    execFileSync("/usr/local/bin/start-sandbox-desktop", [], { stdio: "ignore", timeout: 25_000 });
+  } catch (_) {}
+}
+
+async function cdpGetJson(pathname) {
+  const res = await fetch(`${CDP_BASE}${pathname}`, { signal: AbortSignal.timeout(4000) });
+  if (!res.ok) throw new Error(`CDP HTTP ${res.status} pada ${pathname}`);
+  return res.json();
+}
+
+async function ensureConnectedAndListPages() {
+  try {
+    const list = await cdpGetJson("/json/list");
+    return filterPages(list);
+  } catch (_) {
+    ensureBrowserRunning();
+    const list = await cdpGetJson("/json/list");
+    return filterPages(list);
+  }
+}
+
+function filterPages(list) {
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((t) => t.type === "page" && !String(t.url || "").startsWith("devtools://"))
+    .map((t, i) => ({
+      index: i + 1,
+      id: t.id,
+      title: t.title || "(Tanpa Judul)",
+      url: t.url || "",
+      webSocketDebuggerUrl: t.webSocketDebuggerUrl
+    }));
+}
+
+function pickTab(pages, selector) {
+  if (!pages.length) throw new Error("Tidak ada tab browser yang terbuka.");
+  if (!selector) return pages[0];
+  const n = Number(selector);
+  if (Number.isInteger(n) && n >= 1 && n <= pages.length) return pages[n - 1];
+  const q = String(selector).toLowerCase();
+  const hit = pages.find(
+    (t) =>
+      t.id === String(selector) ||
+      t.url.toLowerCase().includes(q) ||
+      t.title.toLowerCase().includes(q)
+  );
+  if (!hit) throw new Error(`Tab '${selector}' tidak ditemukan (total ${pages.length} tab).`);
+  return hit;
+}
+
+function callCdpWs(wsUrl, method, params = {}, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const finish = (err, val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch {}
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const timer = setTimeout(() => finish(new Error(`Timeout CDP (${method})`)), timeoutMs);
+    const ws = new WebSocket(wsUrl);
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ id: 1, method, params }));
+    };
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(String(ev.data));
+        if (msg.id !== 1) return;
+        if (msg.error) return finish(new Error(msg.error.message || JSON.stringify(msg.error)));
+        finish(null, msg.result);
+      } catch (e) {
+        finish(e);
+      }
+    };
+    ws.onerror = (ev) => finish(new Error(ev?.message || "CDP WebSocket gagal terhubung"));
+  });
+}
+
+async function evalInTab(tab, expression) {
+  const res = await callCdpWs(tab.webSocketDebuggerUrl, "Runtime.evaluate", {
+    expression,
+    awaitPromise: true,
+    returnByValue: true
+  });
+  if (res?.exceptionDetails) {
+    const msg =
+      res.exceptionDetails.exception?.description ||
+      res.exceptionDetails.text ||
+      "Runtime.evaluate exception";
+    throw new Error(msg);
+  }
+  return res?.result?.value;
+}
+
+async function getAllCookies(domainFilter = "") {
+  ensureBrowserRunning();
+  let wsUrl = null;
+  try {
+    const ver = await cdpGetJson("/json/version");
+    wsUrl = ver.webSocketDebuggerUrl;
+  } catch (_) {}
+  if (!wsUrl) {
+    const pages = await ensureConnectedAndListPages();
+    wsUrl = pages[0]?.webSocketDebuggerUrl;
+  }
+  if (!wsUrl) throw new Error("Endpoint CDP WebSocket tidak tersedia.");
+
+  let cookies = [];
+  try {
+    const r = await callCdpWs(wsUrl, "Storage.getCookies", {});
+    cookies = r?.cookies || [];
+  } catch (_) {
+    const r = await callCdpWs(wsUrl, "Network.getAllCookies", {});
+    cookies = r?.cookies || [];
+  }
+
+  if (domainFilter) {
+    const q = domainFilter.toLowerCase().replace(/^\.+/, "");
+    cookies = cookies.filter((c) => {
+      const cd = String(c.domain || "").toLowerCase().replace(/^\.+/, "");
+      if (!cd) return false;
+      return cd === q || cd.endsWith(`.${q}`) || q.endsWith(`.${cd}`) || cd.includes(q);
+    });
+  }
+  return cookies;
+}
+
+function toNetscapeCookies(cookies) {
+  const lines = [
+    "# Netscape HTTP Cookie File",
+    "# Diekspor otomatis dari Browser GUI noVNC Nroz Sandbox"
+  ];
+  for (const c of cookies) {
+    const domain = String(c.domain || "");
+    const includeSubdomains = domain.startsWith(".") ? "TRUE" : "FALSE";
+    const pathStr = String(c.path || "/");
+    const secure = c.secure ? "TRUE" : "FALSE";
+    const expires = c.expires && c.expires > 0 ? Math.floor(c.expires) : 0;
+    lines.push(`${domain}\t${includeSubdomains}\t${pathStr}\t${secure}\t${expires}\t${c.name}\t${c.value}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+function parseFlags(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--json" || a === "--new-tab") {
+      flags[a.slice(2)] = true;
+    } else if ((a === "--format" || a === "--out" || a === "--tab") && i + 1 < argv.length) {
+      flags[a.slice(2)] = argv[++i];
+    } else {
+      positional.push(a);
+    }
+  }
+  return { positional, flags };
+}
+
+async function main() {
+  const [cmd = "help", ...rest] = process.argv.slice(2);
+  const { positional, flags } = parseFlags(rest);
+
+  if (cmd === "help" || cmd === "--help" || cmd === "-h") {
+    console.log(
+      [
+        "Penggunaan browser-cli (Sinkronisasi Browser GUI noVNC <-> Terminal CLI Sandbox):",
+        "  browser-cli status",
+        "  browser-cli tabs [--json]",
+        "  browser-cli open <url> [--new-tab]",
+        "  browser-cli switch <nomor_tab|kata_kunci>",
+        "  browser-cli close <nomor_tab|kata_kunci>",
+        "  browser-cli auth [domain_atau_tab]         # Ekstrak auth key/token/JWT/cookie dari sesi login",
+        "  browser-cli storage [nomor_tab|kata_kunci] # Dump localStorage & sessionStorage JSON",
+        "  browser-cli cookies [domain] [--format json|header|netscape] [--out /workspace/cookies.txt]",
+        "  browser-cli eval \"<kode_js>\" [--tab <n>]   # Evaluasi JS di tab yang sudah login",
+        "  browser-cli text [--tab <n>]               # Teks halaman aktif",
+        "  browser-cli html [--tab <n>]               # HTML halaman aktif"
+      ].join("\n")
+    );
+    return;
+  }
+
+  if (cmd === "status") {
+    const pages = await ensureConnectedAndListPages();
+    const ver = await cdpGetJson("/json/version").catch(() => ({}));
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          cdpEndpoint: CDP_BASE,
+          browser: ver.Browser || "Chromium",
+          profileDir: "/opt/browser-profile",
+          downloadDir: "/workspace/Downloads",
+          tabCount: pages.length,
+          tabs: pages.map(({ index, id, title, url }) => ({ index, id, title, url }))
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "tabs") {
+    const pages = await ensureConnectedAndListPages();
+    if (flags.json) {
+      console.log(JSON.stringify(pages, null, 2));
+    } else if (pages.length === 0) {
+      console.log("(Tidak ada tab terbuka)");
+    } else {
+      for (const p of pages) console.log(`${p.index}. ${p.title} — ${p.url} [${p.id}]`);
+    }
+    return;
+  }
+
+  if (cmd === "open") {
+    let url = String(positional[0] || "").trim();
+    if (!url) throw new Error("URL wajib diisi: browser-cli open <url>");
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) url = `https://${url}`;
+    const before = await ensureConnectedAndListPages();
+    const createRes = await fetch(`${CDP_BASE}/json/new?${encodeURIComponent(url)}`, {
+      method: "PUT",
+      signal: AbortSignal.timeout(5000)
+    });
+    const created = await createRes.json();
+    if (created?.id) {
+      await fetch(`${CDP_BASE}/json/activate/${created.id}`, { signal: AbortSignal.timeout(2500) }).catch(() => {});
+    }
+    if (!flags["new-tab"] && before.length > 0 && before[0].url === "about:blank") {
+      await fetch(`${CDP_BASE}/json/close/${before[0].id}`, { signal: AbortSignal.timeout(2500) }).catch(() => {});
+    } else if (!flags["new-tab"] && before.length > 0 && created?.id && before[0].id !== created.id) {
+      await fetch(`${CDP_BASE}/json/close/${before[0].id}`, { signal: AbortSignal.timeout(2500) }).catch(() => {});
+    }
+    const after = await ensureConnectedAndListPages();
+    console.log(JSON.stringify({ ok: true, url, tabCount: after.length, id: created?.id || null }));
+    return;
+  }
+
+  if (cmd === "switch") {
+    const pages = await ensureConnectedAndListPages();
+    const found = pickTab(pages, positional[0]);
+    await fetch(`${CDP_BASE}/json/activate/${found.id}`, { signal: AbortSignal.timeout(3000) });
+    console.log(JSON.stringify({ ok: true, tab: { index: found.index, id: found.id, title: found.title, url: found.url } }));
+    return;
+  }
+
+  if (cmd === "close") {
+    const pages = await ensureConnectedAndListPages();
+    const found = pickTab(pages, positional[0] || "1");
+    await fetch(`${CDP_BASE}/json/close/${found.id}`, { signal: AbortSignal.timeout(3000) });
+    const rem = await ensureConnectedAndListPages();
+    console.log(JSON.stringify({ ok: true, closed: { index: found.index, id: found.id, title: found.title, url: found.url }, remaining: rem.length }));
+    return;
+  }
+
+  if (cmd === "cookies") {
+    const domain = positional[0] || "";
+    const fmt = String(flags.format || "json").toLowerCase();
+    const cookies = await getAllCookies(domain);
+    let output = "";
+    if (fmt === "header") {
+      output = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
+    } else if (fmt === "netscape" || fmt === "txt") {
+      output = toNetscapeCookies(cookies);
+    } else {
+      output = JSON.stringify(cookies, null, 2);
+    }
+    if (flags.out) {
+      fs.writeFileSync(flags.out, output);
+      console.log(`Tersimpan ${cookies.length} cookie ke ${flags.out}`);
+    } else {
+      process.stdout.write(output.endsWith("\n") ? output : output + "\n");
+    }
+    return;
+  }
+
+  if (cmd === "storage") {
+    const pages = await ensureConnectedAndListPages();
+    const tab = pickTab(pages, positional[0] || flags.tab);
+    const data = await evalInTab(
+      tab,
+      `(() => {
+        const dump = (s) => {
+          const out = {};
+          try { for (let i = 0; i < s.length; i++) { const k = s.key(i); out[k] = s.getItem(k); } } catch {}
+          return out;
+        };
+        return { url: location.href, title: document.title, localStorage: dump(window.localStorage), sessionStorage: dump(window.sessionStorage) };
+      })()`
+    );
+    console.log(JSON.stringify(data, null, 2));
+    return;
+  }
+
+  if (cmd === "auth") {
+    const pages = await ensureConnectedAndListPages();
+    const q = positional[0] || flags.tab || "";
+    const tab = pickTab(pages, q || "1");
+    let hostFilter = q;
+    if (!hostFilter) {
+      try {
+        hostFilter = new URL(tab.url).hostname.replace(/^www\./, "");
+      } catch {
+        hostFilter = "";
+      }
+    }
+    const storage = await evalInTab(
+      tab,
+      `(() => {
+        const dump = (s) => {
+          const out = {};
+          try { for (let i = 0; i < s.length; i++) { const k = s.key(i); out[k] = s.getItem(k); } } catch {}
+          return out;
+        };
+        return { url: location.href, title: document.title, localStorage: dump(window.localStorage), sessionStorage: dump(window.sessionStorage) };
+      })()`
+    ).catch(() => ({ url: tab.url, title: tab.title, localStorage: {}, sessionStorage: {} }));
+
+    const cookies = await getAllCookies(hostFilter);
+    const authRe = /(token|auth|key|jwt|bearer|session|sid|secret|credential|csrf|clearance|user)/i;
+    const matchedKeys = {};
+    for (const [scope, bag] of [["localStorage", storage.localStorage], ["sessionStorage", storage.sessionStorage]]) {
+      for (const [k, v] of Object.entries(bag || {})) {
+        if (authRe.test(k)) matchedKeys[`${scope}.${k}`] = v;
+      }
+    }
+    for (const c of cookies) {
+      if (authRe.test(c.name)) matchedKeys[`cookie.${c.name}`] = c.value;
+    }
+
+    console.log(
+      JSON.stringify(
+        {
+          tab: { index: tab.index, title: tab.title, url: tab.url },
+          detectedAuthCandidates: matchedKeys,
+          cookieHeader: cookies.map((c) => `${c.name}=${c.value}`).join("; "),
+          localStorage: storage.localStorage,
+          sessionStorage: storage.sessionStorage,
+          cookies: cookies.map(({ name, value, domain, path: p, httpOnly, secure, expires }) => ({
+            name,
+            value,
+            domain,
+            path: p,
+            httpOnly,
+            secure,
+            expires
+          }))
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "eval") {
+    const expr = positional.join(" ").trim();
+    if (!expr) throw new Error("Ekspresi JS wajib diisi: browser-cli eval \"<kode_js>\"");
+    const pages = await ensureConnectedAndListPages();
+    const tab = pickTab(pages, flags.tab);
+    const val = await evalInTab(tab, expr);
+    if (typeof val === "string") console.log(val);
+    else console.log(JSON.stringify(val, null, 2));
+    return;
+  }
+
+  if (cmd === "text" || cmd === "html") {
+    const pages = await ensureConnectedAndListPages();
+    const tab = pickTab(pages, positional[0] || flags.tab);
+    const val = await evalInTab(
+      tab,
+      cmd === "text" ? "document.body ? document.body.innerText : ''" : "document.documentElement.outerHTML"
+    );
+    console.log(val || "");
+    return;
+  }
+
+  throw new Error(`Perintah '${cmd}' tidak dikenal. Jalankan 'browser-cli --help'.`);
+}
+
+main().catch((err) => {
+  console.error(`[browser-cli] Error: ${err.message}`);
+  process.exit(1);
+});

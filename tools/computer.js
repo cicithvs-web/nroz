@@ -9,7 +9,6 @@
  *   - Membuka URL & berpindah antar-tab di Browser Chromium GUI (profil permanen)
  */
 
-const { execFileSync } = require("child_process");
 const ctx = require("../bot/context");
 const {
   DISPLAY_NUM,
@@ -20,6 +19,8 @@ const {
   stopDesktopTunnel,
   getActiveDesktopTunnelUrl,
   captureDesktopScreenshot,
+  runDesktopXdotool,
+  typeDesktopTextSafe,
   listBrowserTabs,
   openBrowserUrl,
   activateBrowserTab,
@@ -39,41 +40,16 @@ function clampCoord(val, max) {
   return Math.max(0, Math.min(max, n));
 }
 
-function runXdotool(args, timeout = 5000) {
-  return execFileSync("xdotool", args, {
-    env: { ...process.env, DISPLAY: DISPLAY_NUM },
-    timeout,
-    encoding: "utf8"
-  });
+function runXdotool(args, sessionId, timeout = 5000) {
+  return runDesktopXdotool(args, { sessionId, timeout });
+}
+
+function typeTextSafe(text, sessionId) {
+  return typeDesktopTextSafe(text, { sessionId });
 }
 
 /**
- * Mengetik teks dengan aman & cepat:
- * Jika teks panjang (>12 karakter) atau mengandung simbol khusus/non-ASCII (seperti password, URL, email),
- * salin ke clipboard X11 (xclip) lalu paste dengan Ctrl+V agar 100% akurat & instan (fallback ke xdotool type).
- */
-function typeTextSafe(text) {
-  const str = String(text ?? "");
-  if (!str) return;
-  const needsClipboard = str.length > 12 || /[^a-zA-Z0-9 .,_-]/.test(str);
-  if (needsClipboard) {
-    try {
-      execFileSync("xclip", ["-selection", "clipboard"], {
-        env: { ...process.env, DISPLAY: DISPLAY_NUM },
-        input: str,
-        timeout: 3000
-      });
-      runXdotool(["key", "--clearmodifiers", "ctrl+v"]);
-      return;
-    } catch (_) {
-      // Fallback ke xdotool type jika xclip gagal
-    }
-  }
-  runXdotool(["type", "--clearmodifiers", "--delay", "20", "--", str], 15000);
-}
-
-/**
- * Mengambil screenshot layar komputer, mengirim ke Telegram (opsional), dan menjalankan analisis Vision ber-grid.
+ * Mengambil screenshot layar komputer di dalam sandbox sesi, mengirim ke Telegram (opsional), dan menjalankan analisis Vision ber-grid.
  */
 async function captureAndInspect({
   caption,
@@ -82,8 +58,9 @@ async function captureAndInspect({
   visualFocus = "",
   context = {}
 }) {
-  const shot = await captureDesktopScreenshot({ withGrid: true });
-  const tabs = await listBrowserTabs();
+  const sessionId = context.sessionId || "default";
+  const shot = await captureDesktopScreenshot({ withGrid: true, sessionId });
+  const tabs = await listBrowserTabs(sessionId);
   const activeTabInfo =
     tabs.length > 0
       ? `\n🌐 Tab Browser Terbuka (${tabs.length}):\n` +
@@ -137,8 +114,9 @@ async function toolComputerUse(args = {}) {
     return "❌ Parameter 'action' wajib diisi (start_desktop, screenshot, open_url, click, double_click, right_click, move, drag, scroll, type, key, list_tabs, switch_tab, close_tab, wait, stop_desktop).";
   }
 
+  const sessionId = args.sessionId || "default";
   const context = {
-    sessionId: args.sessionId,
+    sessionId,
     chatId: args.chatId,
     threadId: args.threadId,
     client: args.client,
@@ -147,33 +125,34 @@ async function toolComputerUse(args = {}) {
   };
 
   try {
-    await ensureDesktopServices({ startBrowser: true });
+    await ensureDesktopServices({ startBrowser: true, sessionId });
 
     // 1. start_desktop / get_desktop_link / status
     if (action === "start_desktop" || action === "get_desktop_link" || action === "status") {
       const duration = Math.min(Math.max(Number(args.duration_minutes) || 120, 5), 1440);
-      const tunnel = await startDesktopTunnel(duration);
-      const status = await getDesktopStatus();
+      const tunnel = await startDesktopTunnel(duration, { sessionId });
+      const status = await getDesktopStatus(sessionId);
       const tabLines =
         status.tabs.length > 0
           ? status.tabs.map((t) => `  ${t.index}. ${t.title} (${t.url})`).join("\n")
           : "  (Belum ada halaman dibuka)";
 
       return (
-        `🖥️ **Komputer Virtual GUI Aktif!**\n` +
+        `🖥️ **Unified Komputer Virtual GUI (Di Dalam Sandbox) Aktif!**\n` +
+        `• Container: \`${status.containerName}\` (100% satu \`localhost\` & filesystem dengan CLI terminal!)\n` +
         `• Resolusi Layar: \`${status.resolution}\` (Display \`${DISPLAY_NUM}\`)\n` +
         `• 🔗 **Link Live Desktop (Buka di HP/Laptop)**:\n${tunnel.url}\n` +
         `• Durasi Link: ${duration} menit (otomatis login tanpa ketik password)\n` +
         `• Tab Browser Aktif (${status.tabs.length}):\n${tabLines}\n\n` +
-        `💡 User bisa membuka link di atas untuk menonton secara live atau ikut mengklik/mengetik langsung di layar komputer bersama AI.`
+        `💡 Sesi login web di layar ini langsung sinkron dengan CLI sandbox (\`browser-cli auth\`, \`browser-cli cookies\`, callback \`http://localhost:PORT\`, & \`/workspace/Downloads\`).`
       );
     }
 
     // 2. stop_desktop
     if (action === "stop_desktop") {
-      const stopped = stopDesktopTunnel();
+      const stopped = stopDesktopTunnel(sessionId);
       return stopped
-        ? "🛑 Link publik Cloudflare Tunnel untuk Live Desktop telah ditutup (komputer & browser tetap hidup di latar belakang)."
+        ? "🛑 Link publik Cloudflare Tunnel untuk Live Desktop telah ditutup (komputer & sesi browser di sandbox tetap hidup)."
         : "ℹ️ Tidak ada link tunnel Live Desktop yang sedang terbuka.";
     }
 
@@ -187,7 +166,7 @@ async function toolComputerUse(args = {}) {
         visualFocus: args.visual_focus || "",
         context
       });
-      const tunnelUrl = getActiveDesktopTunnelUrl();
+      const tunnelUrl = getActiveDesktopTunnelUrl(sessionId);
       return (
         `📸 Screenshot layar komputer berhasil diambil${sendToChat ? " dan dikirim ke Telegram" : ""}.\n` +
         (tunnelUrl ? `🔗 Link Live Desktop: ${tunnelUrl}\n` : "") +
@@ -198,7 +177,7 @@ async function toolComputerUse(args = {}) {
     // 4. open_url
     if (action === "open_url") {
       if (!args.url) return "❌ Parameter 'url' wajib diisi untuk action='open_url'.";
-      const res = await openBrowserUrl(args.url, { newTab: Boolean(args.new_tab) });
+      const res = await openBrowserUrl(args.url, { newTab: Boolean(args.new_tab), sessionId });
       await sleep(1800);
       const info = await captureAndInspect({
         caption: `🌐 Membuka ${res.url}`,
@@ -207,12 +186,12 @@ async function toolComputerUse(args = {}) {
         visualFocus: args.visual_focus || `Halaman ${res.url} baru dibuka`,
         context
       });
-      return `✅ Berhasil membuka URL di Chromium GUI: ${res.url} (total ${res.tabCount} tab).\n${info}`;
+      return `✅ Berhasil membuka URL di Chromium GUI Sandbox: ${res.url} (total ${res.tabCount} tab).\n${info}`;
     }
 
     // 5. list_tabs
     if (action === "list_tabs") {
-      const tabs = await listBrowserTabs();
+      const tabs = await listBrowserTabs(sessionId);
       if (tabs.length === 0) return "ℹ️ Belum ada tab browser yang terbuka.";
       return (
         `🌐 Daftar Tab Browser Terbuka (${tabs.length}):\n` +
@@ -226,7 +205,7 @@ async function toolComputerUse(args = {}) {
       if (target === undefined || target === null) {
         return "❌ Parameter 'tab' (nomor urut tab 1, 2, ... atau kata kunci judul/URL) wajib diisi untuk switch_tab.";
       }
-      const res = await activateBrowserTab(target);
+      const res = await activateBrowserTab(target, sessionId);
       if (!res.ok) return `❌ ${res.error}`;
       await sleep(500);
       const info = await captureAndInspect({
@@ -240,7 +219,7 @@ async function toolComputerUse(args = {}) {
     // 7. close_tab
     if (action === "close_tab") {
       const target = args.tab ?? args.index ?? 1;
-      const res = await closeBrowserTab(target);
+      const res = await closeBrowserTab(target, sessionId);
       if (!res.ok) return `❌ ${res.error}`;
       await sleep(400);
       return `✅ Tab "${res.closed.title}" (${res.closed.url}) ditutup. Sisa ${res.remaining} tab.`;
@@ -252,28 +231,28 @@ async function toolComputerUse(args = {}) {
       if (!targetText) {
         return "❌ Parameter 'target_text' (atau 'text') wajib diisi untuk action='click_text' (contoh: 'Sign in', 'Kirim Kode', 'Email').";
       }
-      const found = await findElementByTextViaCDP(targetText);
+      const found = await findElementByTextViaCDP(targetText, sessionId);
       if (!found || !found.found) {
         return `❌ Elemen dengan teks/label "${targetText}" tidak ditemukan di tab aktif (${found?.error || "coba gunakan screenshot + click koordinat (x,y)"}).`;
       }
       const x = clampCoord(found.x, SCREEN_WIDTH);
       const y = clampCoord(found.y, SCREEN_HEIGHT);
-      runXdotool(["mousemove", String(x), String(y), "click", "1"]);
+      runXdotool(["mousemove", String(x), String(y), "click", "1"], sessionId);
 
       let extraDesc = "";
       const inputToType = args.input_text !== undefined ? String(args.input_text) : "";
       if (inputToType.length > 0) {
         await sleep(180);
         if (args.clear_first) {
-          runXdotool(["key", "--clearmodifiers", "ctrl+a", "BackSpace"]);
+          runXdotool(["key", "--clearmodifiers", "ctrl+a", "BackSpace"], sessionId);
           await sleep(80);
         }
-        typeTextSafe(inputToType);
+        typeTextSafe(inputToType, sessionId);
         extraDesc += `, lalu mengetik "${inputToType.slice(0, 40)}"`;
       }
       if (args.press_enter) {
         await sleep(120);
-        runXdotool(["key", "--clearmodifiers", "Return"]);
+        runXdotool(["key", "--clearmodifiers", "Return"], sessionId);
         extraDesc += ", lalu menekan Enter";
       }
 
@@ -296,16 +275,16 @@ async function toolComputerUse(args = {}) {
       }
 
       if (action === "move") {
-        runXdotool(["mousemove", String(x), String(y)]);
+        runXdotool(["mousemove", String(x), String(y)], sessionId);
         return `✅ Kursor mouse dipindahkan ke (${x}, ${y}).`;
       }
 
       if (action === "click") {
-        runXdotool(["mousemove", String(x), String(y), "click", "1"]);
+        runXdotool(["mousemove", String(x), String(y), "click", "1"], sessionId);
       } else if (action === "double_click") {
-        runXdotool(["mousemove", String(x), String(y), "click", "--repeat", "2", "--delay", "80", "1"]);
+        runXdotool(["mousemove", String(x), String(y), "click", "--repeat", "2", "--delay", "80", "1"], sessionId);
       } else if (action === "right_click") {
-        runXdotool(["mousemove", String(x), String(y), "click", "3"]);
+        runXdotool(["mousemove", String(x), String(y), "click", "3"], sessionId);
       }
 
       // Kombo praktis: klik kotak input lalu langsung ketik teks & tekan Enter dalam 1 langkah
@@ -313,15 +292,15 @@ async function toolComputerUse(args = {}) {
       if (typeof args.text === "string" && args.text.length > 0) {
         await sleep(180);
         if (args.clear_first) {
-          runXdotool(["key", "--clearmodifiers", "ctrl+a", "BackSpace"]);
+          runXdotool(["key", "--clearmodifiers", "ctrl+a", "BackSpace"], sessionId);
           await sleep(80);
         }
-        typeTextSafe(args.text);
+        typeTextSafe(args.text, sessionId);
         extraDesc += `, mengetik "${args.text.slice(0, 40)}"`;
       }
       if (args.press_enter) {
         await sleep(120);
-        runXdotool(["key", "--clearmodifiers", "Return"]);
+        runXdotool(["key", "--clearmodifiers", "Return"], sessionId);
         extraDesc += ", lalu menekan Enter";
       }
 
@@ -348,18 +327,21 @@ async function toolComputerUse(args = {}) {
       if (x === null || y === null || toX === null || toY === null) {
         return "❌ Parameter 'x', 'y', 'to_x', dan 'to_y' wajib diisi angka untuk action='drag'.";
       }
-      runXdotool([
-        "mousemove",
-        String(x),
-        String(y),
-        "mousedown",
-        "1",
-        "mousemove",
-        String(toX),
-        String(toY),
-        "mouseup",
-        "1"
-      ]);
+      runXdotool(
+        [
+          "mousemove",
+          String(x),
+          String(y),
+          "mousedown",
+          "1",
+          "mousemove",
+          String(toX),
+          String(toY),
+          "mouseup",
+          "1"
+        ],
+        sessionId
+      );
       await sleep(500);
       const info = await captureAndInspect({
         sendToChat: Boolean(args.send_to_chat),
@@ -377,12 +359,12 @@ async function toolComputerUse(args = {}) {
         const x = clampCoord(args.x, SCREEN_WIDTH);
         const y = clampCoord(args.y, SCREEN_HEIGHT);
         if (x !== null && y !== null) {
-          runXdotool(["mousemove", String(x), String(y)]);
+          runXdotool(["mousemove", String(x), String(y)], sessionId);
         }
       }
       // Button X11: 4=up, 5=down, 6=left, 7=right
       const btn = dir === "up" ? "4" : dir === "left" ? "6" : dir === "right" ? "7" : "5";
-      runXdotool(["click", "--repeat", String(amount), "--delay", "40", btn]);
+      runXdotool(["click", "--repeat", String(amount), "--delay", "40", btn], sessionId);
       await sleep(500);
       const info = await captureAndInspect({
         sendToChat: Boolean(args.send_to_chat),
@@ -397,13 +379,13 @@ async function toolComputerUse(args = {}) {
       const text = String(args.text ?? "");
       if (!text) return "❌ Parameter 'text' wajib diisi untuk action='type'.";
       if (args.clear_first) {
-        runXdotool(["key", "--clearmodifiers", "ctrl+a", "BackSpace"]);
+        runXdotool(["key", "--clearmodifiers", "ctrl+a", "BackSpace"], sessionId);
         await sleep(80);
       }
-      typeTextSafe(text);
+      typeTextSafe(text, sessionId);
       if (args.press_enter) {
         await sleep(100);
-        runXdotool(["key", "--clearmodifiers", "Return"]);
+        runXdotool(["key", "--clearmodifiers", "Return"], sessionId);
       }
       if (args.auto_screenshot === false) {
         return `✅ Berhasil mengetik teks (${text.length} karakter)${args.press_enter ? " + Enter" : ""}.`;
@@ -423,7 +405,7 @@ async function toolComputerUse(args = {}) {
       if (!key) {
         return "❌ Parameter 'key' wajib diisi untuk action='key' (contoh: 'Return', 'Tab', 'Escape', 'ctrl+t', 'ctrl+w', 'ctrl+l', 'BackSpace').";
       }
-      runXdotool(["key", "--clearmodifiers", key]);
+      runXdotool(["key", "--clearmodifiers", key], sessionId);
       if (args.auto_screenshot === false) {
         return `✅ Berhasil menekan tombol '${key}'.`;
       }

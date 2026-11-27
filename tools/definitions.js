@@ -9,12 +9,14 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "run_command",
       description:
-        "Menjalankan perintah shell di dalam Persistent Docker Sandbox v2 (Ubuntu 24.04 Golden Image + /opt/shared) terisolasi. " +
-        "SUDAH TERPASANG LANGSUNG (JANGAN apt/pip install ulang!): Python 3.12, Node.js 22 (npm, pnpm, yarn, tsx, typescript, serve), " +
+        "Menjalankan perintah shell di dalam Persistent Docker Sandbox v3 (Ubuntu 24.04 Golden Image + Unified Browser noVNC + /opt/shared). " +
+        "SUDAH TERPASANG LANGSUNG (JANGAN apt/pip install ulang!): Python 3.12, Node.js 22 (npm, pnpm, yarn, tsx, typescript, serve, playwright-core), " +
+        "Chromium GUI + 'browser-cli' + 'xdg-open' (100% menyatu satu localhost & CDP 127.0.0.1:9222 dengan layar Live Desktop noVNC!), " +
         "ffmpeg, ffprobe, sox, imagemagick, webp, librsvg2-bin, graphviz, poppler-utils, mupdf-tools (mutool), qpdf, ghostscript, pandoc, " +
         "tesseract-ocr (eng+ind), sqlite3, psql, redis-cli, ripgrep (rg), fd, jq, Blender 4.2, serta library Python lengkap " +
         "(numpy, scipy, pandas, matplotlib, seaborn, plotly, pillow, opencv-python, qrcode, yt-dlp, pypdf, pdfplumber, reportlab, fpdf2, weasyprint, " +
         "python-docx, openpyxl, xlsxwriter, python-pptx, requests, httpx, beautifulsoup4, fastapi, uvicorn, flask). " +
+        "SINKRONISASI LOGIN WEB <-> CLI: sesi web yang sudah login di noVNC dapat langsung diambil auth key/token/cookie-nya dari terminal dengan 'browser-cli auth [domain]', 'browser-cli cookies [domain] --format header|netscape', 'browser-cli storage', atau callback OAuth 'http://localhost:<port>/callback'; file unduhan browser masuk ke '/workspace/Downloads'. " +
         "Paket tambahan yang kamu install lewat pip / npm -g / apt-get otomatis tersimpan bersama di /opt/shared lintas sesi. " +
         "Starter template siap salin tersedia di /opt/templates/ (fastapi-starter, node-ts-api, web-tailwind-starter, python-data-report). " +
         "PATH: folder kerja kamu di-mount sebagai /workspace. " +
@@ -1240,7 +1242,8 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "computer_use",
       description:
-        "Mengendalikan Komputer Virtual GUI (Layar Desktop 1280x720 + Browser Chromium GUI dengan profil & tab permanen + Live Web VNC). " +
+        "Mengendalikan Unified Komputer Virtual GUI di DALAM Sandbox Sesi (Layar Desktop 1280x720 + Browser Chromium GUI satu localhost/CDP 127.0.0.1:9222 dengan terminal CLI + Live Web noVNC). " +
+        "Seluruh sesi login web, callback OAuth CLI (http://localhost:PORT/callback), file download (/workspace/Downloads), & ekstraksi auth key via 'browser-cli auth' di run_command 100% sinkron! " +
         "Kemampuan utama: " +
         "• 'start_desktop': menyalakan komputer virtual & menghasilkan Link Live Desktop (noVNC Cloudflare Tunnel) agar user bisa menonton/mengklik layar secara live dari HP/Laptop. " +
         "• 'screenshot': memotret layar komputer 1280x720 (lengkap dengan penggaris koordinat X/Y dan analisis Vision). " +

@@ -19,18 +19,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tesseract-ocr tesseract-ocr-eng tesseract-ocr-ind \
     libpango-1.0-0 libpangocairo-1.0-0 libcairo2 libgdk-pixbuf-2.0-0 libffi-dev shared-mime-info \
     fontconfig fonts-liberation fonts-dejavu-core fonts-noto-core fonts-noto-color-emoji fonts-freefont-ttf \
-    libnss3 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 \
-    libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 \
-    libxi6 libxxf86vm1 libxrender1 libgl1 libegl1 libsm6 xvfb \
+    libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 \
+    libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libxshmfence1 \
+    libxi6 libxxf86vm1 libxrender1 libgl1 libegl1 libsm6 \
+    xvfb fluxbox x11vnc novnc python3-websockify xdotool scrot xclip dbus-x11 x11-xserver-utils \
     python3 python3-pip python3-venv python3-dev \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && if [ -d /usr/share/novnc ] && [ ! -f /usr/share/novnc/index.html ]; then \
+         printf '<!DOCTYPE html><html><head><meta charset="utf-8"><script>const q=window.location.search||"?autoconnect=true&resize=scale";window.location.replace("/vnc.html"+q+window.location.hash);</script></head><body>Redirecting...</body></html>\n' > /usr/share/novnc/index.html; \
+       fi \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
 
-# ── 2. Global Node Tooling (baked into read-only base layer) ───────────────
-RUN npm install -g pnpm yarn typescript tsx serve \
+# ── 2. Global Node Tooling + Playwright Chromium GUI di Dalam Sandbox ───────
+ENV PLAYWRIGHT_BROWSERS_PATH="/opt/ms-playwright"
+RUN npm install -g pnpm yarn typescript tsx serve playwright-core \
+    && npx -y playwright@1.51.1 install chromium \
     && npm cache clean --force
 
 # ── 3. Heavy Scientific/Vision/Data Python Packages via Fast Ubuntu Mirror ─
@@ -61,27 +67,40 @@ RUN BLENDER_VERSION="4.2.0" \
     && ln -sf /opt/blender/blender /usr/local/bin/blender \
     && rm -f /tmp/blender.tar.xz
 
-# ── 6. Concurrency-Safe Shared Package Wrappers (/opt/shared + flock) & Starter Templates ──
+# ── 6. Concurrency-Safe Shared Package Wrappers (/opt/shared + flock), Unified Browser CLI & Starter Templates ──
 COPY sandbox-scripts/pip /usr/local/sbin/pip
 COPY sandbox-scripts/npm /usr/local/sbin/npm
 COPY sandbox-scripts/apt-get /usr/local/sbin/apt-get
 COPY sandbox-scripts/sync-shared-apt /usr/local/bin/sync-shared-apt
+COPY sandbox-scripts/nroz-chromium /usr/local/bin/nroz-chromium
+COPY sandbox-scripts/start-sandbox-desktop /usr/local/bin/start-sandbox-desktop
+COPY sandbox-scripts/browser-cli /usr/local/bin/browser-cli
+COPY sandbox-scripts/xdg-open /usr/local/bin/xdg-open
 COPY sandbox-templates/ /opt/templates/
 
-RUN mkdir -p /opt/shared /opt/templates \
+RUN mkdir -p /opt/shared /opt/templates /opt/browser-profile \
     && cp /usr/local/sbin/pip /usr/local/sbin/pip3 \
     && cp /usr/local/sbin/apt-get /usr/local/sbin/apt \
     && chmod +x /usr/local/sbin/pip /usr/local/sbin/pip3 /usr/local/sbin/npm \
-       /usr/local/sbin/apt-get /usr/local/sbin/apt /usr/local/bin/sync-shared-apt
+       /usr/local/sbin/apt-get /usr/local/sbin/apt /usr/local/bin/sync-shared-apt \
+       /usr/local/bin/nroz-chromium /usr/local/bin/start-sandbox-desktop \
+       /usr/local/bin/browser-cli /usr/local/bin/xdg-open \
+    && ln -sf /usr/local/bin/nroz-chromium /usr/local/bin/chromium \
+    && ln -sf /usr/local/bin/nroz-chromium /usr/local/bin/chromium-browser \
+    && ln -sf /usr/local/bin/nroz-chromium /usr/local/bin/google-chrome \
+    && ln -sf /usr/local/bin/xdg-open /usr/local/bin/sensible-browser \
+    && ln -sf /usr/local/bin/xdg-open /usr/local/bin/x-www-browser
 
-ENV PYTHONUSERBASE="/opt/shared/pyuser" \
+ENV DISPLAY=":99" \
+    BROWSER="/usr/local/bin/xdg-open" \
+    PYTHONUSERBASE="/opt/shared/pyuser" \
     PIP_CACHE_DIR="/opt/shared/cache/pip" \
     UV_CACHE_DIR="/opt/shared/cache/uv" \
     NPM_CONFIG_PREFIX="/opt/shared/npm" \
     NPM_CONFIG_CACHE="/opt/shared/cache/npm" \
     PATH="/root/.local/bin:/opt/shared/bin:/opt/shared/pyuser/bin:/opt/shared/npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
-LABEL nroz.image.v="2"
+LABEL nroz.image.v="3"
 
 WORKDIR /workspace
 

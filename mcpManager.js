@@ -13,7 +13,7 @@ const { StdioClientTransport } = require("./node_modules/@modelcontextprotocol/s
 const { resolveInWorkspace } = require("./lib/pathGuard");
 const { fixMcpArgs, describeArgsShape } = require("./lib/mcpArgs");
 const { toSandboxPath } = require("./tools/common");
-const { ensureDesktopServices } = require("./desktopManager.js");
+const { ensureHostCdpProxy, switchActiveCdpSession } = require("./desktopManager.js");
 
 const CONFIG_PATH = path.join(__dirname, "mcp_servers.json");
 
@@ -56,9 +56,9 @@ function loadMcpConfig() {
 async function connectServer(serverName, serverCfg) {
   if (serverName === "browser") {
     try {
-      await ensureDesktopServices({ startBrowser: true });
+      await ensureHostCdpProxy();
     } catch (err) {
-      console.warn("[MCP] Gagal menyiapkan layanan Virtual Desktop sebelum browser MCP:", err.message);
+      console.warn("[MCP] Gagal menyiapkan jembatan CDP Host sebelum browser MCP:", err.message);
     }
   }
   const env = { ...process.env, ...(serverCfg.env || {}) };
@@ -287,14 +287,21 @@ async function callMcpTool(name, args = {}, context = {}) {
     const { args: callArgs, fixes } = fixMcpArgs(originalName, cleanArgs, context);
     if (fixes.length) console.log(`[MCP] Argumen '${name}' dibetulkan: ${fixes.join("; ")}`);
 
-    // Kalau proses MCP mati (crash/OOM), sambung ulang sekali lalu ulangi panggilannya.
+    // Arahkan jembatan CDP Host ke container sandbox milik sesi aktif sebelum memanggil browser MCP
+    let forceSessionReconnect = false;
+    if (serverName === "browser") {
+      const { switched } = await switchActiveCdpSession(context.sessionId || "default");
+      forceSessionReconnect = Boolean(switched);
+    }
+
+    // Kalau proses MCP mati (crash/OOM) atau sesi sandbox berpindah, sambung ulang ke target CDP sesi aktif.
     let result;
     try {
-      const client = await getLiveClient(serverName);
+      const client = await getLiveClient(serverName, { forceReconnect: forceSessionReconnect });
       result = await client.callTool({ name: originalName, arguments: callArgs });
     } catch (err) {
-      if (!isConnectionError(err)) throw err;
-      console.warn(`[MCP] Panggilan '${name}' gagal karena koneksi putus (${err.message}); mencoba sambung ulang.`);
+      if (!isConnectionError(err) && serverName !== "browser") throw err;
+      console.warn(`[MCP] Panggilan '${name}' gagal (${err.message}); mencoba sambung ulang.`);
       const client = await getLiveClient(serverName, { forceReconnect: true });
       result = await client.callTool({ name: originalName, arguments: callArgs });
     }

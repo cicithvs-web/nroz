@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Wrapper Chromium di dalam Docker Sandbox Nroz v3:
+# Menemukan binary Chromium (Playwright / sistem) & otomatis menyertakan --no-sandbox saat berjalan sebagai root.
+set -euo pipefail
+
+CHROME_BIN=""
+for candidate in \
+  /opt/ms-playwright/chromium-*/chrome-linux64/chrome \
+  /opt/host-playwright/chromium-*/chrome-linux64/chrome \
+  /usr/bin/google-chrome-stable \
+  /usr/bin/google-chrome \
+  /usr/bin/chromium-bin; do
+  if [ -x "$candidate" ]; then
+    CHROME_BIN="$candidate"
+    break
+  fi
+done
+
+if [ -z "$CHROME_BIN" ]; then
+  echo "[nroz-chromium] Binary Chromium tidak ditemukan di /opt/ms-playwright atau /usr/bin." >&2
+  exit 127
+fi
+
+EXTRA_FLAGS=()
+if [ "$(id -u)" = "0" ]; then
+  HAS_NO_SANDBOX=0
+  for arg in "$@"; do
+    case "$arg" in
+      --no-sandbox|--no-sandbox=*) HAS_NO_SANDBOX=1 ;;
+    esac
+  done
+  if [ "$HAS_NO_SANDBOX" -eq 0 ]; then
+    EXTRA_FLAGS+=("--no-sandbox" "--disable-setuid-sandbox" "--disable-dev-shm-usage")
+  fi
+fi
+
+exec "$CHROME_BIN" "${EXTRA_FLAGS[@]}" "$@"

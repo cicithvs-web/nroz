@@ -71,18 +71,19 @@ async function toolAskUser({
   const chatIdStr = String(chatId);
   const sendOpts = threadId ? { message_thread_id: threadId } : {};
 
-  // Jika include_desktop aktif, kirim screenshot layar terkini & siapkan link Live Desktop (noVNC)
+  // Jika include_desktop aktif, kirim screenshot layar terkini & siapkan link Live Desktop (noVNC) milik sesi
+  const activeSid = String(sessionId || chatIdStr);
   let desktopUrl = null;
   if (include_desktop) {
     try {
-      const shot = await captureDesktopScreenshot({ withGrid: false });
+      const shot = await captureDesktopScreenshot({ withGrid: false, sessionId: activeSid });
       if (ctx.bot.sendPhoto) {
         await ctx.bot.sendPhoto(
           chatIdStr,
           shot.rawBuffer,
           {
             ...sendOpts,
-            caption: "🖥️ Tampilan layar komputer saat ini (menunggu input/tindakanmu)"
+            caption: "🖥️ Tampilan layar komputer sandbox saat ini (menunggu input/tindakanmu)"
           },
           { filename: "desktop_prompt.png", contentType: "image/png" }
         );
@@ -93,7 +94,7 @@ async function toolAskUser({
     }
 
     try {
-      const tunnel = await startDesktopTunnel(120);
+      const tunnel = await startDesktopTunnel(120, { sessionId: activeSid });
       desktopUrl = tunnel?.url || null;
     } catch (err) {
       console.warn("[AskUser] Gagal membuka tunnel desktop:", err.message);

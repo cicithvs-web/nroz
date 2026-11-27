@@ -128,7 +128,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   check "Chrome Headless Shell (Remotion)" "[ -d remotion-engine/node_modules/.remotion/chrome-headless-shell ]" "cd remotion-engine && npx remotion browser ensure"
   check "Browser MCP & Desktop (Playwright Chromium)" "ls /root/.cache/ms-playwright/chromium-*/chrome-linux64/chrome >/dev/null 2>&1" "npx -y @playwright/mcp@0.0.83 install-browser --with-deps chromium"
   check "venv TTS (/opt/voice-env)" "[ -x /opt/voice-env/bin/edge-tts ]" "dibuat otomatis saat TTS pertama dipakai"
-  check "image sandbox Docker v2 (Golden Image + /opt/shared)" "[ \"\$(docker image inspect -f '{{index .Config.Labels \"nroz.image.v\"}}' nroz-sandbox:latest 2>/dev/null)\" = '2' ]" "docker build -f Dockerfile.sandbox -t nroz-sandbox:latest ."
+  check "image sandbox Docker v3 (Unified Browser + Golden Image + /opt/shared)" "[ \"\$(docker image inspect -f '{{index .Config.Labels \"nroz.image.v\"}}' nroz-sandbox:latest 2>/dev/null)\" = '3' ]" "docker build -f Dockerfile.sandbox -t nroz-sandbox:latest ."
   check "swap aktif" "[ \"\$(awk '/^SwapTotal/ {print \$2}' /proc/meminfo)\" -gt 102400 ]" "bash scripts/setup-vps.sh --swap-mb=4096"
   check "libnss3 (dipakai Chrome headless)" "ldconfig -p | grep -q libnss3" "bash scripts/setup-vps.sh"
   check "proses bot jalan di pm2" "pm2 describe $PM2_APP" "bash scripts/setup-vps.sh"
@@ -340,16 +340,17 @@ say "Menyiapkan venv edge-tts dan Whisper (/opt/voice-env)"
 node -e "require('./ttsManager').ensureVoiceEnv().then(()=>console.log('  voice-env siap')).catch(e=>{console.warn('  voice-env belum siap:', e.message)})"
 [ -x /opt/voice-env/bin/pip ] && /opt/voice-env/bin/pip install --quiet faster-whisper
 
-# ---------------------------------------------------------------- sandbox image v2 + /opt/shared
+# ---------------------------------------------------------------- sandbox image v3 + /opt/shared + unified browser
 mkdir -p workspace sandbox-data/shared/.locks sandbox-data/shared/bin sandbox-data/shared/pyuser \
          sandbox-data/shared/npm sandbox-data/shared/cache/pip sandbox-data/shared/cache/npm \
-         sandbox-data/shared/cache/uv sandbox-data/shared/apt/deb-pool
+         sandbox-data/shared/cache/uv sandbox-data/shared/apt/deb-pool \
+         sandbox-data/browser-profiles sandbox-data/homes
 
 CURRENT_SANDBOX_VER="$(docker image inspect -f '{{index .Config.Labels "nroz.image.v"}}' nroz-sandbox:latest 2>/dev/null || true)"
-if [ "$CURRENT_SANDBOX_VER" = "2" ]; then
-  say "Golden Image sandbox v2 sudah siap, lewati"
+if [ "$CURRENT_SANDBOX_VER" = "3" ]; then
+  say "Unified Golden Image sandbox v3 sudah siap, lewati"
 else
-  say "Membangun Golden Image sandbox Docker v2 (Python 3.12 lengkap, Node 22, FFmpeg, Pandoc, Tesseract, Blender, /opt/shared)"
+  say "Membangun Unified Golden Image sandbox Docker v3 (Browser noVNC + Chromium + browser-cli + Python 3.12 + Node 22 + Blender + /opt/shared)"
   docker build -f Dockerfile.sandbox -t nroz-sandbox:latest "$ROOT_DIR"
 fi
 

@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# start-sandbox-desktop — Menyalakan Virtual Desktop GUI & Chromium Persistent di DALAM Docker Sandbox
+# Layanan yang dinyalakan di container sesi ini:
+#   - DISPLAY=:99 (Xvfb 1280x720x24 + Fluxbox)
+#   - x11vnc (127.0.0.1:5999) + websockify/noVNC (0.0.0.0:6080)
+#   - Chromium GUI dengan profil permanen (/opt/browser-profile) & folder unduhan (/workspace/Downloads)
+#   - CDP lokal (127.0.0.1:9222 untuk CLI di sandbox) + bridge internal socat (0.0.0.0:9223 untuk Host/MCP)
+set -euo pipefail
+
+START_BROWSER=1
+JSON_OUT=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-browser) START_BROWSER=0 ;;
+    --json) JSON_OUT=1 ;;
+  esac
+done
+
+DISPLAY_NUM=":99"
+SCREEN_W="1280"
+SCREEN_H="720"
+VNC_PORT="5999"
+NOVNC_PORT="6080"
+CDP_PORT="9222"
+CDP_BRIDGE_PORT="9223"
+PROFILE_DIR="/opt/browser-profile"
+DOWNLOAD_DIR="/workspace/Downloads"
+TOKEN_FILE="${PROFILE_DIR}/.vnc_token"
+LOCK_FILE="/tmp/nroz-desktop-init.lock"
+
+mkdir -p "$PROFILE_DIR/Default" "$DOWNLOAD_DIR" /root/.fluxbox /tmp
+
+# Jembatan symlink path host -> /workspace agar upload file via MCP Playwright CDP tetap tembus 1:1
+if [ -n "${HOST_WORKSPACE:-}" ] && [ "${HOST_WORKSPACE}" != "/workspace" ] && [ ! -e "${HOST_WORKSPACE}" ]; then
+  mkdir -p "$(dirname "${HOST_WORKSPACE}")" 2>/dev/null || true
+  ln -sfn /workspace "${HOST_WORKSPACE}" 2>/dev/null || true
+fi
+
+# Symlink referensi cepat di /workspace/.browser-profile -> /opt/browser-profile (jika belum ada)
+if [ ! -e "/workspace/.browser-profile" ]; then
+  ln -sfn "$PROFILE_DIR" "/workspace/.browser-profile" 2>/dev/null || true
+fi
+
+port_open() {
+  local host="$1"
+  local port="$2"
+  nc -z -w 1 "$host" "$port" >/dev/null 2>&1
+}
+
+display_ready() {
+  [ -S "/tmp/.X11-unix/X99" ] && xset -display "$DISPLAY_NUM" q >/dev/null 2>&1
+}
+
+exec 9>"$LOCK_FILE"
+flock -w 30 9
+
+# Token password VNC per sesi
+if [ -n "${DESKTOP_VNC_PASSWORD:-}" ]; then
+  VNC_PASS="$DESKTOP_VNC_PASSWORD"
+elif [ -s "$TOKEN_FILE" ]; then
+  VNC_PASS="$(tr -d ' \r\n' < "$TOKEN_FILE")"
+else
+  VNC_PASS="$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+  printf "%s" "$VNC_PASS" > "$TOKEN_FILE"
+  chmod 600 "$TOKEN_FILE" 2>/dev/null || true
+fi
+
+# Pastikan Preferences Chromium mengarahkan semua file download ke /workspace/Downloads tanpa dialog
+node -e '
+const fs = require("fs");
+const p = "/opt/browser-profile/Default/Preferences";
+let pref = {};
+try { pref = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
+pref.download = Object.assign({}, pref.download, {
+  default_directory: "/workspace/Downloads",
+  prompt_for_download: false,
+  directory_upgrade: true
+});
+pref.savefile = Object.assign({}, pref.savefile, {
+  default_directory: "/workspace/Downloads"
+});
+fs.writeFileSync(p, JSON.stringify(pref));
+' 2>/dev/null || true
+
+# 1. Xvfb :99
+if ! display_ready; then
+  rm -f /tmp/.X99-lock
+  nohup Xvfb "$DISPLAY_NUM" -screen 0 "${SCREEN_W}x${SCREEN_H}x24" -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+  for _ in $(seq 1 25); do
+    display_ready && break
+    sleep 0.15
+  done
+fi
+
+# 2. Fluxbox Window Manager
+if [ ! -f /root/.fluxbox/init ]; then
+  cat > /root/.fluxbox/init <<'EOF'
+session.screen0.toolbar.visible:	false
+session.screen0.slit.autoHide:	true
+session.screen0.focusModel:	ClickToFocus
+session.screen0.windowPlacement:	RowSmartPlacement
+session.screen0.workspaces:	1
+EOF
+fi
+if ! pgrep -x fluxbox >/dev/null 2>&1; then
+  DISPLAY="$DISPLAY_NUM" nohup fluxbox -display "$DISPLAY_NUM" >/tmp/fluxbox.log 2>&1 &
+  sleep 0.25
+fi
+
+# 3. x11vnc (127.0.0.1:5999)
+if ! port_open 127.0.0.1 "$VNC_PORT"; then
+  nohup x11vnc -display "$DISPLAY_NUM" -forever -shared -rfbport "$VNC_PORT" -localhost -passwd "$VNC_PASS" -noxdamage -quiet >/tmp/x11vnc.log 2>&1 &
+  for _ in $(seq 1 20); do
+    port_open 127.0.0.1 "$VNC_PORT" && break
+    sleep 0.15
+  done
+fi
+
+# 4. websockify + noVNC (0.0.0.0:6080 -> 127.0.0.1:5999)
+if ! port_open 127.0.0.1 "$NOVNC_PORT"; then
+  nohup websockify --web /usr/share/novnc/ "0.0.0.0:${NOVNC_PORT}" "127.0.0.1:${VNC_PORT}" >/tmp/websockify.log 2>&1 &
+  for _ in $(seq 1 20); do
+    port_open 127.0.0.1 "$NOVNC_PORT" && break
+    sleep 0.15
+  done
+fi
+
+# 5. Socat CDP Bridge internal container (0.0.0.0:9223 -> 127.0.0.1:9222) agar Host Nroz & MCP bisa terhubung
+if ! port_open 127.0.0.1 "$CDP_BRIDGE_PORT"; then
+  nohup socat "TCP-LISTEN:${CDP_BRIDGE_PORT},bind=0.0.0.0,reuseaddr,fork" "TCP:127.0.0.1:${CDP_PORT}" >/tmp/cdp-bridge.log 2>&1 &
+  for _ in $(seq 1 15); do
+    port_open 127.0.0.1 "$CDP_BRIDGE_PORT" && break
+    sleep 0.1
+  done
+fi
+
+# 6. Chromium GUI Persistent Profile (CDP 127.0.0.1:9222)
+if [ "$START_BROWSER" -eq 1 ] && ! port_open 127.0.0.1 "$CDP_PORT"; then
+  rm -f "${PROFILE_DIR}/SingletonLock" "${PROFILE_DIR}/SingletonCookie" "${PROFILE_DIR}/SingletonSocket"
+  DISPLAY="$DISPLAY_NUM" nohup /usr/local/bin/nroz-chromium \
+    --no-sandbox \
+    --disable-setuid-sandbox \
+    --disable-dev-shm-usage \
+    --disable-gpu \
+    --no-first-run \
+    --no-default-browser-check \
+    --disable-infobars \
+    --disable-blink-features=AutomationControlled \
+    --password-store=basic \
+    --renderer-process-limit=4 \
+    --js-flags=--max-old-space-size=512 \
+    --restore-last-session \
+    "--user-data-dir=${PROFILE_DIR}" \
+    "--remote-debugging-port=${CDP_PORT}" \
+    --remote-debugging-address=127.0.0.1 \
+    --window-position=0,0 \
+    "--window-size=${SCREEN_W},${SCREEN_H}" \
+    --start-maximized \
+    about:blank >/tmp/chromium.log 2>&1 &
+
+  for _ in $(seq 1 35); do
+    port_open 127.0.0.1 "$CDP_PORT" && break
+    sleep 0.2
+  done
+
+  # Set perilaku download otomatis ke /workspace/Downloads via CDP Browser.setDownloadBehavior
+  node -e '
+  (async () => {
+    try {
+      const r = await fetch("http://127.0.0.1:9222/json/version");
+      const v = await r.json();
+      if (!v.webSocketDebuggerUrl) return;
+      const ws = new WebSocket(v.webSocketDebuggerUrl);
+      await new Promise((res, rej) => {
+        const t = setTimeout(rej, 2500);
+        ws.onopen = () => {
+          ws.send(JSON.stringify({
+            id: 1,
+            method: "Browser.setDownloadBehavior",
+            params: { behavior: "allow", downloadPath: "/workspace/Downloads", eventsEnabled: false }
+          }));
+        };
+        ws.onmessage = () => { clearTimeout(t); ws.close(); res(); };
+        ws.onerror = rej;
+      });
+    } catch {}
+  })();
+  ' 2>/dev/null || true
+fi
+
+flock -u 9
+
+if [ "$JSON_OUT" -eq 1 ]; then
+  BROWSER_UP="false"
+  port_open 127.0.0.1 "$CDP_PORT" && BROWSER_UP="true"
+  NOVNC_UP="false"
+  port_open 127.0.0.1 "$NOVNC_PORT" && NOVNC_UP="true"
+  printf '{"ok":true,"display":"%s","resolution":"%sx%s","vncPort":%s,"novncPort":%s,"cdpPort":%s,"cdpBridgePort":%s,"browserUp":%s,"novncUp":%s,"vncPassword":"%s","profileDir":"%s","downloadDir":"%s"}\n' \
+    "$DISPLAY_NUM" "$SCREEN_W" "$SCREEN_H" "$VNC_PORT" "$NOVNC_PORT" "$CDP_PORT" "$CDP_BRIDGE_PORT" "$BROWSER_UP" "$NOVNC_UP" "$VNC_PASS" "$PROFILE_DIR" "$DOWNLOAD_DIR"
+fi

@@ -306,18 +306,19 @@ function registerCommands(bot) {
     if (info.exists) {
       await replyText(
         msg,
-        `🐳 *Status Sandbox Docker Pribadi Kamu (v2 Golden Image):*\n\n` +
+        `🐳 *Status Unified Sandbox Docker Kamu (v3 Golden Image + Browser noVNC):*\n\n` +
           `• Container: \`${info.containerName}\`\n` +
           `• Info: \`${info.info}\`\n` +
-          `• Workspace: \`/workspace\` (terisolasi per sesi)\n` +
+          `• Workspace & Downloads: \`/workspace\` & \`/workspace/Downloads\`\n` +
+          `• Browser GUI & CLI: **100% Menyatu** (\`DISPLAY=:99\`, \`CDP 127.0.0.1:9222\`, \`browser-cli\`, \`xdg-open\`)\n` +
           `• Shared Cache & Paket: \`/opt/shared\` (terhubung lintas sesi)\n` +
           `• Starter Templates: \`/opt/templates\` (\`fastapi-starter\`, \`node-ts-api\`, \`web-tailwind-starter\`, \`python-data-report\`)\n\n` +
-          `_💡 Ketik /resetsandbox kapan saja untuk mereset container jika sistem error._`
+          `_💡 Ketik /desktop untuk membuka layar live noVNC atau /resetsandbox jika sistem error._`
       );
     } else {
       await replyText(
         msg,
-        `🐳 *Sandbox Docker Pribadi (v2 Golden Image):* Belum aktif / sedang tidur (hemat RAM).\n` +
+        `🐳 *Unified Sandbox Docker (v3 Golden Image + Browser noVNC):* Belum dinyalakan.\n` +
           `Container lengkap (Python 3.12, Node 22, FFmpeg, Pandas, FastAPI, Pandoc, Blender, + \`/opt/shared\`) akan otomatis menyala dalam <1 detik begitu dibutuhkan.`
       );
     }
@@ -1041,18 +1042,19 @@ Kembalikan ke pengaturan awal dari .env`;
     }
   });
 
-  // --- PERINTAH: BUKA LIVE VIRTUAL DESKTOP (noVNC) ---
+  // --- PERINTAH: BUKA LIVE VIRTUAL DESKTOP (noVNC DI DALAM SANDBOX SESI) ---
   bot.onText(/^\/desktop(?:@\w+)?(?:\s+(\d+))?$/, async (msg, match) => {
     if (msg.from && msg.from.is_bot) return;
     const access = await checkUserAccess(msg);
     if (!access.allowed) return handleAccessDenied(msg, access.status);
 
+    const sessionId = getSessionId(msg);
     const duration = Math.min(Math.max(Number(match[1]) || 120, 5), 1440);
-    await replyText(msg, "🖥️ Menyiapkan Layar Komputer Virtual & membuka Link Live Desktop...");
+    await replyText(msg, "🖥️ Menyiapkan Layar Komputer Virtual di dalam Sandbox kamu & membuka Link Live Desktop...");
     try {
-      const tunnel = await startDesktopTunnel(duration);
-      const status = await getDesktopStatus();
-      const shot = await captureDesktopScreenshot({ withGrid: false });
+      const tunnel = await startDesktopTunnel(duration, { sessionId });
+      const status = await getDesktopStatus(sessionId);
+      const shot = await captureDesktopScreenshot({ withGrid: false, sessionId });
       const tabText =
         status.tabs.length > 0
           ? status.tabs
@@ -1062,12 +1064,12 @@ Kembalikan ke pengaturan awal dari .env`;
           : "• (Belum ada halaman web dibuka)";
 
       const caption =
-        `🖥️ *Komputer Virtual GUI Aktif!*\n\n` +
-        `• Resolusi: \`${status.resolution}\`\n` +
+        `🖥️ *Unified Komputer Virtual Aktif (${status.containerName})!*\n\n` +
+        `• Resolusi: \`${status.resolution}\` (100% satu mesin dengan terminal CLI)\n` +
         `• Durasi Link: ${duration} menit\n` +
         `• 🔗 *Link Live Desktop (HP/Laptop):*\n${tunnel.url}\n\n` +
         `🌐 *Tab Browser Terbuka (${status.tabs.length}):*\n${tabText}\n\n` +
-        `_Klik tombol di bawah untuk menonton layar secara live atau ikut mengklik/mengetik langsung di komputer bersama AI. Ketik /stopdesktop untuk menutup link publik._`;
+        `_Semua login web, callback localhost CLI, & file download (/workspace/Downloads) langsung sinkron dengan terminal sandbox. Ketik /stopdesktop untuk menutup link publik._`;
 
       const sendOpts = {
         caption: caption.slice(0, 1020),
@@ -1101,7 +1103,8 @@ Kembalikan ke pengaturan awal dari .env`;
     const access = await checkUserAccess(msg);
     if (!access.allowed) return handleAccessDenied(msg, access.status);
 
-    const stopped = stopDesktopTunnel();
+    const sessionId = getSessionId(msg);
+    const stopped = stopDesktopTunnel(sessionId);
     await replyText(
       msg,
       stopped

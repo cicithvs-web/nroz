@@ -74,6 +74,17 @@ Jika halaman butuh waktu beberapa detik untuk memproses pendaftaran:
 
 ---
 
+## 🔗 Sinkronisasi Penuh Browser noVNC ↔ Terminal CLI Sandbox (`browser-cli`)
+Browser Chromium GUI (`DISPLAY=:99`, CDP `127.0.0.1:9222`) dan Terminal CLI (`run_command`) berjalan **100% di dalam container Docker Sandbox yang sama**:
+- **Login CLI OAuth (`http://localhost:PORT/callback`):** Jalankan CLI login dengan `run_command({ background: true })`. Jika CLI memanggil `xdg-open`, tab login otomatis terbuka di layar noVNC. Setelah user/AI menyelesaikan login, redirect ke `http://localhost:PORT/callback` langsung diterima oleh CLI di dalam sandbox!
+- **Ekstrak Auth Key / Token / Cookie dari Web yang Sudah Login ke CLI:**
+  Di terminal (`run_command`), gunakan perintah bawaan `browser-cli` (terhubung ke CDP `127.0.0.1:9222` tanpa bentrok `SingletonLock`):
+  - `browser-cli auth [domain]` — ekstrak otomatis semua kandidat token/auth key/JWT dari `localStorage`, `sessionStorage`, & `cookies`.
+  - `browser-cli storage [tab]` — baca seluruh isi `localStorage` & `sessionStorage` sebagai JSON.
+  - `browser-cli cookies [domain] --format header|netscape|json [--out /workspace/cookies.txt]` — ambil semua cookie termasuk `HttpOnly`.
+  - `browser-cli eval "<ekspresi JS>"` — jalankan JS langsung di tab aktif yang sudah login.
+- **Folder Download:** Semua file yang diunduh di browser otomatis tersimpan di `/workspace/Downloads`.
+
 ## ⚠️ Tips Penting
-- Jika halaman memiliki verifikasi Captcha yang rumit, ambil screenshot dan beritahukan user di Telegram.
+- Jika halaman memiliki verifikasi Captcha/OTP/2FA atau butuh login manual user, **WAJIB** panggil `ask_user({ include_desktop: true, question: "..." })` agar sesi tetap hidup menunggu user.
 - Selalu utamakan screenshot di akhir tugas agar user menerima bukti visual bahwa halaman sudah berhasil dibuka atau form sudah terkirim.

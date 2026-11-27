@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Wrapper xdg-open / $BROWSER di dalam Sandbox Nroz:
+# Setiap kali CLI di terminal (gh auth login, codex, claude, wrangler, gcloud, vercel, supabase, dll.)
+# mencoba membuka URL login di browser, URL otomatis dibuka di Browser GUI noVNC yang sama!
+set -euo pipefail
+
+TARGET="${1:-}"
+if [ -z "$TARGET" ]; then
+  echo "Usage: xdg-open <url-or-path>" >&2
+  exit 1
+fi
+
+/usr/local/bin/browser-cli open "$TARGET" --new-tab >/dev/null
+echo "[Sandbox Browser] URL otomatis dibuka di Browser GUI noVNC (DISPLAY=:99): $TARGET"

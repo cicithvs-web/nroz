@@ -92,10 +92,10 @@ test("browser: filename dan paths dialihkan ke workspace sesi (Opsi 2)", () => {
     assert.throws(() => fixMcpArgs("browser_file_upload", { paths: ["../../outside.txt"] }, ctx), /di luar workspace/i);
     assert.throws(() => fixMcpArgs("browser_file_upload", { paths: ["/opt/nroz/.env"] }, ctx), /di luar workspace/i);
 
-    // URL localhost/127.0.0.1 diarahkan otomatis ke IP container sandbox sesi jika tersedia
+    // Unified Sandbox v3: URL localhost/127.0.0.1 dipertahankan utuh agar callback OAuth CLI & server 127.0.0.1 di sandbox cocok 100%
     const nav = fixMcpArgs("browser_navigate", { url: "http://localhost:3000/dashboard?x=1" }, { sessionId: "user123", sandboxIp: "172.17.0.9" });
-    assert.equal(nav.args.url, "http://172.17.0.9:3000/dashboard?x=1");
-    assert.equal(nav.fixes.length, 1);
+    assert.equal(nav.args.url, "http://localhost:3000/dashboard?x=1");
+    assert.equal(nav.fixes.length, 0);
 
     // Normalisasi target ref=f3e106 / [ref=e42] / { ref: "f3e106" } agar Playwright MCP tidak gagal Unknown engine "ref"
     const click1 = fixMcpArgs("browser_click", { target: "ref=f3e106" }, ctx);

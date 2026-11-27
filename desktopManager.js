@@ -1,20 +1,33 @@
 /**
- * desktopManager.js — Pengelola Virtual Desktop GUI (Xvfb + Fluxbox + Chromium GUI + x11vnc + noVNC)
+ * desktopManager.js — Unified In-Sandbox Virtual Desktop & Browser Manager (v3)
  *
- * Menyediakan "Komputer Virtual" 1280x720 yang selalu hidup (persistent):
- *   - DISPLAY=:99 (Xvfb 1280x720x24)
- *   - Window Manager: Fluxbox
- *   - Browser GUI: Chromium dengan profil permanen (/opt/nroz/workspace/.browser-profile)
- *     dan CDP port 127.0.0.1:9222 (bisa dipakai bersama @playwright/mcp & computer_use)
- *   - Remote Live View & Control: x11vnc (127.0.0.1:5999) + websockify/noVNC (127.0.0.1:6080)
- *     yang dapat dibuka lewat Cloudflare Tunnel (/desktop).
+ * Seluruh layanan Komputer Virtual GUI & Browser Chromium kini berjalan 100% DI DALAM
+ * container Docker Sandbox milik sesi user (`nroz-sandbox-<sessionId>`):
+ *   - DISPLAY=:99 (Xvfb 1280x720x24 + Fluxbox) di dalam container sandbox
+ *   - Browser GUI: Chromium dengan profil permanen (`/opt/browser-profile` <-> `sandbox-data/browser-profiles/<sessionId>`)
+ *     dan folder unduhan langsung ke `/workspace/Downloads`
+ *   - CDP Port `127.0.0.1:9222` di dalam container (langsung diakses `browser-cli` & CLI di terminal!)
+ *     + bridge internal container `:9223` + TCP Proxy dinamis di Host `127.0.0.1:9222` untuk `@playwright/mcp`
+ *   - `xdg-open` & `$BROWSER` di dalam terminal sandbox otomatis membuka tab di layar noVNC yang sama
+ *   - Callback OAuth CLI (`http://localhost:<port>/callback`) 100% satu jaringan `localhost` dengan browser noVNC!
  */
 
 const fs = require("fs");
+const net = require("net");
 const path = require("path");
 const crypto = require("crypto");
 const axios = require("axios");
-const { spawn, execSync, execFileSync } = require("child_process");
+const { execSync, execFileSync } = require("child_process");
+const {
+  ensureSandbox,
+  ensureSandboxAsync,
+  execInSandboxAsync,
+  getSafeSessionId,
+  getSafeContainerName,
+  getSessionWorkspace,
+  getSessionBrowserProfileDir,
+  getSandboxIP
+} = require("./sandboxManager.js");
 const { checkPortOpen, startWebPreview, stopWebPreview, listActivePreviews } = require("./webPreviewManager.js");
 
 const DISPLAY_NUM = ":99";
@@ -23,46 +36,58 @@ const SCREEN_HEIGHT = 720;
 const VNC_PORT = 5999;
 const NOVNC_PORT = 6080;
 const CDP_PORT = 9222;
+const CDP_BRIDGE_PORT = 9223;
 
+// Kompatibilitas konstanta lama
 const PROFILE_DIR = path.join(__dirname, "workspace", ".browser-profile");
-const TOKEN_FILE = path.join(PROFILE_DIR, ".vnc_token");
 
-let desktopInitPromise = null;
-let lastDesktopActivityAt = Date.now();
-const IDLE_SLEEP_MS = (Number(process.env.DESKTOP_IDLE_MINUTES) || 60) * 60 * 1000;
+const desktopInitPromises = new Map(); // safeSessionId -> Promise
+let activeDesktopSessionId = "default";
+let cdpProxyServer = null;
+let cdpProxyListeningPromise = null;
 
-const childProcesses = {
-  xvfb: null,
-  fluxbox: null,
-  x11vnc: null,
-  websockify: null,
-  chromium: null
-};
-
-function touchDesktopActivity() {
-  lastDesktopActivityAt = Date.now();
+function resolveSid(sessionIdOrOpts) {
+  if (typeof sessionIdOrOpts === "string" && sessionIdOrOpts.trim()) {
+    return getSafeSessionId(sessionIdOrOpts);
+  }
+  if (sessionIdOrOpts && typeof sessionIdOrOpts === "object" && sessionIdOrOpts.sessionId) {
+    return getSafeSessionId(sessionIdOrOpts.sessionId);
+  }
+  return getSafeSessionId(activeDesktopSessionId || "default");
 }
 
-function isBlankTabUrl(url) {
-  const u = String(url || "").trim().toLowerCase();
-  return !u || u === "about:blank" || u.startsWith("chrome://newtab") || u.startsWith("chrome://welcome");
+function touchDesktopActivity(sessionId) {
+  if (sessionId) activeDesktopSessionId = getSafeSessionId(sessionId);
+}
+
+function getActiveDesktopSession() {
+  return activeDesktopSessionId;
+}
+
+function setActiveDesktopSession(sessionId) {
+  const next = getSafeSessionId(sessionId || "default");
+  const prev = activeDesktopSessionId;
+  activeDesktopSessionId = next;
+  return { previous: prev, current: next, changed: prev !== next };
 }
 
 /**
- * Mengambil atau membuat password VNC unik agar akses noVNC aman namun otomatis login lewat parameter URL.
+ * Mengambil atau membuat password VNC unik di dalam folder profil browser sesi
+ * (ter-mount ke `/opt/browser-profile/.vnc_token` di dalam container sehingga sinkron 1:1).
  */
-function getVncPassword() {
+function getVncPassword(sessionId) {
   if (process.env.DESKTOP_VNC_PASSWORD) {
     return process.env.DESKTOP_VNC_PASSWORD.trim();
   }
   try {
-    if (!fs.existsSync(PROFILE_DIR)) fs.mkdirSync(PROFILE_DIR, { recursive: true });
-    if (fs.existsSync(TOKEN_FILE)) {
-      const saved = fs.readFileSync(TOKEN_FILE, "utf8").trim();
+    const profileDir = getSessionBrowserProfileDir(resolveSid(sessionId));
+    const tokenFile = path.join(profileDir, ".vnc_token");
+    if (fs.existsSync(tokenFile)) {
+      const saved = fs.readFileSync(tokenFile, "utf8").trim();
       if (saved) return saved;
     }
     const token = crypto.randomBytes(6).toString("hex");
-    fs.writeFileSync(TOKEN_FILE, token, { mode: 0o600 });
+    fs.writeFileSync(tokenFile, token, { mode: 0o600 });
     return token;
   } catch (_) {
     return "nrozdesktop";
@@ -70,308 +95,248 @@ function getVncPassword() {
 }
 
 /**
- * Mencari path binary Chromium / Chrome yang terpasang di VPS.
+ * Jembatan TCP dinamis di Host `127.0.0.1:9222` -> `<activeContainerIP>:9223` -> Container `127.0.0.1:9222`.
+ * Membuat `@playwright/mcp` (`--cdp-endpoint http://127.0.0.1:9222`) otomatis berbicara langsung dengan
+ * Chromium GUI yang berjalan di dalam container sandbox milik sesi aktif, tanpa mismatch header `Host`!
  */
-function findChromiumBinary() {
-  const candidates = [];
-  // 1. Cek Playwright cache di /root/.cache/ms-playwright
-  const pwCache = "/root/.cache/ms-playwright";
-  if (fs.existsSync(pwCache)) {
-    try {
-      const dirs = fs
-        .readdirSync(pwCache)
-        .filter((d) => d.startsWith("chromium-"))
-        .sort()
-        .reverse();
-      for (const d of dirs) {
-        const bin = path.join(pwCache, d, "chrome-linux64", "chrome");
-        if (fs.existsSync(bin)) candidates.push(bin);
-      }
-    } catch (_) {}
-  }
+async function ensureHostCdpProxy() {
+  if (cdpProxyServer && cdpProxyServer.listening) return true;
+  if (cdpProxyListeningPromise) return cdpProxyListeningPromise;
 
-  // 2. Binary sistem
-  candidates.push(
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser"
-  );
+  cdpProxyListeningPromise = new Promise((resolve) => {
+    const createProxy = () => {
+      const srv = net.createServer(async (clientSocket) => {
+        clientSocket.pause();
+        clientSocket.on("error", () => {});
 
-  for (const bin of candidates) {
-    if (fs.existsSync(bin)) return bin;
-  }
-  return null;
-}
-
-/**
- * Mengecek apakah Xvfb :99 sudah berjalan dan merespons.
- */
-function isDisplayActive() {
-  if (!fs.existsSync("/tmp/.X11-unix/X99")) return false;
-  try {
-    execSync(`xset -display ${DISPLAY_NUM} q >/dev/null 2>&1`, { timeout: 2000 });
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
-/**
- * Menyiapkan konfigurasi Fluxbox minimalis agar jendela aplikasi tampil bersih & maksimal.
- */
-function ensureFluxboxConfig() {
-  const fbDir = "/root/.fluxbox";
-  if (!fs.existsSync(fbDir)) fs.mkdirSync(fbDir, { recursive: true });
-  const initPath = path.join(fbDir, "init");
-  if (!fs.existsSync(initPath)) {
-    fs.writeFileSync(
-      initPath,
-      [
-        "session.screen0.toolbar.visible:\tfalse",
-        "session.screen0.slit.autoHide:\ttrue",
-        "session.screen0.focusModel:\tClickToFocus",
-        "session.screen0.windowPlacement:\tRowSmartPlacement",
-        "session.screen0. workspaces:\t1"
-      ].join("\n") + "\n"
-    );
-  }
-}
-
-/**
- * Membersihkan file lock Chromium jika prosesnya sudah mati (mencegah error "profile in use").
- */
-function cleanStaleChromiumLocks() {
-  if (!fs.existsSync(PROFILE_DIR)) {
-    fs.mkdirSync(PROFILE_DIR, { recursive: true });
-    return;
-  }
-  for (const lockName of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
-    const p = path.join(PROFILE_DIR, lockName);
-    try {
-      if (fs.lstatSync(p).isSymbolicLink() || fs.existsSync(p)) {
-        fs.unlinkSync(p);
-      }
-    } catch (_) {}
-  }
-}
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-/**
- * Memastikan seluruh layanan Virtual Desktop (Xvfb, Fluxbox, Chromium GUI, x11vnc, websockify) aktif.
- */
-async function ensureDesktopServices({ startBrowser = true } = {}) {
-  touchDesktopActivity();
-  if (desktopInitPromise) {
-    return desktopInitPromise;
-  }
-
-  desktopInitPromise = (async () => {
-    try {
-      // 1. Xvfb :99
-      if (!isDisplayActive()) {
         try {
-          if (fs.existsSync("/tmp/.X99-lock")) fs.unlinkSync("/tmp/.X99-lock");
-        } catch (_) {}
-        console.log(`[Desktop] Menyalakan Xvfb ${DISPLAY_NUM} (${SCREEN_WIDTH}x${SCREEN_HEIGHT}x24)...`);
-        const xvfb = spawn(
-          "Xvfb",
-          [
-            DISPLAY_NUM,
-            "-screen",
-            "0",
-            `${SCREEN_WIDTH}x${SCREEN_HEIGHT}x24`,
-            "-ac",
-            "+extension",
-            "GLX",
-            "+render",
-            "-noreset"
-          ],
-          { stdio: "ignore", detached: true }
-        );
-        xvfb.unref();
-        childProcesses.xvfb = xvfb;
-
-        for (let i = 0; i < 20; i++) {
-          if (isDisplayActive()) break;
-          await sleep(150);
-        }
-      }
-
-      // 2. Fluxbox Window Manager
-      ensureFluxboxConfig();
-      let fluxboxRunning = false;
-      try {
-        const pgrep = execSync("pgrep -f 'fluxbox'", { encoding: "utf8" }).trim();
-        fluxboxRunning = Boolean(pgrep);
-      } catch (_) {}
-      if (!fluxboxRunning) {
-        const fb = spawn("fluxbox", ["-display", DISPLAY_NUM], {
-          env: { ...process.env, DISPLAY: DISPLAY_NUM },
-          stdio: "ignore",
-          detached: true
-        });
-        fb.unref();
-        childProcesses.fluxbox = fb;
-        await sleep(300);
-      }
-
-      // 3. x11vnc di 127.0.0.1:5999
-      if (!(await checkPortOpen("127.0.0.1", VNC_PORT))) {
-        const passwd = getVncPassword();
-        console.log(`[Desktop] Menyalakan x11vnc di 127.0.0.1:${VNC_PORT}...`);
-        const vnc = spawn(
-          "x11vnc",
-          [
-            "-display",
-            DISPLAY_NUM,
-            "-forever",
-            "-shared",
-            "-rfbport",
-            String(VNC_PORT),
-            "-localhost",
-            "-passwd",
-            passwd,
-            "-noxdamage",
-            "-quiet"
-          ],
-          { stdio: "ignore", detached: true }
-        );
-        vnc.unref();
-        childProcesses.x11vnc = vnc;
-        for (let i = 0; i < 15; i++) {
-          if (await checkPortOpen("127.0.0.1", VNC_PORT)) break;
-          await sleep(150);
-        }
-      }
-
-      // 4. Websockify + noVNC di 127.0.0.1:6080
-      if (!(await checkPortOpen("127.0.0.1", NOVNC_PORT))) {
-        console.log(`[Desktop] Menyalakan noVNC websockify di 127.0.0.1:${NOVNC_PORT}...`);
-        const ws = spawn(
-          "websockify",
-          ["--web", "/usr/share/novnc/", `127.0.0.1:${NOVNC_PORT}`, `127.0.0.1:${VNC_PORT}`],
-          { stdio: "ignore", detached: true }
-        );
-        ws.unref();
-        childProcesses.websockify = ws;
-        for (let i = 0; i < 15; i++) {
-          if (await checkPortOpen("127.0.0.1", NOVNC_PORT)) break;
-          await sleep(150);
-        }
-      }
-
-      // 5. Chromium GUI dengan Persistent Profile & CDP Port 9222
-      if (startBrowser && !(await checkPortOpen("127.0.0.1", CDP_PORT))) {
-        const chromeBin = findChromiumBinary();
-        if (chromeBin) {
-          cleanStaleChromiumLocks();
-          console.log(`[Desktop] Menyalakan Chromium GUI di ${DISPLAY_NUM} (CDP 127.0.0.1:${CDP_PORT})...`);
-          const chrome = spawn(
-            chromeBin,
-            [
-              "--no-sandbox",
-              "--disable-setuid-sandbox",
-              "--disable-dev-shm-usage",
-              "--disable-gpu",
-              "--no-first-run",
-              "--no-default-browser-check",
-              "--disable-infobars",
-              "--disable-blink-features=AutomationControlled",
-              "--password-store=basic",
-              "--renderer-process-limit=4",
-              "--js-flags=--max-old-space-size=512",
-              "--restore-last-session",
-              `--user-data-dir=${PROFILE_DIR}`,
-              `--remote-debugging-port=${CDP_PORT}`,
-              "--remote-debugging-address=127.0.0.1",
-              "--window-position=0,0",
-              `--window-size=${SCREEN_WIDTH},${SCREEN_HEIGHT}`,
-              "--start-maximized",
-              "about:blank"
-            ],
-            {
-              env: { ...process.env, DISPLAY: DISPLAY_NUM },
-              stdio: "ignore",
-              detached: true
-            }
-          );
-          chrome.unref();
-          childProcesses.chromium = chrome;
-
-          for (let i = 0; i < 25; i++) {
-            if (await checkPortOpen("127.0.0.1", CDP_PORT)) break;
-            await sleep(200);
+          const sid = getSafeSessionId(activeDesktopSessionId || "default");
+          await ensureDesktopServices({ startBrowser: true, sessionId: sid, skipProxyEnsure: true });
+          const ip = getSandboxIP(sid);
+          if (!ip) {
+            clientSocket.destroy();
+            return;
           }
+          const upstream = net.connect(CDP_BRIDGE_PORT, ip, () => {
+            clientSocket.pipe(upstream);
+            upstream.pipe(clientSocket);
+            clientSocket.resume();
+          });
+          upstream.on("error", () => clientSocket.destroy());
+          clientSocket.on("close", () => upstream.destroy());
+        } catch (_) {
+          clientSocket.destroy();
         }
-      }
+      });
 
-      return {
-        ok: true,
-        display: DISPLAY_NUM,
-        resolution: `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
-        vncPort: VNC_PORT,
-        novncPort: NOVNC_PORT,
-        cdpPort: CDP_PORT
-      };
-    } finally {
-      desktopInitPromise = null;
-    }
-  })();
+      srv.once("error", (err) => {
+        if (err && err.code === "EADDRINUSE") {
+          // Bersihkan sisa proses Chromium Host lama (sebelum migrasi ke v3) yang masih menduduki 127.0.0.1:9222
+          try {
+            getSessionBrowserProfileDir(activeDesktopSessionId || "default");
+            execSync("pkill -TERM -f 'remote-debugging-port=9222' 2>/dev/null || true");
+          } catch (_) {}
+          setTimeout(() => {
+            const retrySrv = net.createServer(srv.listeners("connection")[0]);
+            retrySrv.on("error", (e2) => {
+              console.warn("[Desktop CDP Proxy] Gagal bind 127.0.0.1:9222:", e2.message);
+              resolve(false);
+            });
+            retrySrv.listen(CDP_PORT, "127.0.0.1", () => {
+              cdpProxyServer = retrySrv;
+              resolve(true);
+            });
+            retrySrv.unref();
+          }, 450);
+          return;
+        }
+        console.warn("[Desktop CDP Proxy] Error:", err.message);
+        resolve(false);
+      });
 
-  return desktopInitPromise;
+      srv.listen(CDP_PORT, "127.0.0.1", () => {
+        cdpProxyServer = srv;
+        resolve(true);
+      });
+      srv.unref();
+    };
+
+    createProxy();
+  }).finally(() => {
+    cdpProxyListeningPromise = null;
+  });
+
+  return cdpProxyListeningPromise;
 }
 
 /**
- * Mengembalikan URL Cloudflare Tunnel untuk Live Desktop jika sedang aktif, atau null.
+ * Memastikan container sandbox sesi + seluruh layanan Virtual Desktop GUI (Xvfb, Fluxbox, x11vnc, noVNC, Chromium)
+ * menyala di DALAM container sandbox sesi tersebut.
  */
-function getActiveDesktopTunnelUrl() {
+async function ensureDesktopServices(opts = {}) {
+  const startBrowser = opts.startBrowser !== false;
+  const sid = resolveSid(opts);
+  touchDesktopActivity(sid);
+
+  if (!opts.skipProxyEnsure) {
+    await ensureHostCdpProxy();
+  }
+
+  const key = `${sid}:${startBrowser ? "full" : "nobrowser"}`;
+  if (desktopInitPromises.has(key)) {
+    return desktopInitPromises.get(key);
+  }
+
+  const p = (async () => {
+    // Pastikan token VNC sudah dibuat di host sebelum container membacanya
+    const passwd = getVncPassword(sid);
+    await ensureSandboxAsync(sid);
+    const flag = startBrowser ? "--json" : "--no-browser --json";
+    const out = await execInSandboxAsync(sid, `/usr/local/bin/start-sandbox-desktop ${flag}`, {
+      timeout: 45_000
+    });
+
+    let parsed = {};
+    try {
+      const lastLine = String(out || "")
+        .trim()
+        .split("\n")
+        .pop();
+      parsed = JSON.parse(lastLine);
+    } catch (_) {}
+
+    return {
+      ok: true,
+      sessionId: sid,
+      containerName: getSafeContainerName(sid),
+      containerIp: getSandboxIP(sid),
+      display: DISPLAY_NUM,
+      resolution: `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
+      vncPort: VNC_PORT,
+      novncPort: NOVNC_PORT,
+      cdpPort: CDP_PORT,
+      vncPassword: parsed.vncPassword || passwd,
+      ...parsed
+    };
+  })().finally(() => {
+    desktopInitPromises.delete(key);
+  });
+
+  desktopInitPromises.set(key, p);
+  return p;
+}
+
+/**
+ * Dipanggil oleh `mcpManager.js` tepat sebelum menjalankan tool `browser_*`:
+ * Mengarahkan jembatan CDP Host ke sandbox milik `sessionId`, menyalakan browser di sandbox itu,
+ * dan memberi tahu apakah sesi berganti sehingga `@playwright/mcp` perlu reconnect ringan.
+ */
+async function switchActiveCdpSession(sessionId) {
+  const { changed, current } = setActiveDesktopSession(sessionId);
+  await ensureDesktopServices({ startBrowser: true, sessionId: current });
+  return { sessionId: current, switched: changed };
+}
+
+/**
+ * Mengembalikan URL Cloudflare Tunnel untuk Live Desktop sesi ini jika sedang aktif, atau null.
+ */
+function getActiveDesktopTunnelUrl(sessionId) {
+  const sid = resolveSid(sessionId);
+  const ip = getSandboxIP(sid);
   const tunnels = listActivePreviews();
-  const hit = tunnels.find((t) => Number(t.port) === NOVNC_PORT && t.targetHost === "127.0.0.1");
+  const hit = tunnels.find(
+    (t) =>
+      Number(t.port) === NOVNC_PORT &&
+      ((t.owner && getSafeSessionId(t.owner) === sid) || (ip && t.targetHost === ip))
+  );
   if (!hit || !hit.url) return null;
-  const passwd = getVncPassword();
+  const passwd = getVncPassword(sid);
   return `${hit.url}/vnc.html?autoconnect=true&resize=scale&password=${encodeURIComponent(passwd)}`;
 }
 
 /**
- * Menyalakan layanan desktop + membuka Cloudflare Tunnel ke noVNC.
+ * Menyalakan layanan desktop di dalam sandbox sesi + membuka Cloudflare Tunnel ke noVNC container (`:6080`).
  */
-async function startDesktopTunnel(durationMinutes = 120) {
-  await ensureDesktopServices({ startBrowser: true });
-  const baseUrl = await startWebPreview(NOVNC_PORT, durationMinutes, {
-    allowHost: true,
-    sessionId: "desktop"
-  });
-  const passwd = getVncPassword();
+async function startDesktopTunnel(durationMinutes = 120, options = {}) {
+  const sid = resolveSid(options);
+  const info = await ensureDesktopServices({ startBrowser: true, sessionId: sid });
+  const baseUrl = await startWebPreview(NOVNC_PORT, durationMinutes, { sessionId: sid });
+  const passwd = info.vncPassword || getVncPassword(sid);
   const fullUrl = `${baseUrl}/vnc.html?autoconnect=true&resize=scale&password=${encodeURIComponent(passwd)}`;
   return {
     url: fullUrl,
     baseUrl,
     password: passwd,
     resolution: `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
-    durationMinutes
+    durationMinutes,
+    sessionId: sid,
+    containerName: info.containerName
   };
 }
 
 /**
- * Menutup tunnel publik Live Desktop (layar & browser tetap hidup di background).
+ * Menutup tunnel publik Live Desktop milik sesi (layar, browser, & sesi login di sandbox tetap hidup).
  */
-function stopDesktopTunnel() {
-  return stopWebPreview(NOVNC_PORT, "127.0.0.1");
+function stopDesktopTunnel(sessionId) {
+  const sid = resolveSid(sessionId);
+  const ip = getSandboxIP(sid);
+  const tunnels = listActivePreviews();
+  const hit = tunnels.find(
+    (t) =>
+      Number(t.port) === NOVNC_PORT &&
+      ((t.owner && getSafeSessionId(t.owner) === sid) || (ip && t.targetHost === ip))
+  );
+  if (hit) {
+    return stopWebPreview(NOVNC_PORT, hit.targetHost);
+  }
+  return ip ? stopWebPreview(NOVNC_PORT, ip) : false;
 }
 
 /**
- * Membaca koordinat kursor mouse saat ini di DISPLAY=:99.
+ * Menjalankan xdotool di dalam DISPLAY=:99 milik container sandbox sesi.
  */
-function getMouseLocation() {
+function runDesktopXdotool(args, { sessionId, timeout = 5000 } = {}) {
+  const sid = resolveSid(sessionId);
+  const containerName = ensureSandbox(sid);
+  return execFileSync(
+    "docker",
+    ["exec", "-i", "-e", `DISPLAY=${DISPLAY_NUM}`, containerName, "xdotool", ...args],
+    { timeout, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] }
+  );
+}
+
+/**
+ * Mengetik teks dengan aman & cepat di dalam container sandbox sesi (xclip + Ctrl+V atau fallback xdotool type).
+ */
+function typeDesktopTextSafe(text, { sessionId } = {}) {
+  const str = String(text ?? "");
+  if (!str) return;
+  const sid = resolveSid(sessionId);
+  const containerName = ensureSandbox(sid);
+  const needsClipboard = str.length > 12 || /[^a-zA-Z0-9 .,_-]/.test(str);
+  if (needsClipboard) {
+    try {
+      execFileSync(
+        "docker",
+        ["exec", "-i", "-e", `DISPLAY=${DISPLAY_NUM}`, containerName, "xclip", "-selection", "clipboard"],
+        { input: str, timeout: 3500, stdio: ["pipe", "pipe", "pipe"] }
+      );
+      runDesktopXdotool(["key", "--clearmodifiers", "ctrl+v"], { sessionId: sid });
+      return;
+    } catch (_) {}
+  }
+  runDesktopXdotool(["type", "--clearmodifiers", "--delay", "20", "--", str], {
+    sessionId: sid,
+    timeout: 15_000
+  });
+}
+
+/**
+ * Membaca koordinat kursor mouse saat ini di DISPLAY=:99 dalam container sandbox sesi.
+ */
+function getMouseLocation(sessionId) {
   try {
-    const out = execSync(`DISPLAY=${DISPLAY_NUM} xdotool getmouselocation --shell`, {
-      encoding: "utf8",
-      timeout: 2000
-    });
+    const out = runDesktopXdotool(["getmouselocation", "--shell"], { sessionId, timeout: 2500 });
     const xMatch = out.match(/^X=(\d+)/m);
     const yMatch = out.match(/^Y=(\d+)/m);
     return {
@@ -384,31 +349,29 @@ function getMouseLocation() {
 }
 
 /**
- * Mengambil screenshot layar desktop (1280x720) beserta versi ber-grid koordinat untuk analisis Vision AI.
+ * Mengambil screenshot layar desktop (1280x720) langsung dari DISPLAY=:99 di dalam container sandbox sesi,
+ * lengkap dengan versi ber-grid koordinat untuk analisis Vision AI.
  */
-async function captureDesktopScreenshot({ withGrid = true, saveToPath = null } = {}) {
-  await ensureDesktopServices({ startBrowser: true });
-  const rawPath = "/tmp/nroz_desktop_raw.png";
-  const gridPath = "/tmp/nroz_desktop_grid.png";
+async function captureDesktopScreenshot({ withGrid = true, saveToPath = null, sessionId } = {}) {
+  const sid = resolveSid(sessionId);
+  await ensureDesktopServices({ startBrowser: true, sessionId: sid });
 
-  try {
-    execSync(`DISPLAY=${DISPLAY_NUM} scrot -o "${rawPath}"`, { timeout: 5000 });
-  } catch (_) {
-    execSync(`DISPLAY=${DISPLAY_NUM} import -window root "${rawPath}"`, { timeout: 5000 });
-  }
+  const hostWs = getSessionWorkspace(sid);
+  const bgDir = path.join(hostWs, ".bg");
+  fs.mkdirSync(bgDir, { recursive: true });
 
-  if (saveToPath) {
-    try {
-      const dir = path.dirname(saveToPath);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-      fs.copyFileSync(rawPath, saveToPath);
-    } catch (_) {}
-  }
+  const hostRawPath = path.join(bgDir, ".desktop_raw.png");
+  const hostGridPath = path.join(bgDir, ".desktop_grid.png");
+  const sbRawPath = "/workspace/.bg/.desktop_raw.png";
+  const sbGridPath = "/workspace/.bg/.desktop_grid.png";
 
-  const mouse = getMouseLocation();
-
-  if (withGrid) {
-    const pyScript = `
+  const captureScript = `
+DISPLAY=${DISPLAY_NUM} scrot -o "${sbRawPath}" 2>/dev/null || DISPLAY=${DISPLAY_NUM} import -window root "${sbRawPath}"
+eval $(DISPLAY=${DISPLAY_NUM} xdotool getmouselocation --shell 2>/dev/null || echo "X=640 Y=360")
+MX=\${X:-640}
+MY=\${Y:-360}
+if [ "${withGrid ? "1" : "0"}" = "1" ]; then
+  python3 - "${sbRawPath}" "${sbGridPath}" "$MX" "$MY" <<'PY' || cp -f "${sbRawPath}" "${sbGridPath}"
 import sys
 from PIL import Image, ImageDraw
 
@@ -418,7 +381,6 @@ w, h = img.size
 overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 draw = ImageDraw.Draw(overlay)
 
-# Garis grid tiap 100px
 for x in range(100, w, 100):
     draw.line([(x, 0), (x, h)], fill=(0, 180, 255, 65), width=1)
     draw.rectangle([(x - 18, 2), (x + 18, 16)], fill=(0, 0, 0, 175))
@@ -429,35 +391,42 @@ for y in range(100, h, 100):
     draw.rectangle([(2, y - 7), (32, y + 7)], fill=(0, 0, 0, 175))
     draw.text((4, y - 6), str(y), fill=(255, 255, 0, 255))
 
-# Titik silang kecil tiap 100x100
 for x in range(100, w, 100):
     for y in range(100, h, 100):
         draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=(255, 80, 80, 160))
 
-# Gambar posisi kursor aktif (lingkaran merah terang)
 draw.ellipse([(mx - 8, my - 8), (mx + 8, my + 8)], outline=(255, 30, 30, 240), width=2)
 draw.ellipse([(mx - 2, my - 2), (mx + 2, my + 2)], fill=(255, 30, 30, 255))
 
 out = Image.alpha_composite(img, overlay).convert("RGB")
 out.save(grid_path, "PNG")
+PY
+else
+  cp -f "${sbRawPath}" "${sbGridPath}"
+fi
+printf '{"x":%s,"y":%s}\n' "$MX" "$MY"
 `;
+
+  const out = await execInSandboxAsync(sid, captureScript, { timeout: 15_000 });
+  let mouse = { x: 640, y: 360 };
+  try {
+    const last = String(out || "").trim().split("\n").pop();
+    mouse = JSON.parse(last);
+  } catch (_) {}
+
+  if (saveToPath) {
     try {
-      execFileSync("python3", ["-c", pyScript, rawPath, gridPath, String(mouse.x), String(mouse.y)], {
-        timeout: 5000
-      });
-    } catch (_) {
-      fs.copyFileSync(rawPath, gridPath);
-    }
-  } else {
-    fs.copyFileSync(rawPath, gridPath);
+      fs.mkdirSync(path.dirname(saveToPath), { recursive: true });
+      fs.copyFileSync(hostRawPath, saveToPath);
+    } catch (_) {}
   }
 
-  const rawBuf = fs.readFileSync(rawPath);
-  const gridBuf = fs.readFileSync(gridPath);
+  const rawBuf = fs.readFileSync(hostRawPath);
+  const gridBuf = fs.readFileSync(hostGridPath);
 
   return {
-    rawPath: saveToPath || rawPath,
-    gridPath,
+    rawPath: saveToPath || hostRawPath,
+    gridPath: hostGridPath,
     rawBuffer: rawBuf,
     gridBuffer: gridBuf,
     rawBase64: rawBuf.toString("base64"),
@@ -470,11 +439,28 @@ out.save(grid_path, "PNG")
 }
 
 /**
- * Mengambil daftar tab Chromium yang terbuka lewat CDP (127.0.0.1:9222).
+ * Helper HTTP ke CDP milik container sandbox sesi (`http://<containerIP>:9223/...` dengan Host `127.0.0.1:9222`).
  */
-async function listBrowserTabs() {
+async function cdpRequestForSession(sid, method, pathname, timeout = 3500) {
+  const ip = getSandboxIP(sid);
+  if (!ip) throw new Error("Container sandbox belum berjalan.");
+  return axios({
+    method,
+    url: `http://${ip}:${CDP_BRIDGE_PORT}${pathname}`,
+    headers: { Host: `127.0.0.1:${CDP_PORT}` },
+    timeout
+  });
+}
+
+/**
+ * Mengambil daftar tab Chromium yang terbuka di dalam container sandbox sesi.
+ */
+async function listBrowserTabs(sessionId) {
+  const sid = resolveSid(sessionId);
   try {
-    const res = await axios.get(`http://127.0.0.1:${CDP_PORT}/json/list`, { timeout: 2500 });
+    const ip = getSandboxIP(sid);
+    if (!ip) return [];
+    const res = await cdpRequestForSession(sid, "GET", "/json/list", 2500);
     if (!Array.isArray(res.data)) return [];
     return res.data
       .filter((t) => t.type === "page" && !String(t.url || "").startsWith("devtools://"))
@@ -484,6 +470,8 @@ async function listBrowserTabs() {
         title: t.title || "(Tanpa Judul)",
         url: t.url || "",
         webSocketDebuggerUrl: t.webSocketDebuggerUrl
+          ? String(t.webSocketDebuggerUrl).replace(`127.0.0.1:${CDP_PORT}`, `${ip}:${CDP_BRIDGE_PORT}`)
+          : null
       }));
   } catch (_) {
     return [];
@@ -491,107 +479,89 @@ async function listBrowserTabs() {
 }
 
 /**
- * Membuka URL di Chromium GUI (bisa di tab aktif atau tab baru).
+ * Membuka URL di Chromium GUI dalam container sandbox sesi (tab aktif atau tab baru).
  */
-async function openBrowserUrl(targetUrl, { newTab = false } = {}) {
-  await ensureDesktopServices({ startBrowser: true });
+async function openBrowserUrl(targetUrl, { newTab = false, sessionId } = {}) {
+  const sid = resolveSid(sessionId);
+  await ensureDesktopServices({ startBrowser: true, sessionId: sid });
   let url = String(targetUrl || "").trim();
   if (!/^https?:\/\//i.test(url) && !url.startsWith("about:") && !url.startsWith("file://")) {
     url = `https://${url}`;
   }
 
-  const tabs = await listBrowserTabs();
-
-  // Jika diminta buka tab baru atau belum ada tab sama sekali, gunakan PUT /json/new
-  if (newTab || tabs.length === 0) {
-    try {
-      const res = await axios.put(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(url)}`, null, {
-        timeout: 4000
-      });
-      if (res.data && res.data.id) {
-        await axios.get(`http://127.0.0.1:${CDP_PORT}/json/activate/${res.data.id}`, { timeout: 2000 }).catch(() => {});
-      }
-      // Jika tab pertama sebelumnya cuma about:blank, tutup supaya rapi
-      if (tabs.length === 1 && tabs[0].url === "about:blank") {
-        await axios.get(`http://127.0.0.1:${CDP_PORT}/json/close/${tabs[0].id}`, { timeout: 2000 }).catch(() => {});
-      }
-      return { ok: true, url, tabCount: (await listBrowserTabs()).length };
-    } catch (_) {}
-  }
-
-  // Navigasi di tab pertama/aktif via PUT /json/new lalu tutup tab lama jika about:blank, atau lewat xdotool Ctrl+L
+  const tabs = await listBrowserTabs(sid);
   try {
-    const res = await axios.put(`http://127.0.0.1:${CDP_PORT}/json/new?${encodeURIComponent(url)}`, null, {
-      timeout: 4000
-    });
+    const res = await cdpRequestForSession(sid, "PUT", `/json/new?${encodeURIComponent(url)}`, 4500);
     if (res.data && res.data.id) {
-      await axios.get(`http://127.0.0.1:${CDP_PORT}/json/activate/${res.data.id}`, { timeout: 2000 }).catch(() => {});
-      if (!newTab && tabs.length > 0) {
-        await axios.get(`http://127.0.0.1:${CDP_PORT}/json/close/${tabs[0].id}`, { timeout: 2000 }).catch(() => {});
+      await cdpRequestForSession(sid, "GET", `/json/activate/${res.data.id}`, 2500).catch(() => {});
+      if (!newTab && tabs.length > 0 && tabs[0].id !== res.data.id) {
+        await cdpRequestForSession(sid, "GET", `/json/close/${tabs[0].id}`, 2500).catch(() => {});
+      } else if (newTab && tabs.length === 1 && tabs[0].url === "about:blank") {
+        await cdpRequestForSession(sid, "GET", `/json/close/${tabs[0].id}`, 2500).catch(() => {});
       }
-      return { ok: true, url, tabCount: (await listBrowserTabs()).length };
+      return { ok: true, url, tabCount: (await listBrowserTabs(sid)).length };
     }
   } catch (_) {}
 
-  // Fallback via keyboard shortcut Ctrl+L
-  execFileSync("xdotool", ["key", "--clearmodifiers", "ctrl+l"], {
-    env: { ...process.env, DISPLAY: DISPLAY_NUM },
-    timeout: 3000
-  });
-  await sleep(150);
-  execFileSync("xdotool", ["type", "--clearmodifiers", "--delay", "15", "--", url], {
-    env: { ...process.env, DISPLAY: DISPLAY_NUM },
-    timeout: 5000
-  });
-  execFileSync("xdotool", ["key", "--clearmodifiers", "Return"], {
-    env: { ...process.env, DISPLAY: DISPLAY_NUM },
-    timeout: 3000
-  });
-  return { ok: true, url, tabCount: (await listBrowserTabs()).length };
+  // Fallback via browser-cli di dalam container
+  await execInSandboxAsync(
+    sid,
+    `/usr/local/bin/browser-cli open ${JSON.stringify(url)}${newTab ? " --new-tab" : ""}`,
+    { timeout: 10_000 }
+  );
+  return { ok: true, url, tabCount: (await listBrowserTabs(sid)).length };
 }
 
 /**
- * Mengaktifkan tab berdasarkan nomor urut (1-based) atau ID tab.
+ * Mengaktifkan tab berdasarkan nomor urut (1-based), ID tab, atau kata kunci di sandbox sesi.
  */
-async function activateBrowserTab(target) {
-  const tabs = await listBrowserTabs();
+async function activateBrowserTab(target, sessionId) {
+  const sid = resolveSid(sessionId);
+  const tabs = await listBrowserTabs(sid);
   if (tabs.length === 0) return { ok: false, error: "Tidak ada tab browser yang terbuka." };
   const idx = Number(target);
   const found =
     Number.isInteger(idx) && idx >= 1 && idx <= tabs.length
       ? tabs[idx - 1]
-      : tabs.find((t) => t.id === String(target) || t.url.includes(String(target)) || t.title.includes(String(target)));
+      : tabs.find(
+          (t) =>
+            t.id === String(target) ||
+            t.url.toLowerCase().includes(String(target).toLowerCase()) ||
+            t.title.toLowerCase().includes(String(target).toLowerCase())
+        );
   if (!found) {
     return { ok: false, error: `Tab '${target}' tidak ditemukan (total ${tabs.length} tab).` };
   }
-  await axios.get(`http://127.0.0.1:${CDP_PORT}/json/activate/${found.id}`, { timeout: 2500 });
+  await cdpRequestForSession(sid, "GET", `/json/activate/${found.id}`, 2500);
   return { ok: true, tab: found, tabs };
 }
 
 /**
- * Menutup tab berdasarkan nomor urut (1-based) atau ID tab.
+ * Menutup tab berdasarkan nomor urut (1-based) atau ID tab di sandbox sesi.
  */
-async function closeBrowserTab(target) {
-  const tabs = await listBrowserTabs();
+async function closeBrowserTab(target, sessionId) {
+  const sid = resolveSid(sessionId);
+  const tabs = await listBrowserTabs(sid);
   if (tabs.length === 0) return { ok: false, error: "Tidak ada tab browser yang terbuka." };
   const idx = Number(target);
   const found =
     Number.isInteger(idx) && idx >= 1 && idx <= tabs.length
       ? tabs[idx - 1]
       : tabs.find((t) => t.id === String(target)) || tabs[0];
-  await axios.get(`http://127.0.0.1:${CDP_PORT}/json/close/${found.id}`, { timeout: 2500 });
-  return { ok: true, closed: found, remaining: (await listBrowserTabs()).length };
+  await cdpRequestForSession(sid, "GET", `/json/close/${found.id}`, 2500);
+  return { ok: true, closed: found, remaining: (await listBrowserTabs(sid)).length };
 }
 
 /**
- * Mencari koordinat layar (X, Y) dari elemen web (tombol, link, input) berdasarkan teks/labelnya via CDP WebSocket.
+ * Mencari koordinat layar (X, Y) dari elemen web berdasarkan teks/labelnya via CDP WebSocket container sesi.
  */
-async function findElementByTextViaCDP(searchText) {
-  touchDesktopActivity();
+async function findElementByTextViaCDP(searchText, sessionId) {
+  const sid = resolveSid(sessionId);
+  touchDesktopActivity(sid);
   const query = String(searchText || "").trim();
   if (!query) return { found: false, error: "Teks pencarian kosong." };
 
-  const tabs = await listBrowserTabs();
+  const tabs = await listBrowserTabs(sid);
   if (tabs.length === 0 || !tabs[0].webSocketDebuggerUrl) {
     return { found: false, error: "Tidak ada tab browser aktif yang bisa diperiksa." };
   }
@@ -664,7 +634,7 @@ async function findElementByTextViaCDP(searchText) {
         resolve(val);
       }
     };
-    const timer = setTimeout(() => finish({ found: false, error: "Timeout menghubungi CDP tab." }), 4000);
+    const timer = setTimeout(() => finish({ found: false, error: "Timeout menghubungi CDP tab." }), 4500);
     try {
       const ws = new WebSocket(wsUrl);
       ws.onopen = () => {
@@ -702,47 +672,26 @@ async function findElementByTextViaCDP(searchText) {
   });
 }
 
-/**
- * Smart Sleep (Opsi 5C):
- * Memeriksa tiap 10 menit. Jika idle > 60 menit DAN tidak ada tunnel /desktop aktif:
- * - Jika ada minimal 1 website terbuka di tab (bukan about:blank) -> DILARANG TIDUR (tetap nyala 24 jam).
- * - Hanya jika semua tab kosong (about:blank) -> istirahatkan proses Chromium untuk hemat RAM.
- */
 async function checkSmartSleep() {
-  try {
-    if (Date.now() - lastDesktopActivityAt < IDLE_SLEEP_MS) return;
-    if (getActiveDesktopTunnelUrl()) return;
-    if (!(await checkPortOpen("127.0.0.1", CDP_PORT))) return;
-
-    const tabs = await listBrowserTabs();
-    const hasActiveWeb = tabs.some((t) => !isBlankTabUrl(t.url));
-    if (hasActiveWeb) {
-      // Ada website terbuka -> jangan pernah matikan browser
-      return;
-    }
-
-    console.log("[Desktop Smart-Sleep] Browser hanya membuka tab kosong (about:blank) & idle >60m; mengistirahatkan Chromium untuk hemat RAM...");
-    try {
-      execSync("pkill -TERM -f 'remote-debugging-port=9222' 2>/dev/null || true");
-    } catch (_) {}
-  } catch (_) {}
+  // Browser kini berjalan terisolasi per container sandbox; biarkan sesi login hidup 24/7.
 }
 
-setInterval(checkSmartSleep, 10 * 60 * 1000).unref();
-
 /**
- * Status ringkas layanan Virtual Desktop.
+ * Status ringkas layanan Unified Virtual Desktop milik sesi.
  */
-async function getDesktopStatus() {
-  const displayUp = isDisplayActive();
-  const vncUp = await checkPortOpen("127.0.0.1", VNC_PORT);
-  const novncUp = await checkPortOpen("127.0.0.1", NOVNC_PORT);
-  const browserUp = await checkPortOpen("127.0.0.1", CDP_PORT);
-  const tunnelUrl = getActiveDesktopTunnelUrl();
-  const tabs = browserUp ? await listBrowserTabs() : [];
+async function getDesktopStatus(sessionId) {
+  const sid = resolveSid(sessionId);
+  const ip = getSandboxIP(sid);
+  const novncUp = ip ? await checkPortOpen(ip, NOVNC_PORT) : false;
+  const browserUp = ip ? await checkPortOpen(ip, CDP_BRIDGE_PORT) : false;
+  const tunnelUrl = getActiveDesktopTunnelUrl(sid);
+  const tabs = browserUp ? await listBrowserTabs(sid) : [];
   return {
-    displayUp,
-    vncUp,
+    sessionId: sid,
+    containerName: getSafeContainerName(sid),
+    unifiedSandbox: true,
+    displayUp: novncUp || browserUp,
+    vncUp: novncUp,
     novncUp,
     browserUp,
     tunnelUrl,
@@ -758,12 +707,19 @@ module.exports = {
   VNC_PORT,
   NOVNC_PORT,
   CDP_PORT,
+  CDP_BRIDGE_PORT,
   PROFILE_DIR,
+  ensureHostCdpProxy,
   ensureDesktopServices,
+  switchActiveCdpSession,
+  getActiveDesktopSession,
+  setActiveDesktopSession,
   startDesktopTunnel,
   stopDesktopTunnel,
   getActiveDesktopTunnelUrl,
   captureDesktopScreenshot,
+  runDesktopXdotool,
+  typeDesktopTextSafe,
   getMouseLocation,
   listBrowserTabs,
   openBrowserUrl,

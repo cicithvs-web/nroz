@@ -20,15 +20,17 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire 
    - **Anti-Flood Budget Gabungan (`claimTelegramAiAction`)**: membatasi `sendRichMessageDraft` + `sendChatAction` maksimal **20 aksi / 5 detik** dan **40 aksi / 30 detik** per chat (persis `telegram_draft_budget.py` di Hermes) agar bot bebas error `429 Too Many Requests`.
    - **Direktif Media & Suara**: mendukung baik tag Nroz (`<<<SENDFILE:...>>>`, `<<<SENDPHOTO:...>>>`) maupun direktif native Hermes (`MEDIA:/workspace/...`, `[[audio_as_voice]]`, `[[as_document]]`).
 
-3. **🐳 Golden Docker Sandbox v2 + Paket Bersama `/opt/shared` & Starter Templates (`sandboxManager.js`, `Dockerfile.sandbox`)**:
-   - Mengadopsi arsitektur sandbox **AntiGPT (`cicithvs-web/anti`)**: *Golden Base Image* (`nroz-sandbox:latest` skema `v2`) sudah dilengkapi langsung (*pre-baked* di layer read-only) dengan **Python 3.12**, **Node.js 22** (`npm`, `pnpm`, `yarn`, `tsx`, `typescript`, `serve`), `ffmpeg`, `sox`, `imagemagick`, `webp`, `librsvg2-bin`, `graphviz`, `poppler-utils`, `mupdf-tools`, `qpdf`, `ghostscript`, `pandoc`, `tesseract-ocr` (eng+ind), `sqlite3`, `psql`, `redis-cli`, `ripgrep`, `fd`, `jq`, **Blender 4.2**, serta puluhan library Python (`numpy`, `scipy`, `pandas`, `matplotlib`, `seaborn`, `plotly`, `pillow`, `opencv-python`, `qrcode`, `yt-dlp`, `pypdf`, `pdfplumber`, `reportlab`, `fpdf2`, `weasyprint`, `python-docx`, `openpyxl`, `xlsxwriter`, `python-pptx`, `requests`, `httpx`, `beautifulsoup4`, `fastapi`, `uvicorn`, `flask`) — **AI langsung jalan instan tanpa buang waktu `apt-get` / `pip install`!**
-   - **Shared Cross-Sandbox Layer (`/opt/shared` + `flock`)**: folder `sandbox-data/shared` di-mount ke `/opt/shared` seluruh container dengan wrapper aman konkurensi (`sandbox-scripts/pip`, `npm`, `apt-get`, `sync-shared-apt`) — install paket baru sekali di 1 obrolan, seluruh sesi lain otomatis kebagian!
-   - **Starter Templates (`/opt/templates/`)**: tersedia template siap salin (`fastapi-starter`, `node-ts-api`, `web-tailwind-starter`, `python-data-report`) untuk *scaffolding* proyek dalam `<0.1` detik.
-   - **Auto-Migrasi v2 & Idle Reaper Hemat RAM**: container skema lama otomatis dimigrasikan ke `v2`, dan container yang menganggur > `SANDBOX_IDLE_MINUTES` (default 60 menit, tanpa job/web preview aktif) otomatis ditidurkan (`docker stop`) lalu menyala kembali `<1` detik saat dipakai.
+3. **🐳 Unified Golden Docker Sandbox v3 + Browser noVNC Satu Container + `/opt/shared` (`sandboxManager.js`, `desktopManager.js`, `Dockerfile.sandbox`)**:
+   - **Golden Base Image (`nroz-sandbox:latest` skema `v3`)**: sudah dilengkapi langsung (*pre-baked* di layer read-only) dengan **Python 3.12**, **Node.js 22** (`npm`, `pnpm`, `yarn`, `tsx`, `typescript`, `serve`, `playwright-core`), `ffmpeg`, `sox`, `imagemagick`, `webp`, `librsvg2-bin`, `graphviz`, `poppler-utils`, `mupdf-tools`, `qpdf`, `ghostscript`, `pandoc`, `tesseract-ocr` (eng+ind), `sqlite3`, `psql`, `redis-cli`, `ripgrep`, `fd`, `jq`, **Blender 4.2**, serta puluhan library Python (`numpy`, `scipy`, `pandas`, `matplotlib`, `seaborn`, `plotly`, `pillow`, `opencv-python`, `qrcode`, `yt-dlp`, `pypdf`, `pdfplumber`, `reportlab`, `fpdf2`, `weasyprint`, `python-docx`, `openpyxl`, `xlsxwriter`, `python-pptx`, `requests`, `httpx`, `beautifulsoup4`, `fastapi`, `uvicorn`, `flask`) — **AI langsung jalan instan tanpa buang waktu `apt-get` / `pip install`!**
+   - **100% Satu Atap Browser GUI noVNC ↔ Terminal CLI**: seluruh layanan Virtual Desktop (`Xvfb :99`, `Fluxbox`, `x11vnc`, `noVNC`, & **Chromium GUI**) kini berjalan **di DALAM container sandbox sesi yang sama** dengan terminal CLI:
+     - **Callback OAuth CLI Langsung Tembus (`http://localhost:<port>/callback`)**: login CLI seperti `codex`, `claude`, `gh auth login`, `wrangler`, `gcloud`, `vercel`, dan `supabase` 100% berbagi `localhost` yang sama dengan browser noVNC, ditambah wrapper `xdg-open` yang otomatis membuka URL login di layar noVNC!
+     - **Tool Terminal `browser-cli`**: ekstrak instan auth key, JWT, `localStorage`, `sessionStorage`, dan `HttpOnly` cookies langsung dari tab noVNC yang sudah login (`browser-cli auth`, `browser-cli cookies --format header|netscape`, `browser-cli storage`, `browser-cli eval`) tanpa bentrok `SingletonLock`!
+     - **Profil & Home Permanen**: sesi login web (`sandbox-data/browser-profiles/<sessionId>:/opt/browser-profile`, otomatis memigrasikan profil lama), konfigurasi CLI (`sandbox-data/homes/<sessionId>:/root`), dan file unduhan browser (`/workspace/Downloads`) awet permanen lintas update container.
+   - **Shared Cross-Sandbox Layer (`/opt/shared` + `flock`) & Starter Templates (`/opt/templates/`)**: paket baru yang di-install di 1 sesi otomatis dibagikan ke sesi lain, lengkap dengan 4 starter template (`fastapi-starter`, `node-ts-api`, `web-tailwind-starter`, `python-data-report`) dan default hidup permanen 24/7 (`SANDBOX_IDLE_MINUTES=0` + `--restart unless-stopped`).
 
 4. **🖥️ Live Virtual Desktop GUI & Computer Use (`desktopManager.js`, `/desktop`)**:
-   - Menyediakan komputer virtual persistent `1280x720` (`Xvfb` + `Fluxbox` + `Chromium` dengan profil permanen + `x11vnc` + `noVNC`).
-   - Ketik `/desktop` untuk membuka layar virtual live lewat browser HP/PC melalui HTTPS Cloudflare Tunnel, dan AI dapat mengoperasikan layar/browser secara visual menggunakan tool `computer_use` maupun `@playwright/mcp`.
+   - Menyediakan komputer virtual persistent `1280x720` terisolasi per sesi langsung di dalam container sandbox user (`Xvfb` + `Fluxbox` + `Chromium` CDP `127.0.0.1:9222` + `x11vnc` + `noVNC`).
+   - Ketik `/desktop` untuk membuka layar virtual live lewat browser HP/PC melalui HTTPS Cloudflare Tunnel, dan AI dapat mengoperasikan layar/browser secara visual menggunakan tool `computer_use`, `@playwright/mcp` (via jembatan TCP CDP dinamis), maupun `browser-cli` di terminal.
 
 5. **🐝 Subagent Delegation & Parallel Swarm (`subagentManager.js`)**:
    - Tool `delegate_task` dan `delegate_parallel_tasks` memungkinkan AI memecah riset/coding besar ke 2–4 subagent spesialis yang bekerja serentak (*Map-Reduce*) dengan konteks terpisah agar konteks utama tetap hemat.
@@ -198,10 +200,10 @@ Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah m
 | **RAG Vektor** | `EMBED_MODEL` | `text-embedding-3-small` | Nama model embedding untuk `search_knowledge` |
 | | `EMBED_DIM` | `1536` | Dimensi vektor `pgvector` |
 | | `KNOWLEDGE_INGEST_CHAT` | `on` | Set `off` bila endpoint tidak mendukung `/embeddings` |
-| **Sandbox v2** | `SANDBOX_IMAGE` | `nroz-sandbox:latest` | Nama image Golden Sandbox Docker v2 |
+| **Sandbox v3** | `SANDBOX_IMAGE` | `nroz-sandbox:latest` | Nama image Unified Golden Sandbox Docker v3 |
 | | `SANDBOX_MEMORY` / `SANDBOX_CPUS` | `2048m` / `2.0` | Batas RAM & CPU per container sandbox |
-| | `SANDBOX_PIDS` | `512` | Batas jumlah proses per container (anti fork-bomb) |
-| | `SANDBOX_IDLE_MINUTES` | `60` | Menit idle sebelum container ditidurkan otomatis (`0` = nonaktif) |
+| | `SANDBOX_PIDS` / `SANDBOX_SHM_SIZE` | `512` / `1g` | Batas proses & ukuran `/dev/shm` untuk Chromium GUI |
+| | `SANDBOX_IDLE_MINUTES` | `0` | Default `0` (nonaktif, hidup 24/7 + `unless-stopped`); isi `>0` bila ingin auto-stop idle |
 | **Terminal** | `TERMINAL_STREAM` | `on` | Live tail job background di Telegram |
 | | `TERMINAL_STREAM_STOP` | `on` | Tombol Stop native pada live tail |
 | | `TERMINAL_STREAM_DRAFT_MS` | `1500` | Interval update draft terminal di chat pribadi (ms) |

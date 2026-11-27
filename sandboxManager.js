@@ -1,16 +1,17 @@
 /**
- * sandboxManager.js — Pengelola Persistent Docker Sandbox Generasi v2 (AntiGPT × Nroz Edition)
+ * sandboxManager.js — Pengelola Persistent Docker Sandbox Generasi v3 (Unified Browser + Golden Image)
  *
  * Fitur utama:
- * - Golden Base Image (`nroz-sandbox:latest`, label `nroz.image.v=2`): sudah dilengkapi langsung dengan
- *   Python 3.12 + paket data/PDF/Office/API lengkap, Node.js 22 (npm, pnpm, yarn, tsx, typescript),
- *   ffmpeg, imagemagick, pandoc, tesseract-ocr (eng+ind), sqlite3, ripgrep, fd, jq, Blender 4.2, & `/opt/templates/`.
- * - Shared Cross-Sandbox Layer (`/opt/shared` <- `sandbox-data/shared` di host): paket tambahan yang di-install
- *   via `pip install`, `npm install -g`, atau `apt-get install` di 1 sesi otomatis tersedia di seluruh sesi lain
- *   secara aman dengan `flock` + `sync-shared-apt`.
- * - Auto-migrasi mulus image & container lama ke skema v2 tanpa menghapus data `/workspace/<sessionId>`.
- * - Tag `:fallback` terpisah (`nroz-sandbox:fallback`) bila build gagal sementara agar tag `:latest` tidak tercemar.
- * - Deduplikasi build/start async non-blocking + Idle Reaper otomatis (menidurkan container menganggur agar hemat RAM VPS).
+ * - Golden Base Image (`nroz-sandbox:latest`, label `nroz.image.v=3`):
+ *   • Python 3.12 + ekosistem data/PDF/Office/API lengkap, Node.js 22 (npm, pnpm, yarn, tsx, typescript, playwright-core),
+ *     ffmpeg, imagemagick, pandoc, tesseract-ocr (eng+ind), sqlite3, ripgrep, fd, jq, Blender 4.2, & `/opt/templates/`.
+ *   • Unified Virtual Desktop GUI (`Xvfb :99`, `Fluxbox`, `x11vnc`, `noVNC`, `Chromium` + `browser-cli` + `xdg-open`)
+ *     langsung di DALAM container sandbox sehingga sesi web noVNC dan terminal CLI 100% satu `localhost`, satu profil,
+ *     dan satu filesystem (`/workspace/Downloads` & `/opt/browser-profile`).
+ * - Persistent Home (`sandbox-data/homes/<sessionId>:/root`) & Persistent Browser Profile (`sandbox-data/browser-profiles/<sessionId>:/opt/browser-profile`)
+ *   agar auth key CLI (`~/.config`, `~/.codex`, `~/.claude`, dll.) dan sesi login web bertahan permanen lintas update container.
+ * - Default tanpa auto-sleep (`SANDBOX_IDLE_MINUTES=0` + `--restart unless-stopped`) agar proses `pm2` & browser hidup 24/7.
+ * - Shared Cross-Sandbox Layer (`/opt/shared` <- `sandbox-data/shared` di host) dengan `flock` + `sync-shared-apt`.
  */
 
 const { execSync, execFileSync, execFile, spawn } = require("child_process");
@@ -19,20 +20,25 @@ const path = require("path");
 
 const SANDBOX_IMAGE = (process.env.SANDBOX_IMAGE || "nroz-sandbox:latest").trim();
 const FALLBACK_IMAGE = `${SANDBOX_IMAGE.replace(/:[^/:]*$/, "")}:fallback`;
-const SANDBOX_SCHEMA_VERSION = "2";
+const SANDBOX_SCHEMA_VERSION = "3";
 const CONTAINER_PREFIX = "nroz-sandbox-";
 
 const SANDBOX_MEMORY = (process.env.SANDBOX_MEMORY || "2048m").trim();
 const SANDBOX_CPUS = (process.env.SANDBOX_CPUS || "2.0").trim();
 const SANDBOX_PIDS = (process.env.SANDBOX_PIDS || "512").trim();
+const SANDBOX_SHM_SIZE = (process.env.SANDBOX_SHM_SIZE || "1g").trim();
 const DEFAULT_IDLE_MINUTES =
   process.env.SANDBOX_IDLE_MINUTES !== undefined && process.env.SANDBOX_IDLE_MINUTES !== ""
     ? Number(process.env.SANDBOX_IDLE_MINUTES)
-    : 60;
+    : 0;
 
 const WORKSPACE_BASE = path.join(__dirname, "workspace");
+const LEGACY_HOST_BROWSER_PROFILE = path.join(WORKSPACE_BASE, ".browser-profile");
 const SANDBOX_DATA_BASE = path.join(__dirname, "sandbox-data");
 const SHARED_PACKAGES_DIR = path.join(SANDBOX_DATA_BASE, "shared");
+const BROWSER_PROFILES_BASE = path.join(SANDBOX_DATA_BASE, "browser-profiles");
+const HOMES_BASE = path.join(SANDBOX_DATA_BASE, "homes");
+const HOST_PLAYWRIGHT_CACHE = "/root/.cache/ms-playwright";
 
 const SHARED_SUBDIRS = [
   ".locks",
@@ -49,6 +55,8 @@ function ensureSharedDirs() {
   for (const sub of SHARED_SUBDIRS) {
     fs.mkdirSync(path.join(SHARED_PACKAGES_DIR, sub), { recursive: true });
   }
+  fs.mkdirSync(BROWSER_PROFILES_BASE, { recursive: true });
+  fs.mkdirSync(HOMES_BASE, { recursive: true });
 }
 
 function execFileP(cmd, args, opts = {}) {
@@ -72,6 +80,59 @@ function getSafeSessionId(sessionId) {
 function getSessionWorkspace(sessionId) {
   const dir = path.join(WORKSPACE_BASE, getSafeSessionId(sessionId));
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/**
+ * Direktori profil Chromium permanen per sesi (`sandbox-data/browser-profiles/<sessionId>`).
+ * Jika sesi ini baru pertama kali dibuat dan ada profil lama di `workspace/.browser-profile` (legacy Host),
+ * salin otomatis cookies/localStorage/login tanpa file lock/cache besar agar user tidak perlu login ulang!
+ */
+function getSessionBrowserProfileDir(sessionId) {
+  const safe = getSafeSessionId(sessionId);
+  const dir = path.join(BROWSER_PROFILES_BASE, safe);
+  const defaultSub = path.join(dir, "Default");
+  if (!fs.existsSync(defaultSub)) {
+    fs.mkdirSync(dir, { recursive: true });
+    if (fs.existsSync(path.join(LEGACY_HOST_BROWSER_PROFILE, "Default"))) {
+      try {
+        const skipNames = new Set([
+          "SingletonLock",
+          "SingletonCookie",
+          "SingletonSocket",
+          "Cache",
+          "Code Cache",
+          "GPUCache",
+          "ShaderCache",
+          "GrShaderCache",
+          "Crashpad"
+        ]);
+        fs.cpSync(LEGACY_HOST_BROWSER_PROFILE, dir, {
+          recursive: true,
+          force: false,
+          errorOnExist: false,
+          filter: (src) => !skipNames.has(path.basename(src))
+        });
+        console.log(`[Sandbox] Profil browser lama berhasil dimigrasikan otomatis ke sesi '${safe}'.`);
+      } catch (err) {
+        console.warn(`[Sandbox] Lewati migrasi profil browser lama (${err.message})`);
+      }
+    }
+    fs.mkdirSync(defaultSub, { recursive: true });
+  }
+  return dir;
+}
+
+/**
+ * Direktori `/root` permanen per sesi (`sandbox-data/homes/<sessionId>`) agar konfigurasi & auth key CLI
+ * (`~/.config`, `~/.codex`, `~/.claude`, `~/.wrangler`, `~/.ssh`, `~/.npmrc`, `~/.gitconfig`) awet lintas update.
+ */
+function getSessionHomeDir(sessionId) {
+  const safe = getSafeSessionId(sessionId);
+  const dir = path.join(HOMES_BASE, safe);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
   return dir;
 }
 
@@ -139,7 +200,7 @@ function syncExtraAptPackagesSync(containerName) {
 }
 
 // ============================================================
-// MANAJEMEN IMAGE SANDBOX v2 (ASYNC NON-BLOCKING + SYNC COMPAT)
+// MANAJEMEN IMAGE SANDBOX v3 (ASYNC NON-BLOCKING + SYNC COMPAT)
 // ============================================================
 
 function ensureSandboxImageAsync() {
@@ -169,7 +230,7 @@ async function buildImageIfNeededAsync() {
 
   const dockerfilePath = path.join(__dirname, "Dockerfile.sandbox");
   if (fs.existsSync(dockerfilePath)) {
-    console.log(`[Sandbox Auto-Build] Membangun Golden Image '${SANDBOX_IMAGE}' dari Dockerfile.sandbox...`);
+    console.log(`[Sandbox Auto-Build] Membangun Golden Image '${SANDBOX_IMAGE}' (v${SANDBOX_SCHEMA_VERSION}) dari Dockerfile.sandbox...`);
     const ok = await new Promise((resolve) => {
       const child = spawn("docker", ["build", "-f", dockerfilePath, "-t", SANDBOX_IMAGE, __dirname], {
         stdio: "inherit"
@@ -222,11 +283,15 @@ function ensureSandboxImage() {
 }
 
 // ============================================================
-// MANAJEMEN CONTAINER PER SESI (DENGAN AUTO-MIGRASI SKEMA v2)
+// MANAJEMEN CONTAINER PER SESI (DENGAN AUTO-MIGRASI SKEMA v3)
 // ============================================================
 
-function dockerRunArgs(containerName, hostWorkspace, imageToUse) {
-  return [
+function dockerRunArgs(safeSessionId, containerName, hostWorkspace, imageToUse) {
+  const browserProfileDir = getSessionBrowserProfileDir(safeSessionId);
+  const homeDir = getSessionHomeDir(safeSessionId);
+  const restartPolicy = DEFAULT_IDLE_MINUTES > 0 ? "no" : "unless-stopped";
+
+  const args = [
     "run",
     "-d",
     "--init",
@@ -235,24 +300,40 @@ function dockerRunArgs(containerName, hostWorkspace, imageToUse) {
     "--label",
     `nroz.sandbox.v=${SANDBOX_SCHEMA_VERSION}`,
     "--restart",
-    "no",
+    restartPolicy,
     "--memory",
     SANDBOX_MEMORY,
     "--cpus",
     SANDBOX_CPUS,
     "--pids-limit",
     SANDBOX_PIDS,
+    "--shm-size",
+    SANDBOX_SHM_SIZE,
+    "-e",
+    `HOST_WORKSPACE=${hostWorkspace}`,
+    "-e",
+    "DISPLAY=:99",
+    "-e",
+    "BROWSER=/usr/local/bin/xdg-open",
     "-v",
     `${hostWorkspace}:/workspace`,
     "-v",
     `${SHARED_PACKAGES_DIR}:/opt/shared`,
-    "-w",
-    "/workspace",
-    imageToUse,
-    "tail",
-    "-f",
-    "/dev/null"
+    "-v",
+    `${browserProfileDir}:/opt/browser-profile`,
+    "-v",
+    `${homeDir}:/root`
   ];
+
+  if (fs.existsSync(HOST_PLAYWRIGHT_CACHE)) {
+    args.push("-v", `${HOST_PLAYWRIGHT_CACHE}:/opt/host-playwright:ro`);
+  }
+  if (process.env.DESKTOP_VNC_PASSWORD) {
+    args.push("-e", `DESKTOP_VNC_PASSWORD=${process.env.DESKTOP_VNC_PASSWORD.trim()}`);
+  }
+
+  args.push("-w", "/workspace", imageToUse, "tail", "-f", "/dev/null");
+  return args;
 }
 
 function ensureSandboxAsync(sessionId) {
@@ -282,9 +363,11 @@ async function ensureSandboxOnceAsync(safeSessionId) {
     );
     const [runningStr, schemaVer] = stdout.trim().split("\t");
     if (schemaVer !== SANDBOX_SCHEMA_VERSION) {
-      console.log(`[Sandbox] Migrasi otomatis ${containerName} ke skema v${SANDBOX_SCHEMA_VERSION} (/opt/shared aktif)...`);
+      console.log(
+        `[Sandbox] Migrasi otomatis ${containerName} ke skema v${SANDBOX_SCHEMA_VERSION} (Unified Browser + /opt/shared)...`
+      );
       await execFileP("docker", ["rm", "-f", containerName], { stdio: ["pipe", "pipe", "pipe"] });
-      throw new Error("recreate-v2");
+      throw new Error("recreate-v3");
     }
     if (runningStr !== "true") {
       await execFileP("docker", ["start", containerName], { stdio: ["pipe", "pipe", "pipe"] });
@@ -294,7 +377,7 @@ async function ensureSandboxOnceAsync(safeSessionId) {
   } catch (_) {
     const imageToUse = await ensureSandboxImageAsync();
     syncedAptMtime.delete(containerName);
-    await execFileP("docker", dockerRunArgs(containerName, hostWorkspace, imageToUse), {
+    await execFileP("docker", dockerRunArgs(safeSessionId, containerName, hostWorkspace, imageToUse), {
       stdio: ["pipe", "pipe", "pipe"]
     });
     await syncExtraAptPackagesAsync(containerName);
@@ -319,7 +402,7 @@ function ensureSandbox(sessionId) {
     if (schemaVer !== SANDBOX_SCHEMA_VERSION) {
       console.log(`[Sandbox] Migrasi otomatis ${containerName} ke skema v${SANDBOX_SCHEMA_VERSION}...`);
       execFileSync("docker", ["rm", "-f", containerName], { stdio: ["pipe", "pipe", "pipe"] });
-      throw new Error("recreate-v2");
+      throw new Error("recreate-v3");
     }
     if (runningStr !== "true") {
       execFileSync("docker", ["start", containerName], { stdio: ["pipe", "pipe", "pipe"] });
@@ -329,7 +412,7 @@ function ensureSandbox(sessionId) {
   } catch (_) {
     const imageToUse = ensureSandboxImage();
     syncedAptMtime.delete(containerName);
-    execFileSync("docker", dockerRunArgs(containerName, hostWorkspace, imageToUse), {
+    execFileSync("docker", dockerRunArgs(safe, containerName, hostWorkspace, imageToUse), {
       stdio: ["pipe", "pipe", "pipe"],
       encoding: "utf-8"
     });
@@ -419,7 +502,6 @@ async function execInSandboxAsync(sessionId, command, options = {}) {
       if (code !== 0) {
         const err = new Error(`Perintah selesai dengan kode ${code ?? signal}`);
         err.code = code;
-        err.signal = signal;
         err.stdout = stdout;
         err.stderr = stderr;
         reject(err);
@@ -428,75 +510,77 @@ async function execInSandboxAsync(sessionId, command, options = {}) {
       resolve(stdout);
     });
 
-    child.stdin.write(command.endsWith("\n") ? command : `${command}\n`);
-    child.stdin.end();
+    child.stdin.end(`export PATH="/root/.local/bin:/opt/shared/bin:/opt/shared/pyuser/bin:/opt/shared/npm/bin:$PATH"\n${command}\n`);
   });
 }
 
 function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
+  const containerName = ensureSandbox(sessionId);
   const hostWorkspace = getSessionWorkspace(sessionId);
   const bgDir = path.join(hostWorkspace, ".bg");
-  if (!fs.existsSync(bgDir)) fs.mkdirSync(bgDir, { recursive: true });
+  fs.mkdirSync(bgDir, { recursive: true });
 
   const logPath = path.join(bgDir, `${jobId}.log`);
   const exitPath = path.join(bgDir, `${jobId}.exit`);
-  fs.writeFileSync(logPath, "", "utf-8");
-  if (fs.existsSync(exitPath)) fs.unlinkSync(exitPath);
+  const scriptPath = path.join(bgDir, `${jobId}.sh`);
+  try { fs.unlinkSync(exitPath); } catch (_) {}
+  fs.writeFileSync(logPath, "");
+  fs.writeFileSync(
+    scriptPath,
+    `#!/usr/bin/env bash\n` +
+      `export PATH="/root/.local/bin:/opt/shared/bin:/opt/shared/pyuser/bin:/opt/shared/npm/bin:$PATH"\n` +
+      `${command}\n`
+  );
 
-  const niceArgs = options.lowPriority ? ["nice", "-n", "10", "ionice", "-c2", "-n7"] : [];
-  const script = `: #NROZ_BG:${jobId}\n{ ${command}\n} > /workspace/.bg/${jobId}.log 2>&1; echo $? > /workspace/.bg/${jobId}.exit`;
+  const wrapper =
+    `echo $$ > /workspace/.bg/${jobId}.pid; ` +
+    `bash /workspace/.bg/${jobId}.sh > /workspace/.bg/${jobId}.log 2>&1; ` +
+    `echo $? > /workspace/.bg/${jobId}.exit`;
 
-  ensureSandboxAsync(sessionId)
-    .then((containerName) => {
-      touchSandbox(sessionId);
-      const child = spawn("docker", ["exec", "-i", "-w", "/workspace", containerName, ...niceArgs, "bash", "-lc", script], {
-        detached: true,
-        stdio: ["ignore", "ignore", "ignore"]
-      });
-      child.on("error", (err) => {
-        console.error(`[Sandbox BG] Job ${jobId} gagal dimulai:`, err.message);
-        try {
-          fs.appendFileSync(logPath, `\n[Sandbox Error] ${err.message}\n`);
-          fs.writeFileSync(exitPath, "1\n", "utf-8");
-        } catch (_) {}
-      });
-      child.unref();
-    })
-    .catch((err) => {
-      console.error(`[Sandbox BG] Gagal menyiapkan container untuk job ${jobId}:`, err.message);
-      try {
-        fs.appendFileSync(logPath, `\n[Sandbox Error] ${err.message}\n`);
-        fs.writeFileSync(exitPath, "1\n", "utf-8");
-      } catch (_) {}
-    });
+  const nicePrefix = options.lowPriority ? ["nice", "-n", "10", "ionice", "-c2", "-n7"] : [];
+  execFileSync("docker", ["exec", "-d", "-w", "/workspace", containerName, ...nicePrefix, "bash", "-c", wrapper], {
+    stdio: ["pipe", "pipe", "pipe"]
+  });
 
-  return { logPath, exitPath, jobId };
+  return { logPath, exitPath };
 }
 
 function killBackgroundJob(sessionId, jobId) {
-  let containerName;
+  const containerName = getSafeContainerName(sessionId);
+  const hostWorkspace = getSessionWorkspace(sessionId);
+  const pidFile = path.join(hostWorkspace, ".bg", `${jobId}.pid`);
+  const exitPath = path.join(hostWorkspace, ".bg", `${jobId}.exit`);
+  if (fs.existsSync(exitPath)) return false;
+
+  let pid = null;
   try {
-    containerName = getSafeContainerName(sessionId);
-  } catch (err) {
-    console.warn(`[Sandbox BG] kill ${jobId} gagal menyiapkan container:`, err.message);
+    pid = fs.readFileSync(pidFile, "utf-8").trim();
+  } catch (_) {}
+
+  try {
+    if (pid && /^\d+$/.test(pid)) {
+      execFileSync(
+        "docker",
+        [
+          "exec",
+          containerName,
+          "bash",
+          "-c",
+          `pkill -TERM -P ${pid} 2>/dev/null; kill -TERM ${pid} 2>/dev/null; sleep 0.3; pkill -KILL -P ${pid} 2>/dev/null; kill -KILL ${pid} 2>/dev/null; true`
+        ],
+        { stdio: ["pipe", "pipe", "pipe"], timeout: 5000 }
+      );
+    } else {
+      execFileSync("docker", ["exec", containerName, "pkill", "-KILL", "-f", `/workspace/.bg/${jobId}.sh`], {
+        stdio: ["pipe", "pipe", "pipe"],
+        timeout: 5000
+      });
+    }
+    try { fs.writeFileSync(exitPath, "130\n"); } catch (_) {}
+    return true;
+  } catch (_) {
     return false;
   }
-
-  const killOnce = (signal) =>
-    `pids=$(grep -la 'NROZ_BG:${jobId}' /proc/[0-9]*/cmdline 2>/dev/null | sed 's|/proc/||;s|/cmdline||'); ` +
-    `for p in $pids; do ` +
-    `read -r _ _ _ _ pg _ < /proc/$p/stat 2>/dev/null; ` +
-    `[ -n "$pg" ] && kill -${signal} -- -$pg 2>/dev/null; ` +
-    `kill -${signal} $p 2>/dev/null; done`;
-
-  const script = `${killOnce("TERM")}; sleep 2; ${killOnce("KILL")}`;
-  const child = spawn("docker", ["exec", containerName, "bash", "-c", script], {
-    detached: true,
-    stdio: ["ignore", "ignore", "ignore"]
-  });
-  child.on("error", (err) => console.warn(`[Sandbox BG] kill ${jobId}:`, err.message));
-  child.unref();
-  return true;
 }
 
 function resetSandbox(sessionId) {
@@ -539,9 +623,22 @@ function getSandboxInfo(sessionId) {
       ],
       { encoding: "utf-8", stdio: ["pipe", "pipe", "pipe"] }
     ).trim();
-    return { exists: true, info: raw, containerName, sharedDir: SHARED_PACKAGES_DIR };
+    return {
+      exists: true,
+      info: raw,
+      containerName,
+      sharedDir: SHARED_PACKAGES_DIR,
+      browserProfileDir: getSessionBrowserProfileDir(sessionId),
+      homeDir: getSessionHomeDir(sessionId)
+    };
   } catch (_) {
-    return { exists: false, containerName, sharedDir: SHARED_PACKAGES_DIR };
+    return {
+      exists: false,
+      containerName,
+      sharedDir: SHARED_PACKAGES_DIR,
+      browserProfileDir: getSessionBrowserProfileDir(sessionId),
+      homeDir: getSessionHomeDir(sessionId)
+    };
   }
 }
 
@@ -560,14 +657,51 @@ function getSandboxIP(sessionId) {
 }
 
 /**
- * Idle Reaper ala AntiGPT (`startIdleReaper`):
- * Menidurkan (`docker stop -t 3`) container sandbox yang menganggur > `idleMinutes` agar RAM VPS hemat.
- * Container otomatis bangun kembali (<0.5 detik) saat `ensureSandbox` dipanggil lagi, dan file `/workspace` + `/opt/shared` utuh.
+ * Mengecek apakah di dalam container terdapat proses daemon user yang aktif (seperti pm2, node, python, server, dll.)
+ * di luar proses dasar idle (`docker-init`, `tail`, `Xvfb`, `fluxbox`, `x11vnc`, `websockify`, `socat`).
+ */
+async function hasActiveContainerDaemons(containerName) {
+  try {
+    const { stdout } = await execFileP("docker", ["top", containerName, "-eo", "comm"], {
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 5000
+    });
+    const baseProcs = new Set([
+      "COMMAND",
+      "docker-init",
+      "tini",
+      "tail",
+      "Xvfb",
+      "fluxbox",
+      "x11vnc",
+      "websockify",
+      "python3", // cek lebih lanjut jika bukan websockify
+      "socat",
+      "ps"
+    ]);
+    const lines = stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const comm of lines) {
+      if (comm === "PM2" || comm.startsWith("PM2 ") || comm === "node" || comm === "uvicorn" || comm === "gunicorn") {
+        return true;
+      }
+      if (!baseProcs.has(comm) && !comm.startsWith("chrome") && !comm.startsWith("chromium")) {
+        return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
+/**
+ * Idle Reaper opsional (`SANDBOX_IDLE_MINUTES`, default `0` = NONAKTIF agar hidup permanen 24/7 seperti Nroz klasik).
+ * Jika diaktifkan manual (> 0), tetap melindungi proses `pm2`/server/background/tunnel agar tidak pernah terbunuh.
  */
 function startSandboxIdleReaper({ idleMinutes = DEFAULT_IDLE_MINUTES, intervalMs = 5 * 60 * 1000, isBusy } = {}) {
   if (!Number.isFinite(idleMinutes) || idleMinutes <= 0) return null;
   const idleMs = idleMinutes * 60 * 1000;
-  const migratedRestartPolicy = new Set();
 
   const tick = async () => {
     let stdout = "";
@@ -589,10 +723,6 @@ function startSandboxIdleReaper({ idleMinutes = DEFAULT_IDLE_MINUTES, intervalMs
 
     for (const name of names) {
       const slug = name.slice(CONTAINER_PREFIX.length);
-      if (!migratedRestartPolicy.has(name)) {
-        migratedRestartPolicy.add(name);
-        execFileP("docker", ["update", "--restart", "no", name], { stdio: ["pipe", "pipe", "pipe"] }).catch(() => {});
-      }
       if (!lastUsed.has(slug)) {
         lastUsed.set(slug, now);
         continue;
@@ -603,9 +733,13 @@ function startSandboxIdleReaper({ idleMinutes = DEFAULT_IDLE_MINUTES, intervalMs
       }
       if (now - lastUsed.get(slug) < idleMs) continue;
       if (sandboxPending.has(slug)) continue;
+      if (await hasActiveContainerDaemons(name)) {
+        lastUsed.set(slug, now);
+        continue;
+      }
 
       lastUsed.delete(slug);
-      console.log(`[Sandbox Reaper] Menidurkan ${name} (idle > ${idleMinutes} menit, hemat RAM)`);
+      console.log(`[Sandbox Reaper] Menidurkan ${name} (idle > ${idleMinutes} menit)`);
       execFileP("docker", ["stop", "-t", "3", name], { stdio: ["pipe", "pipe", "pipe"], timeout: 60_000 }).catch(
         () => {}
       );
@@ -614,8 +748,6 @@ function startSandboxIdleReaper({ idleMinutes = DEFAULT_IDLE_MINUTES, intervalMs
 
   const timer = setInterval(tick, intervalMs);
   if (typeof timer.unref === "function") timer.unref();
-  const warmup = setTimeout(tick, 20_000);
-  if (typeof warmup.unref === "function") warmup.unref();
   return timer;
 }
 
@@ -630,7 +762,10 @@ module.exports = {
   execInSandboxAsync,
   startBackgroundInSandbox,
   killBackgroundJob,
+  getSafeSessionId,
   getSessionWorkspace,
+  getSessionBrowserProfileDir,
+  getSessionHomeDir,
   toSandboxCwd,
   resetSandbox,
   stopSandbox,
@@ -641,5 +776,7 @@ module.exports = {
   SANDBOX_IMAGE,
   FALLBACK_IMAGE,
   SANDBOX_SCHEMA_VERSION,
-  SHARED_PACKAGES_DIR
+  SHARED_PACKAGES_DIR,
+  BROWSER_PROFILES_BASE,
+  HOMES_BASE
 };
