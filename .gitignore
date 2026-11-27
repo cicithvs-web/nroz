@@ -10,6 +10,7 @@ webhook_data.json
 
 # Workspace and temporary runtime data
 workspace/
+sandbox-data/
 artifacts/
 backups/
 remotion-engine/renders/

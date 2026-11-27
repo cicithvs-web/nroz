@@ -30,6 +30,9 @@ const { registerCallbacks } = require("./bot/callbacks");
 const { registerHandlers } = require("./bot/handlers");
 const { handleGenerationStopped } = require("./bot/terminalStream");
 const { activeTurnSessions } = require("./bot/agentLoop");
+const { startSandboxIdleReaper } = require("./sandboxManager.js");
+const { hasActiveBackgroundJobs } = require("./tools/shell.js");
+const { listActivePreviews } = require("./webPreviewManager.js");
 
 // Error yang lolos dari handler async tidak boleh mematikan bot (Node >= 15 keluar
 // pada unhandled rejection). Dicatat lengkap supaya penyebabnya tetap terlihat.
@@ -99,6 +102,15 @@ initMCP()
 
 syncConfigFromDb();
 startAutoCleanup(3);
+startSandboxIdleReaper({
+  isBusy: (slug) => {
+    for (const sid of activeTurnSessions.keys()) {
+      if (String(sid).replace(/[^a-zA-Z0-9_\-]/g, "_") === slug) return true;
+    }
+    if (hasActiveBackgroundJobs(slug)) return true;
+    return listActivePreviews().some((p) => p.owner && String(p.owner).replace(/[^a-zA-Z0-9_\-]/g, "_") === slug);
+  }
+});
 
 bot
   .getMe()

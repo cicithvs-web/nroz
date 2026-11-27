@@ -9,15 +9,17 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "run_command",
       description:
-        "Menjalankan perintah shell di dalam Persistent Docker Sandbox (Ubuntu Linux) terisolasi. " +
-        "Kamu memiliki hak akses root penuh di dalam container sandbox kamu, bebas menginstall paket (apt-get, npm, pip), " +
-        "menjalankan script, kompilasi kode, atau mengelola proses tanpa batasan. " +
-        "PATH: folder kerja kamu di-mount sebagai /workspace. Path /workspace sama dengan folder yang dipakai file_write/file_read — " +
-        "jangan menulis ke /opt atau path host lain karena tidak akan terlihat oleh container. " +
-        "PERINTAH LAMA: set 'background': true (tanpa sleep!), lalu baca hasilnya dengan tool 'check_command_output'. " +
-        "Timeout perintah biasa 120 detik, instalasi paket 300 detik. " +
-        "PERINGATAN: DILARANG menggunakan tool ini untuk merender/membuat video animasi atau membuat klip TTS satu per satu. " +
-        "Untuk video dengan suara/narasi, SELALU gunakan satu panggilan tool 'render_remotion_video' dengan tts_text atau tts_lines.",
+        "Menjalankan perintah shell di dalam Persistent Docker Sandbox v2 (Ubuntu 24.04 Golden Image + /opt/shared) terisolasi. " +
+        "SUDAH TERPASANG LANGSUNG (JANGAN apt/pip install ulang!): Python 3.12, Node.js 22 (npm, pnpm, yarn, tsx, typescript, serve), " +
+        "ffmpeg, ffprobe, sox, imagemagick, webp, librsvg2-bin, graphviz, poppler-utils, mupdf-tools (mutool), qpdf, ghostscript, pandoc, " +
+        "tesseract-ocr (eng+ind), sqlite3, psql, redis-cli, ripgrep (rg), fd, jq, Blender 4.2, serta library Python lengkap " +
+        "(numpy, scipy, pandas, matplotlib, seaborn, plotly, pillow, opencv-python, qrcode, yt-dlp, pypdf, pdfplumber, reportlab, fpdf2, weasyprint, " +
+        "python-docx, openpyxl, xlsxwriter, python-pptx, requests, httpx, beautifulsoup4, fastapi, uvicorn, flask). " +
+        "Paket tambahan yang kamu install lewat pip / npm -g / apt-get otomatis tersimpan bersama di /opt/shared lintas sesi. " +
+        "Starter template siap salin tersedia di /opt/templates/ (fastapi-starter, node-ts-api, web-tailwind-starter, python-data-report). " +
+        "PATH: folder kerja kamu di-mount sebagai /workspace. " +
+        "PERINTAH LAMA: set 'background': true (tanpa sleep!), lalu tunggu dengan 'wait_command_output'. " +
+        "PERINGATAN: DILARANG menggunakan tool ini untuk merender video animasi atau membuat klip TTS per segmen; gunakan 'render_remotion_video'.",
       parameters: {
         type: "object",
         properties: {

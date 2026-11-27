@@ -22,6 +22,16 @@ function pruneBackgroundJobs() {
   }
 }
 
+/** True jika sesi masih memiliki job background yang belum menulis file .exit (masih aktif berjalan). */
+function hasActiveBackgroundJobs(sessionId) {
+  const sid = String(sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+  for (const job of backgroundJobs.values()) {
+    const jobSafe = String(job.sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+    if (jobSafe === sid && !fs.existsSync(job.exitPath)) return true;
+  }
+  return false;
+}
+
 /** Perintah yang menyita CPU penuh — diberi prioritas rendah selama video sedang dirender. */
 const HEAVY_RENDER_RE = /(npx\s+remotion|remotion\s+render|render\.mjs|moviepy|manim|blender|headless[-_]shell|chrome-headless|ffmpeg\b.*(-c:v|libx264|libx265|--preset)|encod(e|ing))/i;
 
@@ -224,4 +234,10 @@ async function toolRunCode({ language, code, sessionId }) {
   }
 }
 
-module.exports = { toolRunCommand, toolCheckCommandOutput, toolWaitCommandOutput, toolRunCode };
+module.exports = {
+  toolRunCommand,
+  toolCheckCommandOutput,
+  toolWaitCommandOutput,
+  toolRunCode,
+  hasActiveBackgroundJobs
+};

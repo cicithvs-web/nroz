@@ -20,11 +20,11 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire 
    - **Anti-Flood Budget Gabungan (`claimTelegramAiAction`)**: membatasi `sendRichMessageDraft` + `sendChatAction` maksimal **20 aksi / 5 detik** dan **40 aksi / 30 detik** per chat (persis `telegram_draft_budget.py` di Hermes) agar bot bebas error `429 Too Many Requests`.
    - **Direktif Media & Suara**: mendukung baik tag Nroz (`<<<SENDFILE:...>>>`, `<<<SENDPHOTO:...>>>`) maupun direktif native Hermes (`MEDIA:/workspace/...`, `[[audio_as_voice]]`, `[[as_document]]`).
 
-3. **🐳 Persistent Docker Sandbox per User (`sandboxManager.js`)**:
-   - Setiap sesi chat mendapat container Docker Ubuntu 24.04 terisolasi (`nroz-sandbox-<sessionId>`).
-   - Eksekusi `run_command` dan `run_code` (JavaScript, Python 3, Bash) bebas dengan akses root di dalam sandbox tanpa membahayakan host VPS.
-   - Folder sesi otomatis ter-mount sebagai `/workspace` (`uploads/`, `work/`, `artifacts/`, `.memory/`).
-   - Mendukung job latar belakang (`background: true`), `check_command_output`, dan `wait_command_output` (menunggu selesai dalam 1 panggilan sambil menampilkan *live terminal stream* di Telegram).
+3. **🐳 Golden Docker Sandbox v2 + Paket Bersama `/opt/shared` & Starter Templates (`sandboxManager.js`, `Dockerfile.sandbox`)**:
+   - Mengadopsi arsitektur sandbox **AntiGPT (`cicithvs-web/anti`)**: *Golden Base Image* (`nroz-sandbox:latest` skema `v2`) sudah dilengkapi langsung (*pre-baked* di layer read-only) dengan **Python 3.12**, **Node.js 22** (`npm`, `pnpm`, `yarn`, `tsx`, `typescript`, `serve`), `ffmpeg`, `sox`, `imagemagick`, `webp`, `librsvg2-bin`, `graphviz`, `poppler-utils`, `mupdf-tools`, `qpdf`, `ghostscript`, `pandoc`, `tesseract-ocr` (eng+ind), `sqlite3`, `psql`, `redis-cli`, `ripgrep`, `fd`, `jq`, **Blender 4.2**, serta puluhan library Python (`numpy`, `scipy`, `pandas`, `matplotlib`, `seaborn`, `plotly`, `pillow`, `opencv-python`, `qrcode`, `yt-dlp`, `pypdf`, `pdfplumber`, `reportlab`, `fpdf2`, `weasyprint`, `python-docx`, `openpyxl`, `xlsxwriter`, `python-pptx`, `requests`, `httpx`, `beautifulsoup4`, `fastapi`, `uvicorn`, `flask`) — **AI langsung jalan instan tanpa buang waktu `apt-get` / `pip install`!**
+   - **Shared Cross-Sandbox Layer (`/opt/shared` + `flock`)**: folder `sandbox-data/shared` di-mount ke `/opt/shared` seluruh container dengan wrapper aman konkurensi (`sandbox-scripts/pip`, `npm`, `apt-get`, `sync-shared-apt`) — install paket baru sekali di 1 obrolan, seluruh sesi lain otomatis kebagian!
+   - **Starter Templates (`/opt/templates/`)**: tersedia template siap salin (`fastapi-starter`, `node-ts-api`, `web-tailwind-starter`, `python-data-report`) untuk *scaffolding* proyek dalam `<0.1` detik.
+   - **Auto-Migrasi v2 & Idle Reaper Hemat RAM**: container skema lama otomatis dimigrasikan ke `v2`, dan container yang menganggur > `SANDBOX_IDLE_MINUTES` (default 60 menit, tanpa job/web preview aktif) otomatis ditidurkan (`docker stop`) lalu menyala kembali `<1` detik saat dipakai.
 
 4. **🖥️ Live Virtual Desktop GUI & Computer Use (`desktopManager.js`, `/desktop`)**:
    - Menyediakan komputer virtual persistent `1280x720` (`Xvfb` + `Fluxbox` + `Chromium` dengan profil permanen + `x11vnc` + `noVNC`).
@@ -198,6 +198,10 @@ Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah m
 | **RAG Vektor** | `EMBED_MODEL` | `text-embedding-3-small` | Nama model embedding untuk `search_knowledge` |
 | | `EMBED_DIM` | `1536` | Dimensi vektor `pgvector` |
 | | `KNOWLEDGE_INGEST_CHAT` | `on` | Set `off` bila endpoint tidak mendukung `/embeddings` |
+| **Sandbox v2** | `SANDBOX_IMAGE` | `nroz-sandbox:latest` | Nama image Golden Sandbox Docker v2 |
+| | `SANDBOX_MEMORY` / `SANDBOX_CPUS` | `2048m` / `2.0` | Batas RAM & CPU per container sandbox |
+| | `SANDBOX_PIDS` | `512` | Batas jumlah proses per container (anti fork-bomb) |
+| | `SANDBOX_IDLE_MINUTES` | `60` | Menit idle sebelum container ditidurkan otomatis (`0` = nonaktif) |
 | **Terminal** | `TERMINAL_STREAM` | `on` | Live tail job background di Telegram |
 | | `TERMINAL_STREAM_STOP` | `on` | Tombol Stop native pada live tail |
 | | `TERMINAL_STREAM_DRAFT_MS` | `1500` | Interval update draft terminal di chat pribadi (ms) |

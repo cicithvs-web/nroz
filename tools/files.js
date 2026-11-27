@@ -86,7 +86,7 @@ function checkFileSyntax(resolvedPath, content) {
           compilerOptions: {
             target: ts.ScriptTarget.Latest,
             module: ts.ModuleKind.ESNext,
-            jsx: isJsx ? ts.JsxEmit.Preserve : ts.JsxEmit.None
+            ...(isJsx ? { jsx: ts.JsxEmit.Preserve } : {})
           }
         });
         const errors = (res.diagnostics || []).filter((d) => d.category === ts.DiagnosticCategory.Error);

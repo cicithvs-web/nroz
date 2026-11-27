@@ -306,16 +306,19 @@ function registerCommands(bot) {
     if (info.exists) {
       await replyText(
         msg,
-        `🐳 *Status Sandbox Docker Pribadi Kamu:*\n\n` +
+        `🐳 *Status Sandbox Docker Pribadi Kamu (v2 Golden Image):*\n\n` +
           `• Container: \`${info.containerName}\`\n` +
           `• Info: \`${info.info}\`\n` +
-          `• Workspace: \`/workspace\` (ter-mount ke folder host)\n\n` +
+          `• Workspace: \`/workspace\` (terisolasi per sesi)\n` +
+          `• Shared Cache & Paket: \`/opt/shared\` (terhubung lintas sesi)\n` +
+          `• Starter Templates: \`/opt/templates\` (\`fastapi-starter\`, \`node-ts-api\`, \`web-tailwind-starter\`, \`python-data-report\`)\n\n` +
           `_💡 Ketik /resetsandbox kapan saja untuk mereset container jika sistem error._`
       );
     } else {
       await replyText(
         msg,
-        `🐳 *Sandbox Docker Pribadi:* Belum ada container aktif untuk sesi ini.\nContainer akan otomatis dibuat dan menyala begitu kamu meminta AI menjalankan perintah atau kode.`
+        `🐳 *Sandbox Docker Pribadi (v2 Golden Image):* Belum aktif / sedang tidur (hemat RAM).\n` +
+          `Container lengkap (Python 3.12, Node 22, FFmpeg, Pandas, FastAPI, Pandoc, Blender, + \`/opt/shared\`) akan otomatis menyala dalam <1 detik begitu dibutuhkan.`
       );
     }
   });

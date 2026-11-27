@@ -1,0 +1,25 @@
+# Jaga build context Dockerfile.sandbox tetap super ringan (~20 KB)
+# Hanya Dockerfile.sandbox, sandbox-scripts/, dan sandbox-templates/ yang dikirim ke Docker daemon
+.git
+.env
+.env.*
+node_modules
+remotion-engine
+workspace
+sandbox-data
+artifacts
+backups
+skills
+bot
+lib
+tools
+test
+scripts
+*.js
+*.json
+*.sql
+*.md
+*.log
+*.zip
+*.patch
+*.tar.gz

@@ -198,6 +198,7 @@ function listActivePreviews() {
     list.push({
       port: item.port,
       targetHost: item.targetHost,
+      owner: item.owner || null,
       url: item.url,
       startedAt: item.startedAt
     });
