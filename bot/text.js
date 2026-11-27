@@ -23,6 +23,9 @@ function cleanFileTags(text) {
     .replace(/<<<SENDFILE:\s*[^\n>]+\s*>>>/gi, "")
     .replace(/<<<(?:SENDPHOTO|SENDIMAGE):\s*[^\n>]+\s*>>>/gi, "")
     .replace(/<<<SENDVIDEO:\s*[^\n>]+\s*>>>/gi, "")
+    // Direktif pengiriman media native ala Hermes Telegram Gateway (`MEDIA:/path` & `[[audio_as_voice]]` / `[[as_document]]`)
+    .replace(/^[ \t]*MEDIA:\s*(?:\/workspace\/|\.\/|[A-Za-z0-9_.-]+\/)[^\s\n`"'<>]+[ \t]*$/gim, "")
+    .replace(/\[\[(?:audio_as_voice|as_document)\]\]/gi, "")
     .replace(/<<<FILE:\s*([^\n>]+)>>>\s*\n([\s\S]*?)<<<ENDFILE>>>/gi, (match, fname, code) => {
       const ext = path.extname(fname).replace(".", "") || "";
       return `\`\`\`${ext}\n// File: ${fname}\n${code}\n\`\`\``;
@@ -34,6 +37,8 @@ function cleanStreamingFileTags(text) {
   if (!text) return "";
   return cleanFileTags(text)
     .replace(/<<<(?:ZIP|SENDFILE|SENDPHOTO|SENDIMAGE|SENDVIDEO):[^\n>]*>?/gi, "")
+    .replace(/^[ \t]*MEDIA:[^\n]*$/gim, "")
+    .replace(/\[\[(?:audio_as_voice|as_document)[^\]]*\]?\]?$/i, "")
     .replace(/<<<FILE:\s*([^\n>]+)>>>?/gi, "\n```text\n// File: $1\n")
     .replace(/<<<ENDFILE>>>?/gi, "\n```\n")
     .replace(/<<<[A-Z]*:?[^\n>]*$/i, ""); // potong tag parsial di ekor stream
@@ -148,14 +153,23 @@ function formatToolStepsDetails(steps = [], { open = false } = {}) {
   return `<details${openAttr}><summary>🔧 **Langkah Agent (${steps.length} tool)**</summary>\n\n${lines.join("\n")}\n\n</details>`;
 }
 
+/** Susun ringkasan checklist todo_list ke dalam blok lipat <details> untuk Rich Message. */
+function formatTodoSummaryDetails(todoSummary = null, { open = false } = {}) {
+  if (!todoSummary || !Array.isArray(todoSummary.lines) || todoSummary.lines.length === 0) return "";
+  const openAttr = open ? " open" : "";
+  const safeLines = todoSummary.lines.map((l) => sanitizeRichMarkdown(l)).join("\n");
+  return `<details${openAttr}><summary>📋 **Rencana Tugas (${todoSummary.doneCount}/${todoSummary.totalCount} selesai)**</summary>\n\n${safeLines}\n\n</details>`;
+}
+
 /**
  * Menyusun payload Markdown untuk `sendRichMessageDraft` (khusus chat pribadi):
- * memanfaatkan `<tg-thinking>`, `<details>` reasoning/langkah tool, dan Rich Markdown live.
+ * memanfaatkan `<tg-thinking>`, `<details>` reasoning/langkah tool/todo_list, dan Rich Markdown live.
  */
 function buildRichDraftMarkdown({
   content = "",
   reasoning = "",
   steps = [],
+  todoSummary = null,
   statusText = "",
   showThinking = true,
   showSteps = true
@@ -163,10 +177,12 @@ function buildRichDraftMarkdown({
   const c = String(content || "").trim();
   const r = String(reasoning || "").trim();
   const parts = [];
+  const todoBlock = todoSummary && todoSummary.activeCount > 0 ? formatTodoSummaryDetails(todoSummary, { open: false }) : "";
 
   if (!c && !r) {
     const label = escapeHtmlBasic(statusText || "🧠 Memproses permintaan...");
     parts.push(`<tg-thinking>${label}</tg-thinking>`);
+    if (todoBlock) parts.push(todoBlock);
     if (showSteps && steps.length > 0) {
       parts.push(formatToolStepsDetails(steps, { open: false }));
     }
@@ -176,6 +192,7 @@ function buildRichDraftMarkdown({
   if (r && !c) {
     const label = escapeHtmlBasic(statusText || "💭 Sedang bernalar...");
     parts.push(`<tg-thinking>${label}</tg-thinking>`);
+    if (todoBlock) parts.push(todoBlock);
     if (showSteps && steps.length > 0) {
       parts.push(formatToolStepsDetails(steps, { open: false }));
     }
@@ -193,6 +210,7 @@ function buildRichDraftMarkdown({
   if (statusText) {
     parts.push(`<tg-thinking>${escapeHtmlBasic(statusText)}</tg-thinking>`);
   }
+  if (todoBlock) parts.push(todoBlock);
   if (showSteps && steps.length > 0) {
     parts.push(formatToolStepsDetails(steps, { open: false }));
   }

@@ -67,6 +67,7 @@ function ensureWorkspaceStructure(sessionId) {
 
   const decisionsFile = path.join(memoryDir, "decisions.md");
   const projectContextFile = path.join(memoryDir, "project_context.md");
+  const notesFile = path.join(memoryDir, "notes.md");
 
   // Buat semua direktori jika belum ada (dan pastikan bukan symlink ke luar workspace)
   if (!fs.existsSync(baseDir)) fs.mkdirSync(baseDir, { recursive: true });
@@ -100,6 +101,11 @@ function ensureWorkspaceStructure(sessionId) {
     fs.writeFileSync(projectContextFile, defaultContext, "utf-8");
   }
 
+  // Buat file notes.md (catatan teknis terkurasi sesi ala MEMORY.md Hermes — murni per sesi, TANPA USER.md global)
+  if (!fs.existsSync(notesFile)) {
+    fs.writeFileSync(notesFile, "", "utf-8");
+  }
+
   return {
     baseDir,
     uploadsDir,
@@ -109,6 +115,7 @@ function ensureWorkspaceStructure(sessionId) {
     rawDir,
     decisionsFile,
     projectContextFile,
+    notesFile,
     // Path relatif dalam container sandbox Docker (/workspace/...)
     sandbox: {
       base: "/workspace",
@@ -118,6 +125,7 @@ function ensureWorkspaceStructure(sessionId) {
       memory: "/workspace/.memory",
       decisions: "/workspace/.memory/decisions.md",
       projectContext: "/workspace/.memory/project_context.md",
+      notes: "/workspace/.memory/notes.md",
       raw: "/workspace/.memory/raw"
     }
   };
@@ -373,10 +381,119 @@ function searchRawMemory(sessionId, query, limit = 5) {
 }
 
 /**
- * Membaca decisions.md dan project_context.md untuk diselipkan ke system prompt.
- * Ringkas, hemat token, dan memberikan AI kesadaran proyek yang konsisten.
+ * CATATAN MEMORI SESI TERKURASI (.memory/notes.md — bergaya MemoryStore Hermes, murni per sesi tanpa USER.md)
+ * Entri dipisahkan oleh delimiter `\n§\n`, dibatasi maksimal NOTES_CHAR_LIMIT karakter agar ramping & hemat token.
  */
-function getInjectedMemoryContext(sessionId) {
+const NOTES_DELIMITER = "\n§\n";
+const NOTES_CHAR_LIMIT = 3000;
+
+// Cache Frozen Snapshot per sesi (menjaga prompt prefix cache tetap stabil selama sesi/giliran berjalan)
+const frozenMemorySnapshots = new Map(); // safeSessionId -> string
+
+function readSessionNotes(sessionId) {
+  const { notesFile } = ensureWorkspaceStructure(sessionId);
+  if (!fs.existsSync(notesFile)) return [];
+  const raw = fs.readFileSync(notesFile, "utf-8").trim();
+  if (!raw) return [];
+  return raw
+    .split(NOTES_DELIMITER)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function writeSessionNotes(sessionId, entries) {
+  const { notesFile } = ensureWorkspaceStructure(sessionId);
+  const cleaned = entries.map((s) => String(s || "").trim()).filter(Boolean);
+  const serialized = cleaned.join(NOTES_DELIMITER);
+  if (serialized.length > NOTES_CHAR_LIMIT) {
+    throw new Error(
+      `Melebihi batas kuota catatan memori sesi (${serialized.length}/${NOTES_CHAR_LIMIT} karakter). ` +
+        `Gunakan action='patch' untuk meringkas entri lama atau action='remove' untuk menghapus yang usang.`
+    );
+  }
+  writeTextAtomic(notesFile, serialized ? `${serialized}\n` : "");
+  return {
+    entries: cleaned,
+    usedChars: serialized.length,
+    limitChars: NOTES_CHAR_LIMIT
+  };
+}
+
+function mutateSessionNotes(sessionId, { action, content, old_text }) {
+  const entries = readSessionNotes(sessionId);
+  const act = String(action || "").trim().toLowerCase();
+
+  if (act === "add") {
+    const clean = String(content || "").trim();
+    if (!clean) throw new Error("Parameter 'content' wajib diisi untuk action='add'.");
+    if (entries.some((e) => e.toLowerCase() === clean.toLowerCase())) {
+      return {
+        action: "noop",
+        message: "Catatan identik sudah ada di memori sesi.",
+        ...writeSessionNotes(sessionId, entries)
+      };
+    }
+    const res = writeSessionNotes(sessionId, [...entries, clean]);
+    return { action: "added", entry: clean, ...res };
+  }
+
+  if (act === "patch") {
+    const needle = String(old_text || "").trim();
+    const replacement = String(content ?? "").trim();
+    if (!needle) throw new Error("Parameter 'old_text' wajib diisi untuk action='patch'.");
+    if (!replacement) throw new Error("Parameter 'content' wajib diisi untuk action='patch' (gunakan 'remove' untuk menghapus).");
+
+    const hitIndices = [];
+    entries.forEach((e, idx) => {
+      if (e.includes(needle)) hitIndices.push(idx);
+    });
+    if (hitIndices.length === 0) {
+      throw new Error(`Substring '${needle.slice(0, 60)}' tidak ditemukan di catatan memori sesi.`);
+    }
+    if (hitIndices.length > 1) {
+      throw new Error(`Substring '${needle.slice(0, 60)}' cocok dengan ${hitIndices.length} catatan berbeda; berikan old_text yang lebih spesifik.`);
+    }
+    const idx = hitIndices[0];
+    const updatedEntry = entries[idx].replace(needle, replacement).trim();
+    const next = [...entries];
+    next[idx] = updatedEntry;
+    const res = writeSessionNotes(sessionId, next);
+    return { action: "patched", entry: updatedEntry, ...res };
+  }
+
+  if (act === "remove") {
+    const needle = String(old_text || content || "").trim();
+    if (!needle) throw new Error("Parameter 'old_text' wajib diisi untuk action='remove'.");
+    const hitIndices = [];
+    entries.forEach((e, idx) => {
+      if (e.includes(needle)) hitIndices.push(idx);
+    });
+    if (hitIndices.length === 0) {
+      throw new Error(`Substring '${needle.slice(0, 60)}' tidak ditemukan di catatan memori sesi.`);
+    }
+    if (hitIndices.length > 1) {
+      throw new Error(`Substring '${needle.slice(0, 60)}' cocok dengan ${hitIndices.length} catatan; perjelas old_text.`);
+    }
+    const removed = entries[hitIndices[0]];
+    const next = entries.filter((_, idx) => idx !== hitIndices[0]);
+    const res = writeSessionNotes(sessionId, next);
+    return { action: "removed", removed, ...res };
+  }
+
+  throw new Error(`Action '${action}' tidak dikenal. Gunakan: add, patch, remove, atau read.`);
+}
+
+/**
+ * Membaca decisions.md, project_context.md, notes.md, dan last_turn.json untuk diselipkan ke prompt.
+ * Mendukung mode Frozen Snapshot ala Hermes (`useFrozenSnapshot: true`) agar blok memori tidak berubah
+ * di tengah sesi/giliran sehingga prefix prompt cache upstream tetap utuh!
+ */
+function getInjectedMemoryContext(sessionId, { useFrozenSnapshot = false, refreshSnapshot = false } = {}) {
+  const safeId = getSafeSessionId(sessionId);
+  if (useFrozenSnapshot && !refreshSnapshot && frozenMemorySnapshots.has(safeId)) {
+    return frozenMemorySnapshots.get(safeId);
+  }
+
   try {
     const { decisionsFile, projectContextFile } = ensureWorkspaceStructure(sessionId);
     const parts = [];
@@ -400,7 +517,7 @@ function getInjectedMemoryContext(sessionId) {
           : "";
         parts.push(
           `[Catatan Keputusan & Pilihan User]:\n${picked.join("\n")}${note}\n` +
-          "Jika user mengubah/membatalkan salah satu keputusan di atas, panggil record_decision dengan supersedes=<nomor #> " +
+          "Jika user mengubah/membatalkan salah satu keputusan di atas, panggil memory(target='decisions', ...) atau record_decision dengan supersedes=<nomor #> " +
           "(atau forget_decision) supaya yang lama tidak lagi berlaku."
         );
       }
@@ -413,16 +530,33 @@ function getInjectedMemoryContext(sessionId) {
       }
     }
 
+    const notes = readSessionNotes(sessionId);
+    if (notes.length > 0) {
+      parts.push(`[Catatan Memori Teknis Sesi (.memory/notes.md)]:\n${notes.map((n, i) => `• (${i + 1}) ${n}`).join("\n")}`);
+    }
+
     const checkpoint = formatTurnCheckpoint(loadTurnCheckpoint(sessionId));
     if (checkpoint) {
       parts.push(`[Pekerjaan Tertunda dari Giliran Sebelumnya]:\n${checkpoint}`);
     }
 
-    return parts.join("\n\n");
+    const built = parts.join("\n\n");
+    if (useFrozenSnapshot || refreshSnapshot) {
+      frozenMemorySnapshots.set(safeId, built);
+    }
+    return built;
   } catch (err) {
     console.warn(`[Workspace Memory] Gagal memuat memory inject untuk sesi ${sessionId}:`, err.message);
     return "";
   }
+}
+
+function invalidateMemorySnapshot(sessionId) {
+  if (!sessionId) {
+    frozenMemorySnapshots.clear();
+    return;
+  }
+  frozenMemorySnapshots.delete(getSafeSessionId(sessionId));
 }
 
 /**
@@ -501,8 +635,13 @@ module.exports = {
   revokeDecision,
   listActiveDecisions,
   updateProjectContext,
+  readSessionNotes,
+  writeSessionNotes,
+  mutateSessionNotes,
+  NOTES_CHAR_LIMIT,
   searchRawMemory,
   getInjectedMemoryContext,
+  invalidateMemorySnapshot,
   saveTurnCheckpoint,
   loadTurnCheckpoint,
   clearTurnCheckpoint,

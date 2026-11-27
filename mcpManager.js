@@ -165,7 +165,7 @@ async function analyzeScreenshotWithVision(base64Data, mimeType = "image/png", c
         ],
         stream: false
       },
-      { timeout: 20_000, maxRetries: 0 }
+      { timeout: 20_000, maxRetries: 0, sessionId: context?.sessionId || "" }
     );
     const analysis = res?.choices?.[0]?.message?.content?.trim();
     return analysis || null;

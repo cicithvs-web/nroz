@@ -1,12 +1,15 @@
 /**
- * bot/config.js — Pengaturan model/Base URL/API key dan client OpenAI aktif.
+ * bot/config.js — Pengaturan model/Base URL/API key/API Mode dan client Hermes Agent aktif.
+ *
+ * Seluruh panggilan keluar menggunakan `lib/hermesClient.js` (format kawat Hermes Agent,
+ * tanpa fingerprint OpenAI Node.js SDK `OpenAI/JS` maupun `X-Stainless-*`).
  *
  * Urutan prioritas: .env < config.json lokal < tabel bot_config di PostgreSQL.
  */
 
 const fs = require("fs");
 const path = require("path");
-const OpenAI = require("openai");
+const { createHermesClient, resolveHermesApiMode } = require("../lib/hermesClient");
 const { getBotConfig } = require("../dbHelper.js");
 const { ROOT_DIR } = require("../lib/paths");
 
@@ -15,6 +18,20 @@ const CONFIG_FILE = path.join(ROOT_DIR, "config.json");
 
 // Bot API menolak upload > 50 MB, jadi video di atas ambang ini dikirim sebagai link unduhan.
 const TELEGRAM_SEND_MAX_MB = Number(process.env.TELEGRAM_SEND_MAX_MB) || 48;
+
+const VALID_API_MODES = new Set(["auto", "chat_completions", "anthropic_messages", "codex_responses"]);
+const VALID_REASONING_EFFORTS = new Set(["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+
+function normalizeApiMode(raw) {
+  const v = String(raw || "auto").trim().toLowerCase();
+  return VALID_API_MODES.has(v) ? v : "auto";
+}
+
+function normalizeReasoningEffort(raw) {
+  const v = String(raw || "auto").trim().toLowerCase();
+  if (v === "off" || v === "false") return "none";
+  return VALID_REASONING_EFFORTS.has(v) ? v : "auto";
+}
 
 /**
  * Mengurai string daftar model cadangan (dipisah spasi atau koma) menjadi array nama model unik.
@@ -39,7 +56,9 @@ const defaultConfig = {
   apiKey: process.env.API_KEY || "",
   baseUrl: (process.env.BASE_URL || "").replace(/\/+$/, ""),
   model: process.env.MODEL || "",
-  fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || "")
+  fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || ""),
+  apiMode: normalizeApiMode(process.env.API_MODE || "auto"),
+  reasoningEffort: normalizeReasoningEffort(process.env.REASONING_EFFORT || "auto")
 };
 
 let currentConfig = { ...defaultConfig, fallbackModels: [...defaultConfig.fallbackModels] };
@@ -54,15 +73,30 @@ try {
     if (local.fallbackModels !== undefined) {
       currentConfig.fallbackModels = parseFallbackModels(local.fallbackModels);
     }
+    if (local.apiMode !== undefined) {
+      currentConfig.apiMode = normalizeApiMode(local.apiMode);
+    }
+    if (local.reasoningEffort !== undefined) {
+      currentConfig.reasoningEffort = normalizeReasoningEffort(local.reasoningEffort);
+    }
   }
 } catch (e) {
   console.warn("[Config] Gagal membaca config.json lokal:", e.message);
 }
 
-let client = new OpenAI({ apiKey: currentConfig.apiKey, baseURL: currentConfig.baseUrl });
+function buildActiveClient() {
+  return createHermesClient({
+    apiKey: currentConfig.apiKey,
+    baseURL: currentConfig.baseUrl,
+    apiMode: currentConfig.apiMode,
+    reasoningEffort: currentConfig.reasoningEffort
+  });
+}
+
+let client = buildActiveClient();
 
 function refreshClient() {
-  client = new OpenAI({ apiKey: currentConfig.apiKey, baseURL: currentConfig.baseUrl });
+  client = buildActiveClient();
 }
 
 function saveLocalConfig() {
@@ -84,14 +118,24 @@ async function syncConfigFromDb() {
       if (remote.fallbackModels !== null && remote.fallbackModels !== undefined) {
         currentConfig.fallbackModels = parseFallbackModels(remote.fallbackModels);
       }
+      if (remote.apiMode) {
+        currentConfig.apiMode = normalizeApiMode(remote.apiMode);
+      }
+      if (remote.reasoningEffort) {
+        currentConfig.reasoningEffort = normalizeReasoningEffort(remote.reasoningEffort);
+      }
       refreshClient();
       saveLocalConfig();
       const fbInfo = currentConfig.fallbackModels?.length
         ? `, Fallback: ${currentConfig.fallbackModels.join(" -> ")}`
         : "";
-      console.log(`[Config] Pengaturan sinkron dari PostgreSQL (Model: ${currentConfig.model}${fbInfo})`);
+      const effMode = resolveHermesApiMode(currentConfig);
+      console.log(
+        `[Config] Pengaturan sinkron dari PostgreSQL (Model: ${currentConfig.model}, Wire: Hermes/${effMode}${fbInfo})`
+      );
     } else {
-      console.log(`[Config] Menggunakan pengaturan default (Model: ${currentConfig.model})`);
+      const effMode = resolveHermesApiMode(currentConfig);
+      console.log(`[Config] Menggunakan pengaturan default (Model: ${currentConfig.model}, Wire: Hermes/${effMode})`);
     }
   } catch (err) {
     console.warn("[Config] Gagal sinkronisasi DB saat startup:", err.message);
@@ -106,20 +150,41 @@ function getClient() {
   return client;
 }
 
-/** Mengubah sebagian pengaturan, membuat ulang client kalau perlu, lalu menyimpan lokal. */
+/** Mengubah sebagian pengaturan, membuat ulang client Hermes bila perlu, lalu menyimpan lokal. */
 function updateConfig(patch) {
   const normalized = { ...patch };
   if (normalized.fallbackModels !== undefined) {
     normalized.fallbackModels = parseFallbackModels(normalized.fallbackModels);
   }
+  if (normalized.apiMode !== undefined) {
+    normalized.apiMode = normalizeApiMode(normalized.apiMode);
+  }
+  if (normalized.reasoningEffort !== undefined) {
+    normalized.reasoningEffort = normalizeReasoningEffort(normalized.reasoningEffort);
+  }
+  if (normalized.baseUrl !== undefined) {
+    normalized.baseUrl = String(normalized.baseUrl || "").replace(/\/+$/, "");
+  }
   currentConfig = { ...currentConfig, ...normalized };
-  if (patch.apiKey !== undefined || patch.baseUrl !== undefined) refreshClient();
+  if (
+    patch.apiKey !== undefined ||
+    patch.baseUrl !== undefined ||
+    patch.apiMode !== undefined ||
+    patch.reasoningEffort !== undefined
+  ) {
+    refreshClient();
+  }
   saveLocalConfig();
   return currentConfig;
 }
 
 function resetConfig() {
-  currentConfig = { ...defaultConfig, fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || "") };
+  currentConfig = {
+    ...defaultConfig,
+    fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || ""),
+    apiMode: normalizeApiMode(process.env.API_MODE || "auto"),
+    reasoningEffort: normalizeReasoningEffort(process.env.REASONING_EFFORT || "auto")
+  };
   refreshClient();
   saveLocalConfig();
   return currentConfig;
@@ -137,35 +202,42 @@ function isOwner(msg) {
 }
 
 /**
- * Deteksi apakah error API LLM bersifat sementara (timeout, jaringan putus, 429, 5xx)
+ * Deteksi apakah error API LLM bersifat sementara (timeout, jaringan putus, 429, 5xx, shim router)
  * sehingga layak di-retry secara otomatis.
  */
 function isTransientApiError(err) {
   const status = Number(err?.status || err?.statusCode || 0);
   if (status === 408 || status === 429 || (status >= 500 && status <= 599)) return true;
   const msg = String(err?.message || err || "");
-  return /timed?\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|rate limit|overloaded|\b(502|503|504|520|522|524)\b/i.test(
+  return /timed?\s*out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|socket hang up|fetch failed|rate limit|overloaded|Connect timeout|\b(502|503|504|520|522|524)\b/i.test(
     msg
   );
 }
 
 /**
  * Memanggil client.chat.completions.create dengan Exponential Backoff Auto-Retry
- * serta opsi FALLBACK_MODEL otomatis jika percobaan utama tetap gagal.
+ * (menghormati `Retry-After` ala Hermes Agent) serta opsi FALLBACK_MODEL otomatis.
  */
 async function createChatCompletionWithRetry(
   activeClient,
   params,
-  { maxAttempts = 3, baseDelayMs = 1500, label = "AI" } = {}
+  { maxAttempts = 3, baseDelayMs = 1500, label = "AI", reqOpts = {} } = {}
 ) {
   let lastErr;
+  const hasReqOpts = reqOpts && Object.keys(reqOpts).length > 0;
+  const invoke = (callParams) =>
+    hasReqOpts
+      ? activeClient.chat.completions.create(callParams, reqOpts)
+      : activeClient.chat.completions.create(callParams);
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await activeClient.chat.completions.create(params);
+      return await invoke(params);
     } catch (err) {
       lastErr = err;
       if (attempt < maxAttempts && isTransientApiError(err)) {
-        const waitMs = baseDelayMs * Math.pow(2, attempt - 1);
+        const retryHeaderWait = Number(err?.retryAfterMs || 0);
+        const waitMs = retryHeaderWait > 0 ? retryHeaderWait : baseDelayMs * Math.pow(2, attempt - 1);
         console.warn(
           `[${label} Retry] Percobaan ${attempt}/${maxAttempts} gagal (${err.message}); mencoba ulang dalam ${waitMs}ms...`
         );
@@ -188,12 +260,14 @@ async function createChatCompletionWithRetry(
       console.warn(
         `[${label} Fallback ${i + 1}/${fallbackList.length}] Model '${params.model}' gagal (${lastErr?.message}); mencoba '${fbModel}'...`
       );
-      const res = await activeClient.chat.completions.create({ ...params, model: fbModel });
+      const res = await invoke({ ...params, model: fbModel });
       console.log(`[${label} Fallback] ✅ Berhasil dijawab menggunakan model cadangan '${fbModel}'.`);
       return res;
     } catch (fbErr) {
       lastErr = fbErr;
-      console.warn(`[${label} Fallback ${i + 1}/${fallbackList.length}] Model cadangan '${fbModel}' juga gagal: ${fbErr.message}`);
+      console.warn(
+        `[${label} Fallback ${i + 1}/${fallbackList.length}] Model cadangan '${fbModel}' juga gagal: ${fbErr.message}`
+      );
     }
   }
 
@@ -203,6 +277,10 @@ async function createChatCompletionWithRetry(
 module.exports = {
   OWNER_ID,
   TELEGRAM_SEND_MAX_MB,
+  VALID_API_MODES,
+  VALID_REASONING_EFFORTS,
+  normalizeApiMode,
+  normalizeReasoningEffort,
   getConfig,
   getClient,
   updateConfig,

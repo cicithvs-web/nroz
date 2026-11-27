@@ -3,9 +3,9 @@
  */
 
 const { getMessagesToSummarize, updateChatSummary } = require("../dbHelper.js");
-const { listActiveDecisions } = require("../workspaceMemoryManager.js");
+const { listActiveDecisions, invalidateMemorySnapshot } = require("../workspaceMemoryManager.js");
 const { buildDecisionExtractionPrompt, parseCompactionOutput, applyAutoDecisions } = require("./autoMemory");
-const { getClient, getConfig } = require("./config");
+const { getClient, getConfig, createChatCompletionWithRetry } = require("./config");
 
 const activeSummaries = new Set();
 
@@ -50,11 +50,16 @@ Kesepakatan & pertanyaan terbuka:
 3. Satu butir = satu fakta singkat. Jangan mengarang. Total ringkasan maksimal sekitar 1500 karakter, kecuali butuh lebih untuk menjaga detail teknis.
 ${buildDecisionExtractionPrompt(listActiveDecisions(chatId))}`;
 
-    const res = await getClient().chat.completions.create({
-      model: getConfig().model,
-      messages: [{ role: "user", content: prompt }],
-      temperature: 0.3
-    });
+    const res = await createChatCompletionWithRetry(
+      getClient(),
+      {
+        model: getConfig().model,
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0.3,
+        stream: false
+      },
+      { maxAttempts: 2, baseDelayMs: 1500, label: "Compaction", reqOpts: { sessionId: key } }
+    );
 
     const { summary, decisions } = parseCompactionOutput(res.choices[0]?.message?.content);
     let newSummary = summary;
@@ -72,7 +77,10 @@ ${buildDecisionExtractionPrompt(listActiveDecisions(chatId))}`;
       // Keputusan otomatis hanya ditulis jika ringkasan benar-benar tersimpan.
       if (decisions.length > 0) {
         const written = applyAutoDecisions(chatId, decisions);
-        if (written > 0) console.log(`[Auto Memory] ${written} keputusan otomatis dicatat untuk chat ${chatId}`);
+        if (written > 0) {
+          invalidateMemorySnapshot(chatId);
+          console.log(`[Auto Memory] ${written} keputusan otomatis dicatat untuk chat ${chatId}`);
+        }
       }
     }
   } catch (err) {

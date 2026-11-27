@@ -69,8 +69,7 @@ async function runAgentTask({ sessionId, chatId, threadId = null, sourceLabel, p
         await saveMemory(sid, "user", triggerText);
         appendRawLog(sid, "user", triggerText);
 
-        const messages = buildMessagesWithSystem(history, sid);
-        messages.push({ role: "user", content: triggerText });
+        const messages = buildMessagesWithSystem([...history, { role: "user", content: triggerText }], sid);
 
         await executeAICompletionAndReply({
           msg: syntheticMsg(chatIdStr, threadId),

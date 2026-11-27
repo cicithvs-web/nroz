@@ -5,7 +5,18 @@
 const fs = require("fs");
 const path = require("path");
 const ctx = require("./context");
-const { OWNER_ID, getConfig, updateConfig, resetConfig, parseFallbackModels, maskKey, isOwner } = require("./config");
+const {
+  OWNER_ID,
+  VALID_API_MODES,
+  VALID_REASONING_EFFORTS,
+  getConfig,
+  updateConfig,
+  resetConfig,
+  parseFallbackModels,
+  maskKey,
+  isOwner
+} = require("./config");
+const { HERMES_VERSION, hermesUserAgent, resolveHermesApiMode } = require("../lib/hermesClient");
 const { replyText, startTyping, stopTyping } = require("./send");
 const { turnQueue } = require("./turnQueue");
 const { runQueued } = require("./queuedTurn");
@@ -29,6 +40,8 @@ const { listTasks, removeTask, formatInZone, REPEAT_LABEL } = require("../schedu
 const skillsManager = require("../skillsManager.js");
 const webhookManager = require("../webhookManager.js");
 const { cancelPendingAsks } = require("../tools/ask");
+const { clearSessionTodos } = require("../tools/todo");
+const { invalidateMemorySnapshot } = require("../workspaceMemoryManager.js");
 const {
   startDesktopTunnel,
   stopDesktopTunnel,
@@ -63,10 +76,12 @@ const PUBLIC_COMMANDS = [
 
 const OWNER_COMMANDS = [
   ...PUBLIC_COMMANDS,
-  { command: "config", description: "👑 Lihat model, Base URL, API key" },
+  { command: "config", description: "👑 Lihat model, Base URL, API mode, API key" },
   { command: "setmodel", description: "👑 Ganti model AI" },
   { command: "setfallback", description: "👑 Set daftar model cadangan (bisa >1 model)" },
   { command: "setbaseurl", description: "👑 Ganti Base URL API" },
+  { command: "setapimode", description: "👑 Ganti mode protokol Hermes (auto/chat/anthropic/codex)" },
+  { command: "setreasoning", description: "👑 Set level reasoning Hermes (auto/none/low/medium/high/max)" },
   { command: "setapikey", description: "👑 Ganti API key" },
   { command: "resetconfig", description: "👑 Kembalikan pengaturan ke .env" },
   { command: "approve", description: "👑 Setujui akses user" },
@@ -400,6 +415,8 @@ function registerCommands(bot) {
 
     const sessionId = getSessionId(msg);
     await newTopic(sessionId);
+    clearSessionTodos(sessionId);
+    invalidateMemorySnapshot(sessionId);
 
     // Jika dipanggil di dalam Forum Topic Supergroup, coba hapus forum topic di Telegram secara otomatis
     if (msg.message_thread_id && msg.chat.type === "supergroup") {
@@ -563,12 +580,20 @@ function registerCommands(bot) {
     }
 
     const currentConfig = getConfig();
+    const resolvedMode = resolveHermesApiMode(currentConfig);
+    const modeLabel =
+      (currentConfig.apiMode || "auto") === "auto"
+        ? `\`auto\` → \`${resolvedMode}\``
+        : `\`${currentConfig.apiMode}\``;
     const fbDisplay =
       currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
         ? currentConfig.fallbackModels.map((m, idx) => `${idx + 1}. \`${m}\``).join(" → ")
         : "`(belum diatur)`";
-    const text = `⚙️ *Pengaturan Nroz AI Bot*
+    const text = `⚙️ *Pengaturan Nroz AI Bot (Hermes Wire Format)*
 
+• *Client Identity:* \`${hermesUserAgent("HermesAgent")}\` _(tanpa SDK fingerprint)_
+• *API Wire Mode:* ${modeLabel}
+• *Reasoning Effort:* \`${currentConfig.reasoningEffort || "auto"}\`
 • *Model Utama:* \`${currentConfig.model || "(belum diatur)"}\`
 • *Fallback Model:* ${fbDisplay}
 • *Base URL:* \`${currentConfig.baseUrl || "(belum diatur)"}\`
@@ -585,6 +610,12 @@ _(Ketik \`/setfallback off\` untuk menonaktifkan fallback)_
 
 • \`/setbaseurl <url>\`
 Contoh: \`/setbaseurl https://router.clouvia.id/v1\`
+
+• \`/setapimode <auto|chat_completions|anthropic_messages|codex_responses>\`
+Contoh: \`/setapimode auto\`
+
+• \`/setreasoning <auto|none|low|medium|high|xhigh|max>\`
+Contoh: \`/setreasoning medium\`
 
 • \`/setapikey <api_key>\`
 Contoh: \`/setapikey clv_live_xxxxxx\`
@@ -692,6 +723,75 @@ Kembalikan ke pengaturan awal dari .env`;
     }
 
     await replyText(msg, `✅ *Base URL berhasil diubah!*\n\nBase URL aktif sekarang:\n\`${newUrl}\``);
+  });
+
+  // --- PERINTAH OWNER: UBAH API WIRE MODE ALA HERMES ---
+  bot.onText(/^\/setapimode(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
+    if (msg.from && msg.from.is_bot) return;
+    if (!isOwner(msg)) {
+      return replyText(msg, "⛔ Perintah ini khusus untuk Owner bot.");
+    }
+
+    const rawMode = (match[1] || "").trim().toLowerCase();
+    const aliasMap = {
+      chat: "chat_completions",
+      openai: "chat_completions",
+      anthropic: "anthropic_messages",
+      messages: "anthropic_messages",
+      codex: "codex_responses",
+      responses: "codex_responses"
+    };
+    const resolvedInput = aliasMap[rawMode] || rawMode;
+    if (!resolvedInput || !VALID_API_MODES.has(resolvedInput)) {
+      return replyText(
+        msg,
+        "Format salah. Pilih salah satu mode kawat Hermes Agent:\n" +
+          "• `/setapimode auto` _(deteksi otomatis dari URL/model)_\n" +
+          "• `/setapimode chat_completions` _(`/chat/completions`)_\n" +
+          "• `/setapimode anthropic_messages` _(`/v1/messages`)_\n" +
+          "• `/setapimode codex_responses` _(`/responses`)_"
+      );
+    }
+
+    const updated = updateConfig({ apiMode: resolvedInput });
+    try {
+      await saveBotConfig(updated);
+    } catch (err) {
+      console.warn("[Config] Gagal simpan apiMode ke PostgreSQL:", err.message);
+    }
+
+    const activeWire = resolveHermesApiMode(updated);
+    await replyText(
+      msg,
+      `✅ *API Wire Mode Hermes diperbarui!*\n\n• Pengaturan: \`${updated.apiMode}\`\n• Protokol aktif saat ini: \`${activeWire}\``
+    );
+  });
+
+  // --- PERINTAH OWNER: UBAH REASONING EFFORT ALA HERMES ---
+  bot.onText(/^\/setreasoning(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
+    if (msg.from && msg.from.is_bot) return;
+    if (!isOwner(msg)) {
+      return replyText(msg, "⛔ Perintah ini khusus untuk Owner bot.");
+    }
+
+    const rawEff = (match[1] || "").trim().toLowerCase();
+    const mapped = rawEff === "off" ? "none" : rawEff;
+    if (!mapped || !VALID_REASONING_EFFORTS.has(mapped)) {
+      return replyText(
+        msg,
+        "Format salah. Pilih level reasoning Hermes Agent:\n" +
+          "`/setreasoning <auto|none|minimal|low|medium|high|xhigh|max>`"
+      );
+    }
+
+    const updated = updateConfig({ reasoningEffort: mapped });
+    try {
+      await saveBotConfig(updated);
+    } catch (err) {
+      console.warn("[Config] Gagal simpan reasoningEffort ke PostgreSQL:", err.message);
+    }
+
+    await replyText(msg, `✅ *Reasoning Effort Hermes diperbarui!*\n\nLevel aktif: \`${updated.reasoningEffort}\``);
   });
 
   // --- PERINTAH OWNER: UBAH API KEY ---

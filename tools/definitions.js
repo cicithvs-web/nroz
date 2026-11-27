@@ -188,15 +188,15 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "file_read",
       description:
-        "Membaca isi file di workspace (/workspace/...) lengkap dengan nomor baris visual untuk acuan presisi file_edit. " +
-        "Mendukung pagination via 'start_line' dan 'limit' untuk membaca file panjang secara hemat token. " +
-        "Path di luar /workspace ditolak, file sensitif (.env, private key) diblokir.",
+        "Membaca isi file di workspace (/workspace/...) lengkap dengan nomor baris visual untuk acuan presisi file_edit / apply_patch. " +
+        "Mendukung pagination via 'start_line' & 'limit', serta mode 'tail' untuk membaca N baris paling akhir (berguna untuk file log). " +
+        "Otomatis memotong tepat di batas baris utuh jika melebihi kuota karakter. Path di luar /workspace ditolak, file sensitif (.env, private key) diblokir.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Path absolut atau relatif ke file yang akan dibaca",
+            description: "Path absolut (/workspace/...) atau relatif ke file yang akan dibaca",
           },
           start_line: {
             type: "integer",
@@ -205,6 +205,10 @@ const TOOL_DEFINITIONS = [
           limit: {
             type: "integer",
             description: "Jumlah baris maksimal yang dibaca (default 150 baris)",
+          },
+          tail: {
+            type: "integer",
+            description: "Opsional. Jika diisi (misal 50), membaca N baris terakhir dari ujung bawah file (mengabaikan start_line).",
           },
         },
         required: ["path"],
@@ -218,8 +222,9 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "file_write",
       description:
-        "Menulis konten ke file di workspace (/workspace/...). Direktori induk dibuat otomatis jika belum ada. " +
-        "Path di luar /workspace ditolak.",
+        "Membuat file baru di workspace (/workspace/...), atau menulis ulang file yang sudah pernah dibaca di sesi ini. " +
+        "Dilengkapi proteksi anti-timpa buta (Stale/Blind Overwrite Guard ala Hermes): jika file sudah ada di disk dan belum pernah kamu file_read di sesi ini, " +
+        "tool akan meminta kamu membacanya dulu lalu memakai apply_patch / file_edit (kecuali kamu menyertakan overwrite: true secara sadar).",
       parameters: {
         type: "object",
         properties: {
@@ -229,10 +234,49 @@ const TOOL_DEFINITIONS = [
           },
           content: {
             type: "string",
-            description: "Konten yang akan ditulis ke file",
+            description: "Konten lengkap yang akan ditulis ke file",
+          },
+          overwrite: {
+            type: "boolean",
+            description: "Opsional. Set true HANYA jika kamu memang sengaja ingin menimpa total seluruh isi file lama dari nol.",
           },
         },
         required: ["path", "content"],
+      },
+    },
+  },
+
+  // --- g2) apply_patch (V4A Multi-File Patch ala Hermes / Codex) ---
+  {
+    type: "function",
+    function: {
+      name: "apply_patch",
+      description:
+        "Menerapkan patch V4A multi-file secara atomik (format native Codex / Hermes Agent). " +
+        "Dapat mengedit banyak file sekaligus, membuat file baru, menghapus file, atau memindahkan/rename file HANYA dalam SATU panggilan! " +
+        "Dilengkapi pencocokan toleran indentasi & tanda petik otomatis, simulasi dry-run (jika 1 hunk gagal, 0 file berubah), " +
+        "snapshot otomatis untuk workspace_undo, serta pengecekan sintaks instan (.js, .ts, .tsx, .jsx, .py, .sh, .json). " +
+        "Format wajib:\n" +
+        "*** Begin Patch\n" +
+        "*** Update File: work/server.js\n" +
+        "@@ optional hint @@\n" +
+        " baris konteks\n" +
+        "-baris lama\n" +
+        "+baris baru\n" +
+        "*** Add File: work/helper.ts\n" +
+        "+export const x = 1;\n" +
+        "*** Delete File: work/old.js\n" +
+        "*** Move File: work/a.js -> work/b.js\n" +
+        "*** End Patch",
+      parameters: {
+        type: "object",
+        properties: {
+          patch: {
+            type: "string",
+            description: "Teks patch dalam format V4A (*** Begin Patch ... *** End Patch).",
+          },
+        },
+        required: ["patch"],
       },
     },
   },
@@ -316,14 +360,23 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "file_list",
       description:
-        "Menampilkan daftar file dan folder di sebuah direktori workspace (default: /workspace). " +
-        "Path di luar /workspace ditolak.",
+        "Menampilkan daftar file dan pohon direktori di workspace (default: /workspace). " +
+        "Gunakan 'depth' (misal 2 atau 3) untuk melihat struktur proyek bersarang sekaligus tanpa panggil berulang, " +
+        "atau 'pattern' (misal '*.tsx') untuk memfilter nama file. Otomatis melewati node_modules & .git saat rekursif.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Path direktori yang akan di-list (default: direktori saat ini)",
+            description: "Path direktori yang akan di-list (default: /workspace)",
+          },
+          depth: {
+            type: "integer",
+            description: "Kedalaman pohon direktori (default: 1, maksimal: 5). Set 2–3 untuk memetakan struktur proyek dengan cepat.",
+          },
+          pattern: {
+            type: "string",
+            description: "Opsional. Filter glob nama file (contoh: '*.ts', '*.py', '*controller*').",
           },
         },
         required: [],
@@ -338,8 +391,8 @@ const TOOL_DEFINITIONS = [
       name: "code_search",
       description:
         "Mencari teks atau pola regex secara cepat di seluruh file kode dalam workspace (/workspace/...). " +
-        "Mengembalikan path file, nomor baris, dan potongan baris yang cocok. Otomatis melewati folder node_modules, .git, dan file biner. " +
-        "Sangat berguna untuk menemukan lokasi fungsi, variabel, endpoint, atau error sebelum memakai file_read / file_edit.",
+        "Mendukung 'context_lines' (menampilkan ±N baris kode di sekitar baris yang cocok seperti ripgrep -C) serta 'output_mode' ('content', 'files_only', 'count'). " +
+        "Otomatis melewati folder node_modules, .git, dan file biner.",
       parameters: {
         type: "object",
         properties: {
@@ -359,12 +412,65 @@ const TOOL_DEFINITIONS = [
             type: "boolean",
             description: "Opsional. true jika huruf besar/kecil harus dibedakan (default: false).",
           },
+          context_lines: {
+            type: "integer",
+            description: "Opsional. Jumlah baris konteks sebelum & sesudah baris cocok (0–5, default: 0). Isi 2 agar langsung melihat blok kode sekitarnya.",
+          },
+          output_mode: {
+            type: "string",
+            enum: ["content", "files_only", "count"],
+            description: "Opsional. 'content' (default, tampilkan baris cocok), 'files_only' (hanya daftar path file), atau 'count' (jumlah hit per file).",
+          },
           max_results: {
             type: "number",
-            description: "Opsional. Batas jumlah baris hasil pencarian (default: 30, maks: 80).",
+            description: "Opsional. Batas jumlah hit pencarian (default: 30, maks: 80).",
           },
         },
         required: ["query"],
+      },
+    },
+  },
+
+  // --- h3) todo_list (Perencana Tugas Coding Terstruktur ala Hermes) ---
+  {
+    type: "function",
+    function: {
+      name: "todo_list",
+      description:
+        "Mengelola checklist rencana kerja terstruktur untuk tugas coding/proyek multi-langkah (bergaya Hermes Agent). " +
+        "Daftar tugas otomatis ditampilkan ke user secara live dan DIPERTAHANKAN lintas kompresi konteks agar kamu tidak pernah lupa sub-tugas. " +
+        "Panggil di awal proyek kompleks (merge: false), lalu perbarui status item dengan merge: true seiring progres.",
+      parameters: {
+        type: "object",
+        properties: {
+          todos: {
+            type: "array",
+            description: "Daftar item tugas. Kosongkan parameter ini jika hanya ingin membaca daftar saat ini.",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string", description: "ID singkat unik item (misal '1', 'db', 'auth', 'ui')" },
+                content: { type: "string", description: "Deskripsi langkah tugas" },
+                status: {
+                  type: "string",
+                  enum: ["pending", "in_progress", "completed", "cancelled"],
+                  description: "Status pengerjaan item saat ini"
+                },
+                parent: { type: "string", description: "Opsional. ID item induk jika ini adalah sub-tugas." }
+              },
+              required: ["id", "content", "status"]
+            }
+          },
+          merge: {
+            type: "boolean",
+            description: "true = update sebagian item berdasarkan 'id' tanpa menghapus item lain; false (default) = ganti seluruh daftar.",
+          },
+          clear: {
+            type: "boolean",
+            description: "Set true untuk mengosongkan seluruh daftar tugas.",
+          },
+        },
+        required: [],
       },
     },
   },
@@ -612,6 +718,72 @@ const TOOL_DEFINITIONS = [
           },
         },
         required: ["code"],
+      },
+    },
+  },
+
+  // --- o0) memory (Tool Memori Sesi Terpadu ala Hermes — TANPA USER.md global) ---
+  {
+    type: "function",
+    function: {
+      name: "memory",
+      description:
+        "Mengelola memori terkurasi sesi ini di /workspace/.memory/ secara bedah (bergaya Hermes Agent, murni per sesi): " +
+        "target='notes' (.memory/notes.md, catatan teknis/fakta sesi maks 3000 karakter), " +
+        "target='decisions' (.memory/decisions.md, kesepakatan/pilihan user bernomor #ID), atau " +
+        "target='context' (.memory/project_context.md, status & file aktif proyek). " +
+        "Mendukung action='add', 'patch' (ubah sebagian teks via old_text -> content), 'remove', 'read', maupun batch 'operations'.",
+      parameters: {
+        type: "object",
+        properties: {
+          target: {
+            type: "string",
+            enum: ["notes", "decisions", "context"],
+            description: "Penyimpanan memori sesi yang dituju (default: 'notes').",
+          },
+          action: {
+            type: "string",
+            enum: ["add", "patch", "remove", "read"],
+            description: "Operasi memori: 'add' (tambah), 'patch' (ubah substring old_text -> content), 'remove' (hapus/cabut), atau 'read' (baca).",
+          },
+          content: {
+            type: "string",
+            description: "Isi teks baru untuk 'add' atau teks pengganti untuk 'patch'.",
+          },
+          old_text: {
+            type: "string",
+            description: "Potongan teks unik yang ingin diubah ('patch') atau dihapus ('remove').",
+          },
+          category: {
+            type: "string",
+            description: "Opsional untuk target='decisions': kategori keputusan (misal 'Arsitektur', 'UI').",
+          },
+          id: {
+            type: "number",
+            description: "Opsional untuk target='decisions': nomor #ID keputusan yang di-patch atau dicabut.",
+          },
+          supersedes: {
+            type: "number",
+            description: "Opsional untuk target='decisions' action='add': nomor #ID keputusan lama yang digantikan.",
+          },
+          operations: {
+            type: "array",
+            description: "Opsional: jalankan beberapa operasi memori sekaligus secara berurutan.",
+            items: {
+              type: "object",
+              properties: {
+                target: { type: "string", enum: ["notes", "decisions", "context"] },
+                action: { type: "string", enum: ["add", "patch", "remove", "read"] },
+                content: { type: "string" },
+                old_text: { type: "string" },
+                category: { type: "string" },
+                id: { type: "number" }
+              },
+              required: ["action"]
+            }
+          }
+        },
+        required: [],
       },
     },
   },

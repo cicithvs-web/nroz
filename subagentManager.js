@@ -5,10 +5,10 @@
  * dengan context window terisolasi, hemat token, dan anti-amnesia.
  */
 
-const OpenAI = require("openai");
 const path = require("path");
 const fs = require("fs");
-const { createChatCompletionWithRetry } = require("./bot/config");
+const { createHermesClient } = require("./lib/hermesClient");
+const { createChatCompletionWithRetry, getClient, getConfig } = require("./bot/config");
 
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "run_command",
@@ -120,10 +120,20 @@ function getSubagentSystemPrompt(role, roleDescription = null) {
  * Fallback client jika tidak di-pass dari context
  */
 function getDefaultClientAndModel() {
+  const activeCfg = getConfig ? getConfig() : null;
+  if (activeCfg && (activeCfg.apiKey || activeCfg.baseUrl)) {
+    return {
+      client: getClient(),
+      model: activeCfg.model || process.env.MODEL || "deepseek-v4.1-flash"
+    };
+  }
+
   const configFile = path.join(__dirname, "config.json");
   let apiKey = process.env.API_KEY || "";
   let baseUrl = (process.env.BASE_URL || "").replace(/\/+$/, "");
   let model = process.env.MODEL || "deepseek-v4.1-flash";
+  let apiMode = process.env.API_MODE || "auto";
+  let reasoningEffort = process.env.REASONING_EFFORT || "auto";
 
   try {
     if (fs.existsSync(configFile)) {
@@ -131,10 +141,12 @@ function getDefaultClientAndModel() {
       if (cfg.apiKey) apiKey = cfg.apiKey;
       if (cfg.baseUrl) baseUrl = cfg.baseUrl.replace(/\/+$/, "");
       if (cfg.model) model = cfg.model;
+      if (cfg.apiMode) apiMode = cfg.apiMode;
+      if (cfg.reasoningEffort) reasoningEffort = cfg.reasoningEffort;
     }
   } catch (_) {}
 
-  const client = new OpenAI({ apiKey, baseURL: baseUrl });
+  const client = createHermesClient({ apiKey, baseURL: baseUrl, apiMode, reasoningEffort });
   return { client, model };
 }
 
@@ -215,6 +227,8 @@ async function runSubagent({
 
   console.log(`[Subagent: ${cleanRole}] Memulai tugas untuk sesi ${sessionId} (maks ${safeMaxRounds} langkah)...`);
 
+  const subSessionScope = `${sessionId}__sub_${cleanRole}`;
+
   for (let round = 1; round <= safeMaxRounds; round++) {
     roundsUsed = round;
 
@@ -226,10 +240,9 @@ async function runSubagent({
           model: activeModel,
           messages: currentMessages,
           tools: allowedTools,
-          tool_choice: "auto",
           stream: false
         },
-        { maxAttempts: 3, baseDelayMs: 1500, label: `Subagent:${cleanRole}` }
+        { maxAttempts: 3, baseDelayMs: 1500, label: `Subagent:${cleanRole}`, reqOpts: { sessionId: subSessionScope } }
       );
     } catch (apiErr) {
       console.error(`[Subagent: ${cleanRole}] Gagal memanggil LLM pada langkah ${round}:`, apiErr.message);
@@ -244,6 +257,7 @@ async function runSubagent({
     const choice = res.choices[0];
     const message = choice?.message;
     const assistantContent = message?.content || "";
+    const assistantReasoning = message?.reasoning_content || message?.reasoning || "";
     const toolCalls = message?.tool_calls || [];
 
     // Jika tidak ada tool calls, subagent telah menyelesaikan tugasnya dan memberikan laporan
@@ -253,11 +267,13 @@ async function runSubagent({
       break;
     }
 
-    // Catat pesan assistant dengan tool_calls ke memory terisolasi subagent
+    // Catat pesan assistant dengan tool_calls (+ reasoning_content ala Hermes) ke memory terisolasi subagent
     currentMessages.push({
       role: "assistant",
       content: assistantContent || null,
-      tool_calls: toolCalls
+      tool_calls: toolCalls,
+      ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+      ...(message?.reasoning_details ? { reasoning_details: message.reasoning_details } : {})
     });
 
     // Jalankan tool calls (secara paralel jika semuanya tool baca/query independen)
@@ -332,11 +348,15 @@ async function runSubagent({
         content: "Batas langkah tugas telah tercapai. Berikan ringkasan padat dari apa saja yang sudah berhasil kamu selesaikan dan statusnya saat ini."
       });
 
-      const summaryRes = await activeClient.chat.completions.create({
-        model: activeModel,
-        messages: currentMessages,
-        stream: false
-      });
+      const summaryRes = await createChatCompletionWithRetry(
+        activeClient,
+        {
+          model: activeModel,
+          messages: currentMessages,
+          stream: false
+        },
+        { maxAttempts: 2, baseDelayMs: 1000, label: `SubagentSummary:${cleanRole}`, reqOpts: { sessionId: subSessionScope } }
+      );
 
       finalReport = summaryRes.choices[0]?.message?.content?.trim() || "⚠️ Subagent menyelesaikan langkah kerja namun belum menghasilkan kesimpulan lengkap.";
     } catch (e) {

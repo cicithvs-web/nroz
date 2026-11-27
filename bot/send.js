@@ -201,8 +201,50 @@ async function replyText(msg, text, extraOpts = {}) {
   return await sendMessageSafe(msg.chat.id, text, options);
 }
 
-// === TELEGRAM NATIVE RICH DRAFT STREAMING (`sendRichMessageDraft`) ===
-const draftCooldowns = new Map(); // chatId -> timestamp boleh kirim lagi
+// === TELEGRAM NATIVE RICH DRAFT STREAMING (`sendRichMessageDraft`) + HERMES AI ACTION BUDGET ===
+const draftCooldowns = new Map(); // chatId -> timestamp boleh kirim lagi (fallback 429)
+const aiActionHistory = new Map(); // chatId -> number[] timestamps (Hermes `telegram_draft_budget.py`: <=20/5s & <=40/30s per peer)
+
+const AI_ACTION_WINDOWS = [
+  { windowMs: 5000, maxCalls: 20 },
+  { windowMs: 30000, maxCalls: 40 }
+];
+const MAX_AI_WINDOW_MS = 30000;
+
+/**
+ * Meniru `claim_ai_action` dari `plugins/platforms/telegram/telegram_draft_budget.py` Hermes Agent:
+ * Telegram menggabungkan kuota `sendMessageDraft`/`sendRichMessageDraft` dan `sendChatAction` per peer
+ * (maks 20 panggilan / 5 dtk dan 40 panggilan / 30 dtk). Jika kuota penuh, frame dilewati secara lokal
+ * agar bot tidak pernah terkena FLOOD_WAIT 429 saat hendak mengirim jawaban final.
+ */
+function claimTelegramAiAction(chatId) {
+  const key = String(chatId || "");
+  if (!key) return false;
+  const now = Date.now();
+  let list = aiActionHistory.get(key);
+  if (!list) {
+    list = [];
+    aiActionHistory.set(key, list);
+  }
+  while (list.length > 0 && now - list[0] >= MAX_AI_WINDOW_MS) {
+    list.shift();
+  }
+  for (const { windowMs, maxCalls } of AI_ACTION_WINDOWS) {
+    if (list.length >= maxCalls) {
+      const boundaryTs = list[list.length - maxCalls];
+      if (now - boundaryTs < windowMs) {
+        return false;
+      }
+    }
+  }
+  list.push(now);
+  if (aiActionHistory.size > 2000) {
+    for (const [k, q] of aiActionHistory.entries()) {
+      if (!q.length || now - q[q.length - 1] >= MAX_AI_WINDOW_MS) aiActionHistory.delete(k);
+    }
+  }
+  return true;
+}
 
 function isGroupChatId(chatId) {
   const num = Number(chatId);
@@ -219,6 +261,7 @@ async function sendRichDraft(chatId, draftId, richMarkdown, threadId = null, ext
   const key = String(chatId);
   const now = Date.now();
   if (draftCooldowns.has(key) && now < draftCooldowns.get(key)) return false;
+  if (!claimTelegramAiAction(key)) return false;
   if (draftCooldowns.size > 5000) draftCooldowns.clear();
 
   const canStop = extra.can_stop !== undefined ? Boolean(extra.can_stop) : true;
@@ -289,10 +332,11 @@ async function sendDraft(chatId, draftId, text, threadId = null, extra = {}) {
   return await sendRichDraft(chatId, draftId, text, threadId, extra);
 }
 
-/** Indikator "mengetik..." tiap 4 detik. Error (chat diblokir, jaringan) diabaikan. */
+/** Indikator "mengetik..." tiap 4 detik (ikut kuota AI action per-peer ala Hermes). Error diabaikan. */
 function startTyping(chatId, threadId = null) {
   const opts = threadId ? { message_thread_id: threadId } : undefined;
   const ping = () => {
+    if (!claimTelegramAiAction(chatId)) return;
     ctx.bot.sendChatAction(chatId, "typing", opts).catch(() => {});
   };
   ping();
@@ -312,6 +356,7 @@ module.exports = {
   replyText,
   sendRichDraft,
   sendDraft,
+  claimTelegramAiAction,
   startTyping,
   stopTyping
 };

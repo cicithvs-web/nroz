@@ -1,303 +1,252 @@
-# 🤖 Nroz AI Agent Telegram Bot
+# 🤖 Nroz AI Agent Telegram Bot (Hermes Wire Edition)
 
-Bot Telegram AI Agent canggih dengan arsitektur **Tool-Calling**, **Persistent Docker Sandbox per user**, **Remotion React Video Creator dengan AI Voiceover**, **Voice Transcriber (Whisper)**, **Data Analyst & Auto Chart**, **Instant Web Preview (Cloudflare Tunnel)**, **Scheduler & Server Watchdog**, serta **Media Downloader**.
+Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire Protocol (`lib/hermesClient.js` — identik dengan `NousResearch/hermes-agent` v0.23.4 tanpa fingerprint OpenAI JS SDK)**, **Paritas Mode Bot Telegram Hermes**, **Persistent Docker Sandbox per Sesi**, **Swarm Subagent Paralel**, **Live Virtual Desktop GUI (`noVNC` + `computer_use`)**, **Remotion React Video Creator + Neural Voiceover**, **Voice Note Transcriber (Faster-Whisper)**, **Memori Multi-Lapis (PostgreSQL + `.memory/` + `pgvector` RAG)**, **Instant Web Preview (Cloudflare Tunnel)**, serta **Self-Healing Watchdog & Webhook Masuk**.
 
 ---
 
 ## 🌟 Fitur Utama
 
-1. **🐳 Persistent Docker Sandbox (Model B)**:
-   - Setiap pengguna/sesi memiliki container Docker Ubuntu 24.04 terisolasi (`nroz-sandbox-<sessionId>`).
-   - Eksekusi perintah Linux (`run_command`) dan kode (`run_code`: Node.js, Python, Bash) bebas dan aman tanpa membahayakan host VPS.
-   - Folder workspace otomatis ter-mount ke `/workspace` di dalam container.
-   - Path host (`/root/nroz/workspace/<chatId>/...`) dan path sandbox (`/workspace/...`) diterjemahkan otomatis,
-     jadi file yang ditulis `file_write` selalu terlihat oleh `run_command`.
-   - `run_command` dengan `"background": true` menjalankan perintah lama tanpa memblokir bot; hasilnya dibaca lewat
-     `check_command_output` (timeout biasa 120 detik, instalasi paket 300 detik).
-   - Auto-clean file workspace berusia > 3 hari.
+1. **⚡ Native Hermes Agent Wire Protocol & Multi-Mode Transport (`lib/hermesClient.js`)**:
+   - Menggantikan OpenAI Node.js SDK sepenuhnya dengan transport HTTP/SSE murni bergaya **NousResearch Hermes Agent (`v0.23.4`)** — **0 header `OpenAI/JS` maupun `X-Stainless-*`**.
+   - Mengirim identitas & atribusi kanonik Hermes (`User-Agent: HermesAgent/0.23.4`, `HTTP-Referer: https://hermes-agent.nousresearch.com`, `X-Title: Hermes Agent`) beserta adaptasi otomatis per host (OpenRouter, Clouvia Router, OpenCode `x-opencode-session`, Kimi, Qwen Portal, NVIDIA NIM, dan ChatGPT/Codex JWT).
+   - **3 Mode Kawat Otomatis (`API_MODE=auto` / `/setapimode`)**:
+     - `chat_completions` (`/chat/completions`) — untuk OpenRouter, Clouvia, DeepSeek, Qwen, Kimi, GLM, Groq, Mistral, dll.
+     - `anthropic_messages` (`/v1/messages`) — untuk `api.anthropic.com` dan proxy berakhiran `/anthropic` (lengkap dengan `anthropic-beta` interleaved thinking & fine-grained tool streaming).
+     - `codex_responses` (`/responses`) — otomatis aktif untuk seri **GPT-5.x / GPT-6.x** (termasuk `gpt-6.1-sol`, `gpt-5.4`, Codex), xAI, serta *self-healing failover* otomatis bila endpoint menonaktifkan `/chat/completions` (`chat_completions_disabled`).
+   - Sanitasi kawat khas Hermes: tepat **1 pesan `system` statis di indeks 0** (konteks dinamis disuntikkan via `<memory-context>` pada pesan `user` agar *prefix prompt cache* tidak pecah), 4-breakpoint `cache_control` otomatis untuk Claude/Qwen, `prompt_cache_key` `pck_<sha256>`, echo/padding `reasoning_content` untuk DeepSeek/Kimi/MiMo, ID tool 9-karakter untuk Mistral, auto-fallback `stream_options`, dan deteksi *Router Timeout Shim* (`HTTP 200` palsu).
 
-2. **🎥 Remotion React Video Creator + AI Voiceover**:
-   - Pembuatan video MP4 secara terprogram langsung dari kode React/TypeScript menggunakan **Remotion**.
-   - Render berjalan di **antrean latar belakang** (satu job aktif, sisanya antre). Bot langsung menjawab
-     `⏳ Render video #N dimulai` + estimasi waktu, lalu video **dikirim otomatis** ke chat saat selesai —
-     jadi permintaan video panjang tidak memblokir percakapan.
-   - Durasi maksimal 15 menit (900 detik), dapat diubah lewat `REMOTION_MAX_RENDER_SECONDS`.
-   - Integrasi **Microsoft Edge Neural TTS** (`id-ID-ArdiNeural`, `id-ID-GadisNeural`, `en-US-ChristopherNeural`, `en-US-JennyNeural`) untuk narasi suara manusia alami berkualitas studio.
-   - Naskah panjang dikirim dalam satu panggilan: `tts_text` (satu suara) atau `tts_lines` (banyak suara/dialog) —
-     klip dibuat lalu digabung ffmpeg otomatis, durasi video mengikuti panjang voiceover.
-   - Bahan audio dari workspace dipakai langsung: `audio_path` menerima path sandbox (`/workspace/lagu.mp3`)
-     dan ditolak dengan pesan jelas kalau file tidak ada, sementara aset `staticFile("...")` di kode React disalin
-     otomatis dari folder sesi ke `remotion-engine/public` sebelum render (tidak ada lagi 404 di tengah render).
-   - Estimasi waktu memakai `REMOTION_FRAME_SECONDS` (bawaan 0,35 s/frame); komposisi berat dengan voiceover
-     terukur sampai ±1,3 s/frame di 2 vCPU, jadi batas waktu render = 6x estimasi (minimum 15 menit, maksimum 4 jam,
-     override `REMOTION_RENDER_TIMEOUT_MS`). Kalau proses dihentikan setelah videonya ternyata sudah utuh
-     (diperiksa dengan ffprobe), hasilnya tetap dikirim, tidak dianggap gagal.
-   - Progres render nyata dibaca dari output CLI Remotion (persen, frame, sisa waktu) dan ditampilkan di chat;
-     saat voiceover memanjangkan durasi, jumlah frame dan estimasi ikut dikoreksi.
-   - Hasil ≤ 48 MB dikirim sebagai video native (`bot.sendVideo`) dengan streaming playback; yang lebih besar
-     otomatis dikirim sebagai **link unduhan HTTPS** lewat Cloudflare Quick Tunnel (`videoShareManager.js`), karena
-     Bot API menolak upload di atas 50 MB dan memaksanya lewat kompres akan membuat video panjang jadi burik.
-     Link dipakai ulang per tunnel, mendukung HTTP Range (bisa di-seek di browser), dan kedaluwarsa setelah
-     `VIDEO_SHARE_TTL_HOURS` (bawaan 72 jam). Ambang kirim diatur lewat `TELEGRAM_SEND_MAX_MB`, port lokal lewat
-     `VIDEO_SHARE_PORT`. Catatan: quick tunnel mendapat hostname acak, jadi link lama mati saat bot direstart.
-   - Butuh binary `cloudflared` di host (`/usr/local/bin/cloudflared`) — dipakai juga oleh fitur Web Preview.
+2. **💬 Paritas Penuh Hermes Mode Bot Telegram (`bot/send.js`, `bot/agentLoop.js`, `bot/fileDelivery.js`)**:
+   - **Native Rich Message & Streaming Draft**: streaming mulus di chat pribadi via `sendRichMessageDraft` lengkap dengan blok proses berpikir `<tg-thinking>` yang bisa dibuka-tutup, indikator langkah tool real-time, dan tombol **Stop** native (Bot API 10.3).
+   - **Anti-Flood Budget Gabungan (`claimTelegramAiAction`)**: membatasi `sendRichMessageDraft` + `sendChatAction` maksimal **20 aksi / 5 detik** dan **40 aksi / 30 detik** per chat (persis `telegram_draft_budget.py` di Hermes) agar bot bebas error `429 Too Many Requests`.
+   - **Direktif Media & Suara**: mendukung baik tag Nroz (`<<<SENDFILE:...>>>`, `<<<SENDPHOTO:...>>>`) maupun direktif native Hermes (`MEDIA:/workspace/...`, `[[audio_as_voice]]`, `[[as_document]]`).
 
-3. **🎙️ Voice Note Transcriber (Whisper Local)**:
-   - Menerima rekaman suara Telegram (`.oga`/audio) dan mentranskripsikannya ke teks menggunakan **Faster-Whisper** di VPS.
-   - Hasil ucapan otomatis direspons atau dieksekusi oleh AI Agent.
+3. **🐳 Persistent Docker Sandbox per User (`sandboxManager.js`)**:
+   - Setiap sesi chat mendapat container Docker Ubuntu 24.04 terisolasi (`nroz-sandbox-<sessionId>`).
+   - Eksekusi `run_command` dan `run_code` (JavaScript, Python 3, Bash) bebas dengan akses root di dalam sandbox tanpa membahayakan host VPS.
+   - Folder sesi otomatis ter-mount sebagai `/workspace` (`uploads/`, `work/`, `artifacts/`, `.memory/`).
+   - Mendukung job latar belakang (`background: true`), `check_command_output`, dan `wait_command_output` (menunggu selesai dalam 1 panggilan sambil menampilkan *live terminal stream* di Telegram).
 
-4. **📊 Data Analyst & Auto Chart**:
-   - Analisis data menggunakan Python (`pandas`, `matplotlib`, `seaborn`) di dalam sandbox.
-   - Grafik otomatis dikirim sebagai foto Telegram beresolusi tinggi via tag `<<<SENDPHOTO:chart.png>>>`.
+4. **🖥️ Live Virtual Desktop GUI & Computer Use (`desktopManager.js`, `/desktop`)**:
+   - Menyediakan komputer virtual persistent `1280x720` (`Xvfb` + `Fluxbox` + `Chromium` dengan profil permanen + `x11vnc` + `noVNC`).
+   - Ketik `/desktop` untuk membuka layar virtual live lewat browser HP/PC melalui HTTPS Cloudflare Tunnel, dan AI dapat mengoperasikan layar/browser secara visual menggunakan tool `computer_use` maupun `@playwright/mcp`.
 
-5. **🌐 Instant Web Preview (Cloudflare Tunnel)**:
-   - Membuka URL publik HTTPS instan (`https://*.trycloudflare.com`) via `cloudflared` untuk aplikasi web yang berjalan di port lokal (misal port 3000/8080).
+5. **🐝 Subagent Delegation & Parallel Swarm (`subagentManager.js`)**:
+   - Tool `delegate_task` dan `delegate_parallel_tasks` memungkinkan AI memecah riset/coding besar ke 2–4 subagent spesialis yang bekerja serentak (*Map-Reduce*) dengan konteks terpisah agar konteks utama tetap hemat.
 
-6. **⏰ Scheduled Reminders & Website Watchdog**:
-   - Pengingat sekali jalan atau berulang (harian, hari kerja, mingguan, bulanan), dengan waktu relatif
-     ("15 menit lagi") atau jam absolut ("besok 08:00", default WIB).
-   - Pemantau uptime server/website (Watchdog) dengan notifikasi Telegram otomatis.
-   - Data tersimpan di `scheduler_data.json` (ditulis atomik); pengingat baru dihapus setelah benar-benar terkirim.
-   - Perintah Telegram: `/tasks` (dengan tombol batal per tugas) dan `/canceltask <id>`.
+6. **🎥 Remotion React Video Creator + Neural Voiceover (`remotionManager.js`, `ttsManager.js`)**:
+   - Render video MP4 animasi terprogram dari kode React/TypeScript di antrean latar belakang (hingga 15 menit, `REMOTION_MAX_RENDER_SECONDS`).
+   - Integrasi **Microsoft Edge Neural TTS** (`id-ID-ArdiNeural`, `id-ID-GadisNeural`, dll.) untuk narasi tunggal (`tts_text`) maupun multi-suara/dialog (`tts_lines`).
+   - Hasil ≤ `TELEGRAM_SEND_MAX_MB` (48 MB) dikirim langsung sebagai video Telegram; ukuran di atasnya otomatis dibagikan lewat link unduhan HTTPS Cloudflare Tunnel (`videoShareManager.js`) dengan dukungan HTTP Range.
+   - Dilengkapi tool `analyze_video_reference` untuk mengekstrak palet, ritme cut, dan tata letak dari video contoh ("bikin kayak gini").
 
-7. **🎬 Media Downloader & Converter**:
-   - Unduh video/audio dari YouTube, TikTok, Instagram, Twitter/X, SoundCloud menggunakan `yt-dlp` dan `ffmpeg`.
+7. **🎙️ Voice Note Transcriber (`voiceManager.js`)**:
+   - Mentranskripsikan pesan suara/audio Telegram secara lokal memakai **Faster-Whisper** dan langsung menindaklanjutinya dengan AI Agent.
 
-8. **🤖 Tugas Agent Terjadwal (`schedule_agent_task`)**:
-   - Beda dari pengingat biasa: saat waktunya tiba, AI Agent dibangunkan otomatis dengan instruksi tugasnya
-     dan bekerja mandiri memakai semua tools, lalu melaporkan hasilnya ke chat. Sekali jalan atau berulang
-     (harian/hari kerja/mingguan/bulanan), tampil di `/tasks` dengan tombol batal.
-   - Contoh: "tiap pagi jam 7 cek harga emas, bandingkan dengan catatan kemarin, lapor kalau berubah >2%".
+8. **🧠 Memori Hybrid Sesi Nroz × Hermes & Katalog Skill (`workspaceMemoryManager.js`, `bot/midTurnCompressor.js`, `bot/knowledge.js`)**:
+   - **Murni Terisolasi per Sesi (Tanpa `USER.md` Global)**: seluruh memori dikelola rapi di dalam `/workspace/<sessionId>/.memory/` (`notes.md`, `decisions.md`, `project_context.md`, `todos.json`, `last_turn.json`).
+   - **Frozen Snapshot Memory Injection**: membekukan snapshot memori sesi selama giliran berjalan sehingga *prefix prompt cache* upstream tetap 100% hangat meskipun AI memperbarui memori di tengah tugas.
+   - **Tool `memory` Terpadu + `autoMemory.js`**: mendukung operasi bedah `add`, `patch` (`old_text` -> `content`), `remove`, `read`, dan `operations` batch pada memori sesi, berdampingan dengan ekstraksi keputusan otomatis saat *background compaction*.
+   - **Mid-Turn Context Compression (`bot/midTurnCompressor.js`)**: memadatkan putaran tool lama secara otomatis di tengah tugas coding maraton saat melampaui `MID_TURN_COMPRESS_CHARS` sekaligus menyuntikkan ulang daftar `todo_list` aktif!
+   - **Memori Semantik / RAG (`pgvector`) & Self-Learning Skills (`/skills`, `/learn`)**: mengindeks dokumen upload (`search_knowledge` / `save_knowledge`) serta menyimpan SOP baru menjadi skill permanen (`save_skill`).
 
-9. **🔗 Webhook Masuk (`/addhook`, `/hooks`, `/webhookurl`)**:
-   - Terima event dari layanan eksternal (GitHub, Stripe, n8n, IFTTT, form, dsb): `POST /h/<token>` dengan
-     body JSON/teks (maks 64 KB). Server hook hanya menempel di `127.0.0.1`; URL publik dibuka lewat
-     Cloudflare Quick Tunnel lewat perintah owner `/webhookurl`.
-   - Mode `notify`: payload diteruskan ke chat. Mode `agent`: payload membangunkan AI Agent untuk
-     ditindaklanjuti otomatis. Token hook acak 32-hex; data hook tersimpan di `webhook_data.json`.
+9. **🛠️ Coding Tools Kelas Hermes × Codex (`tools/files.js`, `lib/v4aPatch.js`, `tools/todo.js`)**:
+   - **`apply_patch` (Format V4A Multi-File Patch)**: edit banyak file sekaligus, buat file baru, hapus, atau rename file dalam 1 panggilan atomik (*dry-run overlay* + toleransi indentasi/kutip + terintegrasi penuh dengan `workspace_undo`!).
+   - **Read-Before-Overwrite & Staleness Guard**: melindungi file lama dari timpaan buta (`file_write`) bila belum pernah di-`file_read` atau telah berubah di disk.
+   - **Instant Syntax Linter Multi-Bahasa**: validasi otomatis `.js`, `.ts`, `.tsx`, `.jsx`, `.py`, `.sh`, dan `.json` sesaat setelah ditulis/di-patch.
+   - **Eksplorasi & Perencanaan Cepat**: `file_list` pohon rekursif (`depth` 1–5 & filter `pattern`), `file_read` mode `tail` + pemotongan batas baris utuh, `code_search` dengan `context_lines` (±N baris), serta `todo_list` terstruktur yang tampil live di draft Telegram!
 
-10. **🧠 Memori Semantik / RAG (`search_knowledge`, pgvector)**:
-    - Dokumen yang di-upload user (PDF, DOCX, teks, kode) dan percakapan penting dipecah jadi chunk,
-      di-embed, dan disimpan di PostgreSQL + pgvector. Tool `search_knowledge` mencari berdasarkan makna,
-      bukan cocok kata kunci.
-    - Butuh image `pgvector/pgvector:pg16` (sudah diatur di `docker-compose.yml`). Model/dimensi embedding
-      diatur lewat `EMBED_MODEL` / `EMBED_DIM` di `.env`; matikan indeks percakapan otomatis dengan
-      `KNOWLEDGE_INGEST_CHAT=off`.
-
-11. **❓ Agent Bisa Bertanya (`ask_user`)**:
-    - Saat requirement ambigu atau sebelum tindakan berisiko, agent mengirim pertanyaan dengan tombol
-      pilihan dan MENUNGGU jawaban (default 10 menit, maks 60) sebelum melanjutkan. Jawaban bisa lewat
-      tombol atau ketik langsung; kalau tidak dijawab sampai timeout, agent lanjut dengan asumsi terbaik.
-
-12. **🎬 Analisis Video Referensi (`analyze_video_reference`)**:
-    - Kirim video referensi (≤ 20 MB, batas Telegram — video biasa, video note, GIF, atau dikirim sebagai
-      file) atau link (diunduh via `media_download`) + caption "bikin kayak gini" — bot mengekstrak
-      metadata (`ffprobe`), ritme scene cut (`ffmpeg`), dan contact sheet frame, lalu vision model
-      menyusun spec gaya: palet, layout, tipografi, motion, tempo.
-    - Orientasi/rasio dikoreksi dari metadata rotasi (video HP sering tersimpan landscape + rotasi 90°),
-      frame sheet diambil di **tengah tiap shot** supaya scene pembuka ikut terwakili, dan grid contact
-      sheet menyesuaikan jumlah frame sehingga tidak ada sel hitam yang membingungkan model.
-    - Contact sheet disimpan di `artifacts/refsheets/` (di luar jangkauan auto-kirim gambar), kirim manual
-      dengan `send_photo` bila perlu konfirmasi ke user.
-    - Agent menulis kode Remotion mengikuti spec tersebut; hasil analisis bisa disimpan sebagai preset
-      gaya via `save_skill` agar bisa dipakai ulang tanpa kirim referensi lagi.
-
-13. **🖥️ Terminal Streaming (`bot/terminalStream.js`)**:
-    - Setiap `run_command {background: true}` kini ditampilkan live: di chat pribadi memakai draft
-      streaming native Telegram (`sendMessageDraft`, Bot API 9.3+ — bubble live nempel di bawah chat,
-      otomatis bersih saat pesan final terkirim) dengan tombol stop generation native (`can_stop`,
-      Bot API 10.3); di grup memakai satu pesan yang diedit berkala + tombol ⏹ Stop dan 📄 Log lengkap.
-    - Watcher berbasis offset membaca `.bg/<jobId>.log` lewat bind mount (tanpa perubahan di sandbox),
-      strip ANSI, dan menghormati rate limit draft Telegram (20 panggilan/5 dtk, 40/30 dtk per peer).
-    - Tool baru `wait_command_output`: agent menunggu job selesai dalam SATU panggilan — menggantikan
-      poling `check_command_output` berulang yang memakan ronde tool dan token. Matikan stream via
-      `TERMINAL_STREAM=off`, tombol stop native via `TERMINAL_STREAM_STOP=off`.
+10. **⏰ Pengingat, Self-Healing Watchdog, Tugas Terjadwal, & Webhook Masuk**:
+   - Pengingat satu kali / berulang (`daily`, `weekdays`, `weekly`, `monthly`), `schedule_agent_task` (membangunkan AI secara otonom sesuai jadwal), dan `create_watchdog` dengan mode **Self-Healing** (otomatis membangunkan AI untuk memperbaiki server saat terdeteksi down).
+   - Webhook eksternal (`POST /h/<token>`) dalam mode `notify` atau `agent`, dibuka ke publik lewat `/webhookurl`.
 
 ---
 
 ## 📁 Struktur Proyek
 
+```text
+nroz/
+├── bot.js                      # Titik masuk utama bot Telegram, inisialisasi DB, scheduler, & webhook
+├── lib/
+│   ├── hermesClient.js         # Native Hermes Agent HTTP/SSE Transport (Chat, Anthropic, Codex Responses)
+│   ├── pathGuard.js            # Pengunci akses file agar tidak keluar dari /workspace/<sessionId>
+│   ├── netGuard.js             # Anti-SSRF untuk http_request, read_url, media_download, & watchdog
+│   ├── mediaBatcher.js         # Penggabung kiriman multi-media/album dari user
+│   └── atomicFile.js           # Penulisan file JSON/teks secara atomik
+├── bot/
+│   ├── config.js               # Konfigurasi runtime AI, Hermes client, & retry exponential backoff
+│   ├── prompt.js               # System prompt tunggal + injeksi <memory-context> & platform hint Telegram
+│   ├── agentLoop.js            # Loop tool-calling maraton (100 ronde) + streaming sendRichMessageDraft
+│   ├── agentTrigger.js         # Eksekutor otonom untuk tugas terjadwal, watchdog self-heal, & webhook
+│   ├── commands.js             # Seluruh perintah slash publik & khusus Owner
+│   ├── handlers.js             # Handler pesan teks, foto, dokumen, & voice note
+│   ├── callbacks.js            # Handler tombol inline (approval user, ask_user, stop, batal tugas)
+│   ├── send.js, text.js        # Pengiriman Rich Message, pembersih tag MEDIA:/SENDFILE, & anti-flood budget
+│   ├── fileDelivery.js         # Pengiriman otomatis file/foto/voice/ZIP dari workspace
+│   ├── terminalStream.js       # Live tail output job background ke draft/pesan Telegram
+│   ├── compaction.js           # Peringkas memori percakapan di background
+│   ├── autoMemory.js           # Ekstraktor otomatis keputusan user ke .memory/decisions.md
+│   ├── knowledge.js            # RAG vektor di atas PostgreSQL + pgvector
+│   └── dbBackup.js             # Backup & restore database/workspace langsung via chat Telegram
+├── agentTools.js               # Router eksekusi 35+ tool bawaan + integrasi MCP
+├── tools/                      # Implementasi modular tool (files, shell, web, media, memory, ask, computer, ...)
+├── workspaceMemoryManager.js   # Pengelola struktur /workspace/<id> & file .memory/
+├── subagentManager.js          # Subagent tunggal & swarm paralel (delegate_task / delegate_parallel_tasks)
+├── skillsManager.js            # Pengelola katalog skill bawaan & skill hasil belajar user
+├── desktopManager.js           # Virtual Desktop GUI (Xvfb + Fluxbox + Chromium CDP + noVNC)
+├── sandboxManager.js           # Manajemen container Docker Ubuntu 24.04 per sesi
+├── remotionManager.js          # Engine antrean render video Remotion + integrasi TTS
+├── ttsManager.js               # Generator suara Edge Neural TTS
+├── voiceManager.js             # Wrapper Faster-Whisper untuk transkripsi suara lokal
+├── schedulerManager.js         # Mesin pengingat, watchdog web, & tugas AI terjadwal
+├── webhookManager.js           # Server HTTP lokal penerima webhook eksternal
+├── webPreviewManager.js        # Pengelola Cloudflare Quick Tunnel untuk preview port web
+├── videoShareManager.js        # Server link unduhan HTTPS untuk video > batas upload Telegram
+├── mcpManager.js               # Klien Model Context Protocol (MCP) eksternal
+├── dbHelper.js & schema.sql    # Koneksi & skema tabel PostgreSQL
+├── scripts/setup-vps.sh        # Skrip instalasi otomatis satu perintah untuk VPS Debian/Ubuntu
+├── test/                       # Suite unit test (`npm test`) termasuk test/hermesClient.test.js
+└── .env.example                # Template lengkap seluruh variabel lingkungan
 ```
-/root/nroz/
-├── bot.js                  # Titik masuk: membuat bot, memasang handler, menu perintah
-├── bot/                    # Isi bot Telegram
-│   ├── agentLoop.js        #   Loop tool-calling AI + checkpoint giliran terpotong ("lanjutkan")
-│   ├── turnQueue.js        #   Antrean: satu giliran AI per chat/topic, sisanya menunggu
-│   ├── queuedTurn.js       #   Pembungkus handler agar lewat antrean (+ notifikasi "masuk antrean")
-│   ├── commands.js         #   Perintah slash + daftar menu (setMyCommands)
-│   ├── callbacks.js        #   Tombol inline: approval user, batalkan tugas
-│   ├── handlers.js         #   Pesan teks, foto, dokumen, suara
-│   ├── send.js, text.js    #   Kirim pesan (fallback Markdown, pemecahan pesan panjang)
-│   ├── fileDelivery.js     #   Kiriman file/ZIP dari jawaban AI (hanya dari workspace)
-│   ├── renderDelivery.js   #   Progres & hasil render video
-│   └── workspace.js        #   Folder workspace & auto-cleanup
-├── agentTools.js           # Pintu masuk tool-calling (executeTool)
-├── tools/                  # Implementasi tiap tool (shell, web, files, media, scheduling, ...)
-├── lib/                    # pathGuard (kunci akses file ke workspace), netGuard (anti-SSRF), atomicFile
-├── test/                   # Unit test (node:test) — jalankan `npm test`
-├── sandboxManager.js       # Manajemen container Docker sandbox per user
-├── Dockerfile.sandbox      # Definisi image sandbox (Ubuntu 24.04 + tools)
-├── remotionManager.js      # Pengelola render video Remotion (antrean tersimpan di render_queue.json)
-├── remotion-engine/        # Proyek Remotion (React, bundler, Chrome Headless Shell)
-├── ttsManager.js           # Text-to-Speech (Edge Neural Voices)
-├── voiceManager.js         # Transkripsi suara Whisper wrapper
-├── voiceTranscriber.py     # Script Python Faster-Whisper
-├── schedulerManager.js     # Pengingat, watchdog web, & tugas agent terjadwal
-├── webhookManager.js       # Webhook masuk: event eksternal -> notif chat / agent
-├── bot/agentTrigger.js     # Membangunkan agent loop (tugas terjadwal & webhook)
-├── bot/knowledge.js        # Memori semantik RAG (pgvector + embedding)
-├── webPreviewManager.js    # Pengelola Cloudflare Tunnel
-├── dbHelper.js             # Helper database memori percakapan PostgreSQL
-├── schema.sql              # Skema tabel (dijalankan otomatis oleh dbHelper)
-├── docker-compose.yml      # PostgreSQL lokal (container nroz-postgres, port hanya localhost)
-├── videoShareManager.js    # Link unduhan untuk hasil render di atas batas upload bot
-├── scripts/setup-vps.sh    # Setup sekali jalan untuk server baru (+ mode --check)
-├── scripts/check-db.js     # Probe koneksi DATABASE_URL (dipakai setup-vps.sh)
-├── .env.example            # Template variabel lingkungan
-└── package.json            # Dependensi Node.js
-```
-
-### Batas keamanan tool yang berjalan di host
-
-- `file_read/write/edit/list`, `send_file`, `send_photo`, dan tag `<<<SENDFILE:...>>>` hanya bisa menyentuh
-  workspace sesi (`/workspace/...`). Path lain dan symlink yang keluar dari workspace ditolak.
-- `http_request`, `read_url`, `media_download`, dan watchdog menolak alamat internal (localhost, IP privat,
-  jaringan Docker, `169.254.169.254`), termasuk lewat redirect. Browser MCP memblokir origin yang sama
-  (`--blocked-origins` di `mcp_servers.json`) dan `file://`.
-- `yt-dlp` dijalankan tanpa shell (argumen terpisah), jadi URL tidak bisa menyisipkan perintah.
 
 ---
 
-## 🚀 Panduan Instalasi & Menjalankan
+## 🚀 Panduan Instalasi Cepat
 
-### 0. Cara cepat (dianjurkan saat pindah server)
-
-Satu script menyiapkan semuanya dan bisa dijalankan ulang dengan aman — tiap langkah
-dilewati kalau sudah beres:
-
+### Opsi 1: Setup Otomatis di VPS Baru (Debian / Ubuntu)
 ```bash
 git clone https://github.com/cicithvs-web/nroz.git && cd nroz
-cp .env.example .env && nano .env        # isi BOT_TOKEN, API_KEY, BASE_URL, MODEL, OWNER_ID
+cp .env.example .env && nano .env   # Isi minimal BOT_TOKEN, OWNER_ID, API_KEY, BASE_URL, MODEL
 sudo bash scripts/setup-vps.sh
 ```
-
-Script memasang Node.js >= 18, Docker, ffmpeg/ffprobe, yt-dlp, library yang dibutuhkan
-Chrome Headless Shell, `cloudflared` (web preview + link unduhan video), swapfile untuk
-render video panjang, dependensi npm bot + Remotion, venv `edge-tts`, image sandbox
-Docker, menjalankan PostgreSQL lokal (container `nroz-postgres`, password acak ditulis
-otomatis ke `.env` sebagai `DATABASE_URL`, data persist di volume `nroz-pg-data`),
-lalu menjalankan bot di pm2 dan mengaktifkan auto-start saat reboot.
-
-Mau pakai database PostgreSQL eksternal (managed DB) instead? Isi `DATABASE_URL`
-sendiri di `.env` sebelum menjalankan script — container lokal tidak akan dijalankan.
-
-Cek kondisi server tanpa mengubah apa pun:
-
+Cek kesiapan server kapan saja tanpa mengubah sistem:
 ```bash
 bash scripts/setup-vps.sh --check
 ```
 
-Opsi: `--skip-node`, `--skip-docker`, `--skip-npm`, `--skip-start`, `--swap-mb=4096`.
-
-Langkah manual di bawah tetap berlaku sebagai rujukan kalau script tidak cocok dengan
-kondisimu (misalnya distro non-Debian/Ubuntu).
-
-### 1. Prasyarat
-- **Node.js**: >= 18 atau 20+
-- **Docker**: Berjalan di host (`docker ps`)
-- **FFmpeg**: Terpasang di host (`ffmpeg -version`)
-- **Python 3**: Untuk Whisper (`faster-whisper`) dan Edge TTS (`edge-tts`)
-
-#### Dependensi Sistem (WAJIB saat pindah ke server baru)
-
-Perangkat baru sering hanya punya Node + Docker, sementara fitur video/TTS butuh library sistem.
-Ini yang membuat render gagal dengan `error while running chrome-headless-shell: libnss3.so: cannot open shared object file`:
-
+### Opsi 2: Instalasi Manual
 ```bash
-apt-get update
-
-# Library yang dibutuhkan Chrome headless milik Remotion (Debian 13 / trixie)
-apt-get install -y \
-  libnss3 libnspr4 libasound2t64 libatk1.0-0t64 \
-  libatk-bridge2.0-0t64 libatspi2.0-0t64 libxkbcommon0
-
-# ffmpeg + ffprobe (durasi audio/video) dan yt-dlp (media downloader)
-apt-get install -y ffmpeg yt-dlp
-
-# Preparasi venv Python; /opt/voice-env dibuat otomatis oleh ttsManager.js
-apt-get install -y python3-venv python3-pip
-```
-
-Di Ubuntu 22.04/24.04 pakai nama paket tanpa sufiks `t64`: `libasound2 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0`.
-
-`/opt/voice-env/bin/edge-tts` tidak perlu dibuat manual — saat TTS pertama dipakai, `ttsManager.js`
-membuat venv-nya dan memasang `edge-tts` otomatis. Kalau otomatisnya gagal, pesannya menampilkan
-perintah install manual yang bisa langsung ditempel.
-
-Verifikasi cepat setelah setup:
-
-```bash
-ffprobe -version | head -1 && yt-dlp --version
-node -e "require('./ttsManager').generateSpeech('Tes suara',{outputPath:'/tmp/tts.mp3'}).then(r=>console.log('TTS OK',r.filePath))"
-```
-
-#### Swap untuk VPS kecil (render video panjang)
-
-Render video berdurasi beberapa menit (batas maksimum 15 menit, `REMOTION_MAX_RENDER_SECONDS`)
-butuh RAM di atas 2 GB dan berjalan di antrean latar belakang. VPS 2 GB rawan kena OOM saat Chrome
-headless merender ribuan frame, jadi tambahkan swap file:
-
-```bash
-if [ ! -f /swapfile ]; then
-  dd if=/dev/zero of=/swapfile bs=1M count=4096 status=progress
-  chmod 600 /swapfile
-  mkswap /swapfile
-fi
-grep -q '^/swapfile' /etc/fstab || echo '/swapfile none swap sw,pri=1 0 0' >> /etc/fstab
-swapon -a
-free -h   # kolom Swap harus tidak lagi 0B
-```
-
-### 2. Konfigurasi Variabel Lingkungan
-Salin file `.env.example` ke `.env` dan isi token/API key kamu:
-```bash
+# 1. Salin dan lengkapi variabel lingkungan
 cp .env.example .env
 nano .env
-```
 
-### 3. Instalasi Dependensi
-```bash
-# Dependensi utama bot
+# 2. Jalankan PostgreSQL + pgvector lokal (jika belum punya DB eksternal)
+docker compose up -d
+
+# 3. Install dependensi utama & Remotion engine
 npm install
-
-# Dependensi Remotion engine
 cd remotion-engine && npm install && npx remotion browser ensure && cd ..
-```
 
-### 4. Menjalankan Bot
-```bash
-# Menjalankan langsung
-node bot.js
-
-# Atau dengan PM2 (nama app "nroz" — dipakai juga oleh scripts/setup-vps.sh --check)
-pm2 start bot.js --name nroz
-pm2 save
-pm2 startup systemd -u root --hp /root   # opsional: auto-start setelah reboot
+# 4. Jalankan tes & nyalakan bot (langsung atau via PM2)
+npm test
+pm2 start bot.js --name nroz && pm2 save
 ```
 
 ---
 
-## 📋 Perintah Bot di Telegram
+## 🔌 Contoh Konfigurasi Provider AI (Hermes Wire)
 
-- `/start` : Menampilkan menu utama dan fitur bot
-- `/newtopic` : Memulai topik / sesi baru (membersihkan konteks percakapan)
-- `/stop` : Menghentikan pekerjaan AI yang sedang berjalan sekaligus membatalkan pesan yang menunggu di antrean
-  (pesan yang dikirim saat AI masih bekerja diproses berurutan; maksimal 5 menunggu, ubah lewat `TURN_QUEUE_MAX`)
-- `/workspace` : Memeriksa daftar file di workspace server pengguna
-- `/sandbox` : Memeriksa status container Docker sandbox pribadi
-- `/resetsandbox` : Mereset container sandbox jika terjadi kendala sistem
-- `/tasks` : Melihat (dan membatalkan lewat tombol) pengingat dan pemantau web yang aktif
-- `/canceltask <id>` : Membatalkan tugas pengingat / pemantau web
-- `/clean` : Membersihkan file di folder workspace pengguna
-- `/summary` : Melihat ringkasan memori percakapan jangka panjang
-- `/pause` & `/resume` : Menjeda atau mengaktifkan kembali respons bot
+Karena memakai `lib/hermesClient.js`, kamu bisa memakai berbagai jenis gateway hanya dengan mengganti `BASE_URL`, `MODEL`, dan `API_KEY` (lewat `.env` atau perintah chat Telegram):
+
+| Jenis Provider / Model | `BASE_URL` | Contoh `MODEL` | `API_MODE` | Catatan |
+| :--- | :--- | :--- | :--- | :--- |
+| **OpenAI-Compatible Router** (Clouvia, DeepSeek, LiteLLM) | `https://router.clouvia.id/v1` | `deepseek-v4.1-flash` | `auto` (`chat_completions`) | Mendukung `stream_options` & echo `reasoning_content` otomatis |
+| **Responses API / GPT-5.x & GPT-6.x** (`xingchiapi`, Codex Relay, OpenAI) | `https://api.xingchiapi.com/v1` | `gpt-6.1-sol` | `auto` (`codex_responses`) | Otomatis beralih ke `/v1/responses`; set `KNOWLEDGE_INGEST_CHAT=off` bila relay tidak menyediakan `/embeddings` |
+| **OpenRouter** | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4.6` | `auto` (`chat_completions`) | Otomatis menyertakan header kategori Hermes, sticky `session_id`, & 4-breakpoint `cache_control` |
+| **Anthropic Native / Proxy `/anthropic`** | `https://api.anthropic.com` | `claude-sonnet-4-6` | `auto` (`anthropic_messages`) | Otomatis memakai `/v1/messages` + `anthropic-beta` thinking & tool streaming |
+
+---
+
+## ⚙️ Referensi Lengkap Variabel `.env`
+
+Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah memiliki nilai default di kode):
+
+| Kategori | Variabel | Default | Fungsi |
+| :--- | :--- | :--- | :--- |
+| **Bot Utama** | `BOT_TOKEN` | *(wajib)* | Token bot Telegram dari `@BotFather` |
+| | `OWNER_ID` | *(wajib)* | User ID Telegram pemilik bot |
+| | `TURN_QUEUE_MAX` | `5` | Maksimal antrean pesan per sesi saat AI sibuk |
+| | `MEDIA_BATCH_DEBOUNCE_MS` | `1200` | Jeda penggabungan album/multi-file kiriman user (ms) |
+| | `MAX_TOOL_ROUNDS` | `100` | Batas iterasi tool-calling maraton per giliran |
+| | `MID_TURN_COMPRESS_CHARS` | `90000` | Ambang karakter pemicu kompresi konteks tengah-giliran |
+| | `FILE_READ_MAX_CHARS` | `12000` | Kuota karakter maksimal sekali baca di `file_read` |
+| | `TELEGRAM_SEND_MAX_MB` | `48` | Batas MB upload langsung sebelum beralih ke link Tunnel |
+| **Rich UI** | `USE_RICH_MESSAGE` | `on` | Aktifkan `sendRichMessage` & streaming draft native |
+| | `RICH_DRAFT_MS` | `320` | Interval update streaming draft jawaban AI (ms) |
+| | `RICH_SHOW_THINKING` | `on` | Tampilkan blok berpikir `<tg-thinking>` |
+| | `RICH_SHOW_STEPS` | `on` | Tampilkan daftar langkah eksekusi tool |
+| | `RICH_FOOTER` | `on` | Tampilkan footer model, jumlah tool, & waktu |
+| **Hermes LLM** | `API_KEY` | *(wajib)* | API key utama penyedia LLM |
+| | `BASE_URL` | *(wajib)* | Endpoint dasar API (contoh: `https://api.xingchiapi.com/v1`) |
+| | `MODEL` | *(wajib)* | ID model utama (contoh: `gpt-6.1-sol`) |
+| | `FALLBACK_MODEL` | `""` | Daftar model cadangan (dipisah spasi/koma) |
+| | `API_MODE` | `auto` | `auto`, `chat_completions`, `anthropic_messages`, `codex_responses` |
+| | `REASONING_EFFORT` | `auto` | `auto`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
+| | `HERMES_PROVIDER` | `""` | Paksa profil provider (`openrouter`, `anthropic`, `openai-codex`, dll.) |
+| | `HERMES_VERSION` | `0.23.4` | Versi pada header `User-Agent: HermesAgent/<versi>` |
+| | `HERMES_USER_AGENT` | `""` | Override penuh string `User-Agent` |
+| | `HERMES_HTTP_REFERER` | `https://hermes-agent.nousresearch.com` | Header atribusi `HTTP-Referer` |
+| | `HERMES_X_TITLE` | `Hermes Agent` | Header atribusi `X-Title` |
+| | `HERMES_PROMPT_CACHING` | `auto` | `auto`, `on`, atau `off` (injeksi `cache_control` Claude/Qwen) |
+| | `HERMES_OPENROUTER_CACHE` | `""` | Set `true` untuk mengaktifkan `X-OpenRouter-Cache` |
+| | `HERMES_OPENROUTER_CACHE_TTL` | `""` | TTL cache OpenRouter dalam detik (`1`–`86400`) |
+| | `HERMES_SESSION_AFFINITY_HEADER` | `""` | Nama header sticky session kustom (mis. LiteLLM) |
+| | `HERMES_EXTRA_HEADERS` | `""` | JSON objek header HTTP tambahan kustom |
+| **Database** | `DATABASE_URL` | *(wajib)* | Connection string PostgreSQL |
+| | `POSTGRES_DB` / `POSTGRES_USER` | `nroz` | Nama DB & user untuk `docker-compose.yml` |
+| | `POSTGRES_PASSWORD` | — | Password container PostgreSQL lokal |
+| | `POSTGRES_CONTAINER` | `nroz-postgres` | Nama container DB untuk `/backup` & `/restore` |
+| **RAG Vektor** | `EMBED_MODEL` | `text-embedding-3-small` | Nama model embedding untuk `search_knowledge` |
+| | `EMBED_DIM` | `1536` | Dimensi vektor `pgvector` |
+| | `KNOWLEDGE_INGEST_CHAT` | `on` | Set `off` bila endpoint tidak mendukung `/embeddings` |
+| **Terminal** | `TERMINAL_STREAM` | `on` | Live tail job background di Telegram |
+| | `TERMINAL_STREAM_STOP` | `on` | Tombol Stop native pada live tail |
+| | `TERMINAL_STREAM_DRAFT_MS` | `1500` | Interval update draft terminal di chat pribadi (ms) |
+| | `TERMINAL_STREAM_EDIT_MS` | `5000` | Interval edit pesan terminal di grup (ms) |
+| **Desktop** | `DESKTOP_IDLE_MINUTES` | `60` | Auto-sleep layar virtual GUI bila idle (menit) |
+| | `DESKTOP_VNC_PASSWORD` | *(otomatis)* | Password kustom VNC `/desktop` |
+| **Jadwal & Hook** | `SCHEDULER_DATA_FILE` | `./scheduler_data.json` | File penyimpanan pengingat & watchdog |
+| | `AGENT_TASK_MAX_PER_SESSION` | `20` | Maksimal tugas agent terjadwal per sesi |
+| | `ASK_USER_DEFAULT_MINUTES` | `10` | Timeout tunggu jawaban `ask_user` (menit) |
+| | `WEBHOOK_PORT` | `4790` | Port lokal server webhook masuk |
+| | `WEBHOOK_TUNNEL_HOURS` | `720` | Durasi aktif tunnel `/webhookurl` (jam) |
+| **Video & Ref** | `REMOTION_MAX_RENDER_SECONDS` | `900` | Durasi maksimal render video Remotion (detik) |
+| | `REMOTION_FRAME_SECONDS` | `0.35` | Estimasi detik render per frame |
+| | `REMOTION_RENDER_TIMEOUT_MS` | *(otomatis)* | Override batas timeout render video (ms) |
+| | `REMOTION_QUEUE_FILE` | `remotion-engine/render_queue.json` | File persistensi antrean render |
+| | `RENDER_PROGRESS_MESSAGE` | `on` | Tampilkan pesan progres persentase render |
+| | `VIDEO_SHARE_PORT` / `VIDEO_SHARE_TTL_HOURS` | `4789` / `72` | Port lokal & masa aktif link unduhan video besar |
+| | `VIDEO_REF_MAX_SECONDS` | `120` | Durasi video contoh yang dianalisis |
+| | `VIDEO_REF_VISION_TIMEOUT_MS` | `120000` | Timeout panggilan vision analisis video (ms) |
+| | `VIDEO_REF_MAX_REPORT_CHARS` | `8000` | Maksimal karakter hasil laporan analisis video |
+| **Eksternal** | `TAVILY_API_KEY` | `""` | Kunci opsional integrasi MCP/eksternal |
+
+---
+
+## 📋 Daftar Perintah Bot di Telegram
+
+### Perintah Umum (Pengguna yang Disetujui)
+- `/start` — Menampilkan menu utama dan fitur bot
+- `/newtopic` — Memulai topik / sesi baru (membersihkan konteks obrolan aktif)
+- `/stop` — Menghentikan pekerjaan AI yang sedang berjalan beserta antrean giliran
+- `/workspace` — Melihat daftar file dan ukuran di `/workspace` kamu
+- `/desktop` & `/stopdesktop` — Membuka / menutup layar komputer virtual live (`noVNC` via HTTPS Tunnel)
+- `/sandbox` & `/resetsandbox` — Memeriksa status atau mereset container Docker sandbox pribadi
+- `/tasks` & `/canceltask <id>` — Melihat serta membatalkan pengingat, watchdog, atau tugas AI terjadwal
+- `/summary` — Melihat ringkasan memori percakapan jangka panjang sesi ini
+- `/skills` & `/learn` — Melihat katalog keahlian AI atau menyimpan solusi terakhir menjadi skill baru
+- `/clean` — Menghapus seluruh isi folder workspace sesi kamu
+- `/pause` & `/resume` — Menjeda atau mengaktifkan kembali respons bot di ruang chat
+
+### Perintah Khusus Owner (`OWNER_ID`)
+- `/config` — Melihat konfigurasi aktif (Model, Fallback, Base URL, API Mode, Reasoning, User-Agent Hermes, API Key ter-masking)
+- `/setmodel <nama_model>` — Mengganti model AI utama secara live (tersimpan di PostgreSQL)
+- `/setfallback <model1 model2 ... | off>` — Mengatur daftar model cadangan berantai
+- `/setbaseurl <url>` — Mengganti `BASE_URL` endpoint API secara live
+- `/setapikey <key>` — Mengganti `API_KEY` secara live (pesan perintah otomatis dihapus demi keamanan)
+- `/setapimode <auto|chat_completions|anthropic_messages|codex_responses>` — Mengatur mode protokol kawat Hermes
+- `/setreasoning <auto|none|minimal|low|medium|high|xhigh|max>` — Mengatur tingkat kedalaman berpikir model
+- `/resetconfig` — Mengembalikan seluruh pengaturan AI ke nilai bawaan `.env`
+- `/approve <user_id>` & `/reject <user_id>` — Menyetujui atau mencabut akses pengguna
+- `/cleanall` — Membersihkan file workspace berusia > 3 hari di seluruh sesi
+- `/backup`, `/backupfull`, & `/restore` — Backup/restore database `.sql` atau paket penuh `.tar.gz` via Telegram
+- `/addhook <nama> [notify|agent]`, `/hooks`, `/delhook <nama>`, `/webhookurl` — Mengelola endpoint webhook masuk & membuka URL publiknya

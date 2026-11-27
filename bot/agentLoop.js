@@ -6,13 +6,15 @@
 
 const { getAllToolDefinitions, executeTool, describeToolCall } = require("../agentTools.js");
 const { saveMemory } = require("../dbHelper.js");
-const { appendRawLog, saveTurnCheckpoint, clearTurnCheckpoint } = require("../workspaceMemoryManager.js");
+const { appendRawLog, saveTurnCheckpoint, clearTurnCheckpoint, invalidateMemorySnapshot } = require("../workspaceMemoryManager.js");
 const ctx = require("./context");
 const { getClient, getConfig, createChatCompletionWithRetry } = require("./config");
 const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
 const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
 const { triggerBackgroundCompaction } = require("./compaction");
+const { maybeCompressMidTurnMessages } = require("./midTurnCompressor");
+const { formatTodoDetailsForTelegram } = require("../tools/todo");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
 
@@ -130,6 +132,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       showThinking: SHOW_THINKING_ON,
       showSteps: SHOW_STEPS_ON,
       steps,
+      todoSummary: formatTodoDetailsForTelegram(sessionId),
       ...payloadOpts
     });
     return sendRichDraft(chatId, turnDraftId, md, msg.message_thread_id, {
@@ -159,20 +162,21 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         return;
       }
 
-      // Early Warning 10 langkah sebelum batas maraton
+      // Early Warning 10 langkah sebelum batas maraton (disisipkan sebagai catatan user/budget ala Hermes, bukan system di tengah percakapan)
       if (round === MAX_TOOL_ROUNDS - 10) {
         currentMessages.push({
-          role: "system",
-          content: `[PERINGATAN MARATON: Kamu sudah menggunakan ${round} dari batas ${MAX_TOOL_ROUNDS} langkah. Segera simpan progres pekerjaanmu ke .memory/project_context.md, selesaikan langkah akhir, dan berikan laporan lengkap ke user.]`
+          role: "user",
+          content: `<memory-context>[PERINGATAN MARATON: Kamu sudah menggunakan ${round} dari batas ${MAX_TOOL_ROUNDS} langkah. Segera simpan progres pekerjaanmu ke .memory/project_context.md, selesaikan langkah akhir, dan berikan laporan lengkap ke user.]</memory-context>`
         });
       }
 
       let isStreamSuccess = false;
       let assistantContent = "";
       let assistantReasoning = "";
+      let assistantReasoningDetails = null;
       let toolCalls = [];
 
-      // 1. Streaming real-time ke sendRichMessageDraft (chat pribadi) + pengumpul token (grup)
+      // 1. Streaming real-time via Hermes Wire Transport -> sendRichMessageDraft (chat pribadi) + pengumpul token (grup)
       currentStreamAbort = new AbortController();
       try {
         const stream = await client.chat.completions.create(
@@ -180,10 +184,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             model,
             messages: currentMessages,
             tools: getAllToolDefinitions(),
-            tool_choice: "auto",
             stream: true
           },
-          { signal: currentStreamAbort.signal }
+          { signal: currentStreamAbort.signal, sessionId }
         );
 
         let lastDraftTime = 0;
@@ -205,6 +208,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
           if (rDelta) assistantReasoning += rDelta;
           if (cDelta) assistantContent += cDelta;
+          if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
+            assistantReasoningDetails = [...(assistantReasoningDetails || []), ...delta.reasoning_details];
+          }
 
           if (isPrivate && (rDelta || cDelta)) {
             const now = Date.now();
@@ -222,13 +228,17 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
           if (delta.tool_calls) {
             for (const tc of delta.tool_calls) {
-              const idx = tc.index;
+              const idx = tc.index ?? 0;
               if (!toolCallAccumulator[idx]) {
                 toolCallAccumulator[idx] = { id: tc.id || "", type: "function", function: { name: "", arguments: "" } };
               }
               if (tc.id) toolCallAccumulator[idx].id = tc.id;
               if (tc.function?.name) toolCallAccumulator[idx].function.name += tc.function.name;
               if (tc.function?.arguments) toolCallAccumulator[idx].function.arguments += tc.function.arguments;
+              if (tc.extra_content) toolCallAccumulator[idx].extra_content = tc.extra_content;
+              if (tc.function?.thought_signature) {
+                toolCallAccumulator[idx].function.thought_signature = tc.function.thought_signature;
+              }
             }
           }
         }
@@ -280,14 +290,14 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
               model,
               messages: currentMessages,
               tools: getAllToolDefinitions(),
-              tool_choice: "auto",
               stream: false
             },
-            { maxAttempts: 3, baseDelayMs: 1500, label: "AI Fallback" }
+            { maxAttempts: 3, baseDelayMs: 1500, label: "AI Fallback", reqOpts: { sessionId } }
           );
           const choice = fallbackRes.choices[0];
           assistantContent = choice.message?.content || "";
           assistantReasoning = extractDeltaText(choice.message?.reasoning_content || choice.message?.reasoning);
+          assistantReasoningDetails = choice.message?.reasoning_details || null;
           toolCalls = choice.message?.tool_calls || [];
         } catch (fallbackErr) {
           console.error("[AI Fallback] Gagal total:", fallbackErr.message);
@@ -312,7 +322,14 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
       if (assistantContent.trim()) lastAssistantNote = assistantContent.trim();
 
-      const assistantMsg = { role: "assistant", content: assistantContent || null, tool_calls: toolCalls };
+      // Pertahankan reasoning_content & reasoning_details ala Hermes (`build_assistant_message`)
+      const assistantMsg = {
+        role: "assistant",
+        content: assistantContent || null,
+        tool_calls: toolCalls,
+        ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+        ...(assistantReasoningDetails ? { reasoning_details: assistantReasoningDetails } : {})
+      };
       currentMessages.push(assistantMsg);
 
       const toolCtx = {
@@ -421,9 +438,16 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       }
 
       pruneToolOutputsSlidingWindow(currentMessages, 8);
+      await maybeCompressMidTurnMessages(currentMessages, {
+        client,
+        model,
+        sessionId
+      });
     }
 
     stopTyping(typing);
+    // Segarkan frozen snapshot di akhir giliran agar pembaruan memori yang ditulis selama giliran ini siap untuk giliran berikutnya
+    invalidateMemorySnapshot(sessionId);
 
     // 3. Siapkan jawaban final (TANPA merusak GFM **bold** atau ### heading agar sendRichMessage merendernya sempurna!)
     let answer = cleanFileTags(rawAnswer).trim();

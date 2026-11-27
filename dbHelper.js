@@ -248,16 +248,20 @@ async function newTopic(chatId) {
   return { purge: Promise.resolve() };
 }
 
-// === PENGATURAN BOT DINAMIS (MODEL, BASE_URL, API_KEY, FALLBACK_MODELS) ===
+// === PENGATURAN BOT DINAMIS (MODEL, BASE_URL, API_KEY, FALLBACK_MODELS, API_MODE, REASONING_EFFORT) ===
 async function getBotConfig() {
-  const res = await query("SELECT model, base_url, api_key, fallback_models, updated_at FROM bot_config WHERE id = 1");
+  const res = await query(
+    "SELECT model, base_url, api_key, fallback_models, api_mode, reasoning_effort, updated_at FROM bot_config WHERE id = 1"
+  );
   const row = res.rows[0];
-  if (row && (row.model || row.base_url || row.api_key || row.fallback_models)) {
+  if (row && (row.model || row.base_url || row.api_key || row.fallback_models || row.api_mode || row.reasoning_effort)) {
     return {
       model: row.model || null,
       baseUrl: row.base_url || null,
       apiKey: row.api_key || null,
       fallbackModels: row.fallback_models != null ? row.fallback_models : null,
+      apiMode: row.api_mode || null,
+      reasoningEffort: row.reasoning_effort || null,
       updated_at: row.updated_at != null ? Number(row.updated_at) : null
     };
   }
@@ -275,16 +279,19 @@ async function saveBotConfig(config) {
     baseUrl: config.baseUrl || null,
     apiKey: config.apiKey || null,
     fallbackModels: fbStr,
+    apiMode: config.apiMode || null,
+    reasoningEffort: config.reasoningEffort || null,
     updated_at: Date.now()
   };
   await query(
-    `INSERT INTO bot_config (id, model, base_url, api_key, fallback_models, updated_at)
-     VALUES (1, $1, $2, $3, $4, $5)
+    `INSERT INTO bot_config (id, model, base_url, api_key, fallback_models, api_mode, reasoning_effort, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT (id) DO UPDATE
        SET model = EXCLUDED.model, base_url = EXCLUDED.base_url,
            api_key = EXCLUDED.api_key, fallback_models = EXCLUDED.fallback_models,
+           api_mode = EXCLUDED.api_mode, reasoning_effort = EXCLUDED.reasoning_effort,
            updated_at = EXCLUDED.updated_at`,
-    [doc.model, doc.baseUrl, doc.apiKey, doc.fallbackModels, doc.updated_at]
+    [doc.model, doc.baseUrl, doc.apiKey, doc.fallbackModels, doc.apiMode, doc.reasoningEffort, doc.updated_at]
   );
   return doc;
 }

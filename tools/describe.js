@@ -53,6 +53,26 @@ function describeToolCall(name, args = {}) {
       const count = Array.isArray(args.edits) ? ` (${args.edits.length} blok)` : "";
       return `mengedit bagian ${oneLine(path.basename(args.path || ""), 40)}${count}`;
     }
+    case "apply_patch": {
+      const patchTxt = String(args.patch || "");
+      const headers = patchTxt.match(/^\*\*\*\s*(?:Update|Add|Delete|Move)\s+File:\s*(.+)$/gm) || [];
+      const firstFile = headers[0]
+        ? path.basename(headers[0].replace(/^\*\*\*\s*(?:Update|Add|Delete|Move)\s+File:\s*/, "").split("->")[0].trim())
+        : "kode";
+      const extra = headers.length > 1 ? ` (+${headers.length - 1} file lain)` : "";
+      return `menerapkan patch V4A pada ${oneLine(firstFile, 35)}${extra}`;
+    }
+    case "todo_list": {
+      if (args.clear) return "membersihkan daftar tugas";
+      if (!Array.isArray(args.todos)) return "membaca daftar rencana tugas";
+      return `memperbarui rencana tugas (${args.todos.length} item)`;
+    }
+    case "memory": {
+      if (Array.isArray(args.operations)) return `memperbarui memori sesi (${args.operations.length} operasi)`;
+      const act = oneLine(args.action || "read", 12);
+      const tgt = oneLine(args.target || "notes", 12);
+      return `mengelola memori sesi (${act} -> ${tgt})`;
+    }
     case "workspace_undo":
       return args.action === "list"
         ? "melihat riwayat snapshot undo"

@@ -95,6 +95,62 @@ function findRecentImage(userWs) {
   return newestImage;
 }
 
+const PHOTO_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+const VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv"]);
+const AUDIO_EXTS = new Set([".mp3", ".m4a", ".ogg", ".oga", ".opus", ".wav", ".flac"]);
+
+/**
+ * Mendukung direktif `MEDIA:/workspace/...` + `[[audio_as_voice]]` / `[[as_document]]`
+ * persis seperti `gateway/run.py` & `plugins/platforms/telegram/` pada Hermes Agent.
+ */
+async function sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts, turnMediaSent) {
+  if (!rawAnswer || !/MEDIA:/i.test(rawAnswer)) return;
+  const bot = ctx.bot;
+  const asVoice = /\[\[audio_as_voice\]\]/i.test(rawAnswer);
+  const forceDoc = /\[\[as_document\]\]/i.test(rawAnswer);
+  const seen = new Set();
+
+  const mediaRe = /^[ \t]*MEDIA:\s*((?:\/workspace\/|\.\/|[A-Za-z0-9_.-]+\/)[^\s\n`"'<>]+)[ \t]*$/gim;
+  for (const match of rawAnswer.matchAll(mediaRe)) {
+    const rawPath = match[1].trim();
+    const targetPath = resolveToHost(rawPath, sessionId);
+    if (!targetPath || seen.has(targetPath)) continue;
+    seen.add(targetPath);
+
+    try {
+      if (!fs.existsSync(targetPath) || !fs.statSync(targetPath).isFile()) continue;
+      const ext = path.extname(targetPath).toLowerCase();
+      const fileName = path.basename(targetPath);
+
+      if (!forceDoc && PHOTO_EXTS.has(ext)) {
+        await bot.sendPhoto(chatId, targetPath, { caption: `🖼️ ${fileName}`, ...sendOpts });
+        turnMediaSent.photos++;
+      } else if (!forceDoc && VIDEO_EXTS.has(ext)) {
+        await bot.sendVideo(chatId, targetPath, {
+          caption: `🎬 ${fileName}`,
+          supports_streaming: true,
+          ...sendOpts
+        });
+        turnMediaSent.files++;
+      } else if (!forceDoc && AUDIO_EXTS.has(ext)) {
+        if (asVoice && typeof bot.sendVoice === "function") {
+          await bot.sendVoice(chatId, targetPath, { ...sendOpts });
+        } else if (typeof bot.sendAudio === "function") {
+          await bot.sendAudio(chatId, targetPath, { caption: `🔊 ${fileName}`, ...sendOpts });
+        } else {
+          await bot.sendDocument(chatId, targetPath, { caption: `🔊 ${fileName}`, ...sendOpts });
+        }
+        turnMediaSent.files++;
+      } else {
+        await bot.sendDocument(chatId, targetPath, { caption: `📦 ${fileName}`, ...sendOpts });
+        turnMediaSent.files++;
+      }
+    } catch (err) {
+      console.error(`[Hermes MEDIA Error] Gagal kirim ${targetPath}:`, err.message);
+    }
+  }
+}
+
 async function handleGeneratedFiles(chatId, msg, rawAnswer, userPrompt, turnMediaSent = { photos: 0, files: 0 }) {
   const bot = ctx.bot;
   try {
@@ -103,10 +159,11 @@ async function handleGeneratedFiles(chatId, msg, rawAnswer, userPrompt, turnMedi
     const sessionId = getSessionId(msg);
     const userWs = getChatWorkspace(sessionId);
 
-    // 1. Tag kiriman file fisik dari workspace
+    // 1. Tag kiriman file fisik dari workspace (mendukung format Nroz `<<<SEND*>>>` maupun format Hermes `MEDIA:/workspace/...`)
     await sendTaggedFiles("file", /<<<SENDFILE:\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
     await sendTaggedFiles("photo", /<<<(?:SENDPHOTO|SENDIMAGE):\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
     await sendTaggedFiles("video", /<<<SENDVIDEO:\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
+    await sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
 
     // 2. Fallback: user minta gambar tapi belum ada foto yang terkirim di giliran ini
     if (turnMediaSent.photos === 0) {
@@ -155,4 +212,4 @@ async function handleGeneratedFiles(chatId, msg, rawAnswer, userPrompt, turnMedi
   }
 }
 
-module.exports = { resolveToHost, handleGeneratedFiles };
+module.exports = { resolveToHost, sendHermesMediaDirectives, handleGeneratedFiles };

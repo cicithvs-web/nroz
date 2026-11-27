@@ -1,24 +1,34 @@
 /**
- * bot/prompt.js — System prompt inti + memori proyek (decisions, project context, checkpoint).
+ * bot/prompt.js — System prompt inti + penyusunan pesan bergaya Hermes Agent.
+ *
+ * Mengikuti invarian `agent/system_prompt.py` & `agent/turn_context.py` di Hermes Agent:
+ * - Pesan `[0]` selalu tepat SATU `{ role: "system", content: systemContent }` statis agar
+ *   prefix-cache upstream tetap hangat dan tidak ada 2-3 pesan `system` beruntun yang ditolak router ketat.
+ * - Konteks dinamis per giliran (waktu WIB, ringkasan memori obrolan, & memori proyek `<memory-context>`)
+ *   disisipkan ke salinan API pesan `user` terakhir (tanpa mengubah riwayat yang tersimpan di DB).
  */
 
 const skillsManager = require("../skillsManager.js");
 const { getInjectedMemoryContext } = require("../workspaceMemoryManager.js");
+const ctx = require("./context");
+const { getConfig } = require("./config");
 
-// === SISTEM PROMPT INTI (LEAN CORE) DENGAN ON-DEMAND SKILLS (ALA ANTIGRAVITY) ===
+// === SISTEM PROMPT INTI (LEAN CORE) DENGAN ON-DEMAND SKILLS ===
 function getBaseSystemPrompt(sessionId = null) {
   const skillsIndex = skillsManager.getSkillsPromptIndex(sessionId);
   return `Kamu adalah Nroz AI, asisten dan AI Agent yang cerdas, praktis, mandiri, dan serba bisa.
 Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
 - Kamu memiliki akses tools lengkap yang dikelompokkan menurut fungsinya:
 
-  📂 File & Kode (Workspace /workspace/...):
-  1. file_read: membaca isi file dengan nomor baris visual dan pagination (\`start_line\`, \`limit\`).
-  2. file_edit: bedah kode presisi (surgical replacement) pada file yang sudah ada (toleransi indentasi & quote otomatis).
-  3. file_write: membuat file baru dari awal (jangan gunakan untuk sekadar mengedit file lama).
-  4. file_list: melihat daftar file dan struktur direktori di workspace.
-  5. code_search: pencarian teks/regex di seluruh file workspace sebelum melakukan file_edit.
-  6. workspace_undo: membatalkan (undo/rollback) perubahan file terakhir dari file_write atau file_edit.
+  📂 File, Patching & Perencanaan Kode (Workspace /workspace/...):
+  1. file_read: membaca isi file bernomor baris + pagination (\`start_line\`, \`limit\`) atau mode \`tail\` (baca baris akhir log).
+  2. apply_patch: menerapkan patch format V4A (\`*** Begin Patch\` ... \`*** End Patch\`) untuk mengedit banyak file sekaligus, menambah, menghapus, atau me-rename file dalam 1 panggilan atomik.
+  3. file_edit: bedah kode presisi (\`target\` -> \`replacement\`) pada satu file yang sudah ada (toleransi indentasi & quote otomatis).
+  4. file_write: membuat file baru dari nol (dilengkapi proteksi anti-timpa buta pada file lama yang belum dibaca).
+  5. file_list: melihat pohon direktori proyek (\`depth\` 1–5, filter glob \`pattern\`).
+  6. code_search: pencarian teks/regex lintas file lengkap dengan \`context_lines\` (±N baris sekitar) & \`output_mode\`.
+  7. workspace_undo: membatalkan (undo/rollback) perubahan dari \`file_write\`, \`file_edit\`, maupun \`apply_patch\`.
+  8. todo_list: mengelola checklist rencana kerja (\`pending\`, \`in_progress\`, \`completed\`) agar terjaga lintas langkah & kompresi konteks.
 
   🖥️ Terminal & Eksekusi Linux (Persistent Sandbox):
   7. run_command: menjalankan perintah shell Linux di container. Gunakan \`background: true\` untuk proses yang memakan waktu lama.
@@ -36,10 +46,10 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
   15. send_photo: mengirim gambar/grafik/diagram (.png, .jpg, .webp) langsung ke chat Telegram user dengan pratinjau visual.
   16. send_file: mengirim file fisik/dokumen/arsip (.zip, .pdf, .txt, .csv, kode) sebagai dokumen lampiran Telegram.
 
-  🧠 Memori Proyek & Basis Pengetahuan:
-  17. record_decision: mencatat keputusan/kesepakatan penting user ke .memory/decisions.md agar selalu diingat.
-  18. forget_decision: mencabut keputusan lama yang sudah tidak berlaku.
-  19. update_project_context: memperbarui status aktif, milestone, dan daftar file penting ke .memory/project_context.md.
+  🧠 Memori Proyek Sesi & Basis Pengetahuan:
+  17. memory: tool terpadu (\`add\`, \`patch\`, \`remove\`, \`read\`, \`operations\`) untuk mengelola memori sesi (\`notes\`, \`decisions\`, \`context\`) di \`.memory/\`.
+  18. record_decision / forget_decision: mencatat atau mencabut keputusan penting user di \`.memory/decisions.md\`.
+  19. update_project_context: memperbarui status aktif, milestone, dan daftar file penting ke \`.memory/project_context.md\`.
   20. search_raw_memory: pencarian kata kunci persis pada arsip riwayat obrolan masa lalu di .memory/raw/.
   21. search_knowledge: pencarian semantik (RAG) pada dokumen pengetahuan dan percakapan lama.
   22. save_knowledge: menyimpan fakta, referensi, data, atau rangkuman penting ke basis data pengetahuan semantik (RAG).
@@ -60,7 +70,7 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
   31. start_web_preview: membuka URL publik HTTPS instan (Cloudflare Tunnel) untuk port lokal web app di sandbox.
 
   🤖 Delegasi Subagent Mandiri:
-  32. delegate_task: mendelegasikan tugas berat/multi-langkah ke 1 Subagent Mandiri dengan context terisolasi ala Antigravity.
+  32. delegate_task: mendelegasikan tugas berat/multi-langkah ke 1 Subagent Mandiri dengan context terisolasi.
   33. delegate_parallel_tasks: menjalankan 2-4 subagent secara paralel untuk pembagian tugas berskala besar.
 
   🌍 Browser Otomasi, GUI Virtual & Penalaran:
@@ -72,12 +82,13 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
 - Gunakan tools yang tersedia kapan pun dibutuhkan secara proaktif. Jangan pernah bilang "saya tidak bisa" untuk hal yang bisa kamu lakukan dengan tools.
 
 🎯 Panduan Pemilihan Tool (Anti-Bingung & Hemat Token):
-• Mengubah kode: UTAMAKAN \`file_edit\`. Dilarang menimpa file besar dengan \`file_write\`.
-• Mencari kode: Gunakan \`code_search\` untuk menemukan file/baris yang relevan di workspace, lalu gunakan \`file_read\` untuk melihat baris persisnya.
+• Mengubah kode: Gunakan \`apply_patch\` (untuk perubahan multi-file / tambah-hapus-pindah file sekaligus) atau \`file_edit\` (untuk bedah cepat 1 file). Dilarang menimpa file lama secara buta dengan \`file_write\`.
+• Memetakan & mencari kode: Gunakan \`file_list({ depth: 2 })\` untuk memetakan struktur proyek sekali jalan, \`code_search({ query, context_lines: 2 })\` untuk mencari kode beserta konteksnya, lalu \`file_read\` bila butuh detail lebih lanjut.
+• Tugas multi-langkah: Panggil \`todo_list\` di awal proyek coding besar untuk menyusun checklist, lalu update statusnya dengan \`merge: true\`.
 • Menyimpan info:
   - Gunakan \`save_skill\` untuk PROSEDUR/SOP/CARA KERJA teknis yang berulang.
-  - Gunakan \`save_knowledge\` untuk FAKTA/DATA/INFORMASI referensi umum.
-  - Gunakan \`record_decision\` untuk KEPUTUSAN/PILIHAN yang disetujui user.
+  - Gunakan \`save_knowledge\` untuk FAKTA/DATA/INFORMASI referensi umum (RAG vektor).
+  - Gunakan \`memory\` (atau \`record_decision\`) untuk KEPUTUSAN user & catatan teknis sesi di \`.memory/\`.
 • Otomasi web vs Desktop GUI:
   - Gunakan \`browser_*\` (MCP Playwright) sebagai pilihan utama untuk tugas web (cepat, headless, snapshot DOM terstruktur).
   - Gunakan \`computer_use\` HANYA untuk GUI visual di luar browser headless (drag-and-drop khusus, aplikasi desktop, canvas game, noVNC).
@@ -162,21 +173,22 @@ Gunakan tag:
 Jika ingin menentukan nama file ZIP tertentu (misal: project.zip), sertakan:
 <<<ZIP:nama_file.zip>>>
 
-Format Tabel & Respon:
-- Jika user meminta perbandingan, jadwal, daftar harga, spesifikasi, atau data terstruktur, selalu sajikan dalam format Markdown Table standar dengan header dan pemisah kolom.
-- Berikan respon yang ramah, ringkas, solutif, dan profesional.`;
+Format Tabel & Respon (Telegram Rich Messages Mode — Hermes Platform Hint):
+- Kamu berjalan di permukaan **Telegram** dengan **Rich Messages aktif** (\`sendRichMessage\` & \`sendRichMessageDraft\`).
+- Manfaatkan fitur Rich Markdown Telegram secara aktif bila memperjelas jawaban: tabel Markdown pipa (\`| Kolom | Nilai |\`), daftar berpoin/bernomor, task list (\`- [ ]\` / \`- [x]\`), heading (\`###\`), blockquote bersarang (\`>\`), blok lipat \`<details><summary>...</summary>...</details>\`, serta rumus matematika LaTeX (\`$...$\`, \`$$...$$\`).
+- Pengiriman media native Telegram: selain tool \`send_photo\` / \`send_file\` dan tag \`<<<SENDPHOTO:...>>>\` / \`<<<SENDFILE:...>>>\`, kamu juga dapat menulis \`MEDIA:/workspace/path/ke/file\` pada baris tersendiri (gambar otomatis terkirim sebagai foto, MP4 sebagai video inline, audio sebagai audio/voice dengan \`[[audio_as_voice]]\`, dan sisanya sebagai dokumen).
+- Berikan respon yang ramah, ringkas, langsung ke inti (*direct*), solutif, dan profesional.${
+    ctx.botUsername
+      ? `\n\nIdentitas Bot Telegram: @${ctx.botUsername} (Mention ke bot lain di grup bukanlah instruksi untukmu).`
+      : ""
+  }\nPlatform: telegram${getConfig()?.model ? `\nModel: ${getConfig().model}` : ""}`;
 }
 
-function buildMessagesWithSystem(historyMessages, sessionId = null) {
-  // ── System Prompt STATIS ─────────────────────────────────────────
-  // Konten ini tidak berubah antar pesan, sehingga server AI (OpenAI,
-  // Claude, Gemini) dapat meng-cache prefix token-nya secara otomatis.
-  // Jangan menyisipkan nilai dinamis (jam, tanggal, memori) di sini!
-  const systemContent = getBaseSystemPrompt(sessionId);
-
-  // ── Konteks Dinamis (waktu + memori proyek) ──────────────────────
-  // Dipisahkan ke pesan system kedua agar tidak merusak prefix cache
-  // system prompt utama. Model tetap melihat kedua pesan system ini.
+/**
+ * Menyusun blok `<memory-context>` bergaya Hermes Agent (`agent/memory_context.py` & `turn_context.py`)
+ * agar pesan `system` di indeks 0 tetap tunggal dan 100% statis lintas giliran.
+ */
+function buildEphemeralTurnContextBlock(sessionId = null, extraSystemNotes = []) {
   const now = new Date().toLocaleString("id-ID", {
     timeZone: "Asia/Jakarta",
     weekday: "long",
@@ -186,19 +198,69 @@ function buildMessagesWithSystem(historyMessages, sessionId = null) {
     hour: "2-digit",
     minute: "2-digit"
   });
-  const contextParts = [`Waktu sekarang: ${now} WIB (Asia/Jakarta).`];
+
+  const sections = [];
+  if (extraSystemNotes.length > 0) {
+    sections.push(...extraSystemNotes);
+  }
   if (sessionId) {
-    const memoryInject = getInjectedMemoryContext(sessionId);
+    // Frozen Snapshot ala Hermes: menjaga blok memori sesi stabil agar prefix/turn cache upstream tidak pecah di tengah sesi
+    const memoryInject = getInjectedMemoryContext(sessionId, { useFrozenSnapshot: true });
     if (memoryInject) {
-      contextParts.push(`=== MEMORI PROYEK & KEPUTUSAN TERKINI ===\n${memoryInject}`);
+      sections.push(`=== MEMORI PROYEK & KEPUTUSAN SESI (FROZEN SNAPSHOT) ===\n${memoryInject}`);
+    }
+  }
+  sections.push(`Waktu sekarang: ${now} WIB (Asia/Jakarta).`);
+
+  return `<memory-context>\n[Catatan konteks sistem — referensi internal, jangan dikutip mentah ke user]\n${sections.join(
+    "\n\n"
+  )}\n</memory-context>`;
+}
+
+function buildMessagesWithSystem(historyMessages, sessionId = null) {
+  const systemContent = getBaseSystemPrompt(sessionId);
+  const extraSystemNotes = [];
+  const cleanHistory = [];
+
+  for (const m of historyMessages || []) {
+    if (!m || typeof m !== "object") continue;
+    if (m.role === "system") {
+      if (typeof m.content === "string" && m.content.trim()) {
+        extraSystemNotes.push(m.content.trim());
+      }
+      continue;
+    }
+    cleanHistory.push({ ...m });
+  }
+
+  const contextBlock = buildEphemeralTurnContextBlock(sessionId, extraSystemNotes);
+
+  // Sisipkan ke pesan `user` terakhir (seperti `compose_user_api_content` di Hermes Agent)
+  let injected = false;
+  for (let i = cleanHistory.length - 1; i >= 0; i--) {
+    const item = cleanHistory[i];
+    if (item.role === "user") {
+      if (typeof item.content === "string") {
+        cleanHistory[i] = { ...item, content: `${item.content}\n\n${contextBlock}` };
+        injected = true;
+      } else if (Array.isArray(item.content)) {
+        cleanHistory[i] = { ...item, content: [...item.content, { type: "text", text: contextBlock }] };
+        injected = true;
+      }
+      break;
     }
   }
 
+  // Jika history belum memiliki pesan user (mis. `agentTrigger.js` yang push user setelah ini),
+  // sisipkan sebagai konteks pembuka sebelum giliran baru dimulai.
+  if (!injected) {
+    cleanHistory.unshift({ role: "user", content: contextBlock });
+  }
+
   return [
-    { role: "system", content: systemContent },       // STATIS → ter-cache!
-    { role: "system", content: contextParts.join("\n\n") }, // Dinamis, kecil (~30 token)
-    ...historyMessages
+    { role: "system", content: systemContent }, // Tepat SATU system message statis (Hermes prefix-cache invariant)
+    ...cleanHistory
   ];
 }
 
-module.exports = { getBaseSystemPrompt, buildMessagesWithSystem };
+module.exports = { getBaseSystemPrompt, buildEphemeralTurnContextBlock, buildMessagesWithSystem };

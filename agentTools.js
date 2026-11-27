@@ -38,6 +38,7 @@ const knowledge = require("./tools/knowledge");
 const ask = require("./tools/ask");
 const videoRef = require("./tools/videoRef");
 const computer = require("./tools/computer");
+const todo = require("./tools/todo");
 
 /**
  * Tool: delegate_task
@@ -120,9 +121,11 @@ const TOOL_HANDLERS = {
   file_read: files.toolFileRead,
   file_write: files.toolFileWrite,
   file_edit: files.toolFileEdit,
+  apply_patch: files.toolApplyPatch,
   file_list: files.toolFileList,
   code_search: files.toolCodeSearch,
   workspace_undo: files.toolWorkspaceUndo,
+  todo_list: todo.toolTodoList,
   http_request: web.toolHttpRequest,
   start_web_preview: media.toolStartWebPreview,
   create_reminder: scheduling.toolCreateReminder,
@@ -135,6 +138,7 @@ const TOOL_HANDLERS = {
   analyze_video_reference: videoRef.toolAnalyzeVideoReference,
   media_download: media.toolMediaDownload,
   render_remotion_video: media.toolRenderRemotionVideo,
+  memory: memory.toolMemory,
   record_decision: memory.toolRecordDecision,
   forget_decision: memory.toolForgetDecision,
   update_project_context: memory.toolUpdateProjectContext,
