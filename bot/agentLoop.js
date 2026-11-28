@@ -14,6 +14,7 @@ const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTypin
 const { handleGeneratedFiles } = require("./fileDelivery");
 const { triggerBackgroundCompaction } = require("./compaction");
 const { maybeCompressMidTurnMessages } = require("./midTurnCompressor");
+const { createDoomLoopTracker } = require("../lib/doomLoopGuard");
 const { formatTodoDetailsForTelegram } = require("../tools/todo");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
@@ -99,10 +100,20 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
   let finalReasoning = "";
   const turnMediaSent = { photos: 0, files: 0 };
 
-  // Loop tool-calling maraton (default 100 iterasi ala Kiro/Qoder CLI)
-  const MAX_TOOL_ROUNDS = Number(process.env.MAX_TOOL_ROUNDS) || 100;
+  // Mode Unlimited Produktif (default MAX_TOOL_ROUNDS=0 -> Infinity, dilindungi Smart Doom-Loop Guard!)
+  // Jika user sengaja mengisi angka > 0 di .env, angka tersebut tetap dihormati sebagai batas atas.
+  const rawMaxRounds =
+    process.env.MAX_TOOL_ROUNDS !== undefined && process.env.MAX_TOOL_ROUNDS !== ""
+      ? Number(process.env.MAX_TOOL_ROUNDS)
+      : 0;
+  const MAX_TOOL_ROUNDS = Number.isFinite(rawMaxRounds) && rawMaxRounds > 0 ? rawMaxRounds : Infinity;
+  const doomGuard = createDoomLoopTracker({
+    warnThreshold: Number(process.env.DOOM_LOOP_WARN) || 3,
+    abortThreshold: Number(process.env.DOOM_LOOP_ABORT) || 6
+  });
   const currentMessages = [...messages];
   let finalAnswerReceived = false;
+  let doomLoopReason = null;
 
   // Satu turnDraftId konsisten sepanjang giliran agar transisi <tg-thinking> -> tool -> jawaban mulus!
   const turnDraftId = Math.floor(Math.random() * 2000000000) + 1;
@@ -166,8 +177,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         return;
       }
 
-      // Early Warning 10 langkah sebelum batas maraton (disisipkan sebagai catatan user/budget ala Hermes, bukan system di tengah percakapan)
-      if (round === MAX_TOOL_ROUNDS - 10) {
+      // Early Warning 10 langkah sebelum batas maraton (hanya jika user memasang batas angka eksplisit MAX_TOOL_ROUNDS > 0)
+      if (Number.isFinite(MAX_TOOL_ROUNDS) && MAX_TOOL_ROUNDS > 15 && round === MAX_TOOL_ROUNDS - 10) {
         currentMessages.push({
           role: "user",
           content: `<memory-context>[PERINGATAN MARATON: Kamu sudah menggunakan ${round} dari batas ${MAX_TOOL_ROUNDS} langkah. Segera simpan progres pekerjaanmu ke .memory/project_context.md, selesaikan langkah akhir, dan berikan laporan lengkap ke user.]</memory-context>`
@@ -360,6 +371,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       const canRunParallel =
         toolCalls.length > 1 && toolCalls.every((tc) => PARALLEL_SAFE_TOOLS.has(tc.function?.name));
 
+      const roundExecuted = [];
+
       if (canRunParallel) {
         const prepared = toolCalls.map((toolCall) => {
           const fnName = toolCall.function?.name;
@@ -396,6 +409,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           const ok = !isFailedResult(result);
           const ringkas = firstResultLine(result);
           steps.push({ n: item.stepNo, desc: item.langkah.slice(0, 140), ok, result: ringkas });
+          roundExecuted.push({ name: item.fnName, args: item.fnArgs, result, ok });
           currentMessages.push({ role: "tool", tool_call_id: item.toolCall.id, content: result });
         }
 
@@ -431,6 +445,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           const ok = !isFailedResult(result);
           const ringkas = firstResultLine(result);
           steps.push({ n: stepIndex, desc: langkah.slice(0, 140), ok, result: ringkas });
+          roundExecuted.push({ name: fnName, args: fnArgs, result, ok });
 
           if (isPrivate) {
             const prefix = ok ? "✅ Selesai: " : "⚠️ Gagal: ";
@@ -440,6 +455,17 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
           currentMessages.push({ role: "tool", tool_call_id: toolCall.id, content: result });
         }
+      }
+
+      // Smart Anti-Doom-Loop Check: tegur pada 3x pengulangan identik, rem darurat pada 6x pengulangan identik
+      const loopCheck = doomGuard.recordRound(roundExecuted);
+      if (loopCheck.status === "warn" && loopCheck.warningMessage) {
+        console.warn(`[Doom-Loop Guard] Sesi ${sessionId}: peringatan streak identik (${loopCheck.streak}x).`);
+        currentMessages.push({ role: "user", content: loopCheck.warningMessage });
+      } else if (loopCheck.status === "abort") {
+        console.warn(`[Doom-Loop Guard] Sesi ${sessionId}: menghentikan paksa loop macet (${loopCheck.reason})`);
+        doomLoopReason = loopCheck.reason;
+        break;
       }
 
       pruneToolOutputsSlidingWindow(currentMessages, 8);
@@ -462,6 +488,15 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     if (finalAnswerReceived) {
       clearTurnCheckpoint(sessionId);
       if (!answer) answer = "(AI mengembalikan jawaban kosong)";
+    } else if (doomLoopReason) {
+      checkpoint("doom_loop");
+      if (!answer) {
+        answer =
+          `🛡️ **Smart Doom-Loop Guard Aktif (Hemat Kuota API)**\n\n` +
+          `${doomLoopReason}\n` +
+          `Pekerjaan dihentikan aman pada langkah ke-${stepIndex} dan seluruh progres sudah dicatat di workspace.\n\n` +
+          `Berikan arahan tambahan atau ketik **"lanjutkan"** untuk meneruskan dengan strategi berbeda.`;
+      }
     } else {
       console.warn(`[Tool Loop] Batas maraton ${MAX_TOOL_ROUNDS} ronde tool tercapai.`);
       checkpoint("limit");

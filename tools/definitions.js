@@ -961,7 +961,7 @@ const TOOL_DEFINITIONS = [
           },
           max_rounds: {
             type: "number",
-            description: "Batas maksimal langkah tool loop subagent (default: 12, maksimal: 50).",
+            description: "Batas maksimal langkah tool loop subagent (default: 50, maks: 300, atau 0 untuk unlimited dengan Doom-Loop Guard).",
           },
         },
         required: ["task"],
@@ -1020,7 +1020,7 @@ const TOOL_DEFINITIONS = [
                 },
                 max_rounds: {
                   type: "number",
-                  description: "Batas langkah subagent ini (default: 12, maks: 50).",
+                  description: "Batas langkah subagent ini (default: 50, maks: 300).",
                 },
               },
               required: ["role", "task"],

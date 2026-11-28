@@ -177,7 +177,7 @@ Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah m
 | | `OWNER_ID` | *(wajib)* | User ID Telegram pemilik bot |
 | | `TURN_QUEUE_MAX` | `5` | Maksimal antrean pesan per sesi saat AI sibuk |
 | | `MEDIA_BATCH_DEBOUNCE_MS` | `1200` | Jeda penggabungan album/multi-file kiriman user (ms) |
-| | `MAX_TOOL_ROUNDS` | `100` | Batas iterasi tool-calling maraton per giliran |
+| | `MAX_TOOL_ROUNDS` | `0` *(unlimited)* | Default tanpa batas langkah selama produktif (dilindungi *Smart Doom-Loop Guard*: tegur `3x`, rem `6x` identik) |
 | | `MID_TURN_COMPRESS_CHARS` | `90000` | Ambang karakter pemicu kompresi konteks tengah-giliran |
 | | `FILE_READ_MAX_CHARS` | `12000` | Kuota karakter maksimal sekali baca di `file_read` |
 | | `TELEGRAM_SEND_MAX_MB` | `48` | Batas MB upload langsung sebelum beralih ke link Tunnel |

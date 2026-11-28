@@ -19,6 +19,7 @@ const { execFileSync } = require("child_process");
 const { createHermesClient } = require("./lib/hermesClient");
 const { createChatCompletionWithRetry, getClient, getConfig } = require("./bot/config");
 const { resolveInWorkspace } = require("./lib/pathGuard");
+const { createDoomLoopTracker } = require("./lib/doomLoopGuard");
 
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "run_command",
@@ -302,7 +303,7 @@ async function runSubagent({
   useWorktree = false,
   worktreeRepo = "/workspace/work",
   sessionId = "default",
-  maxRounds = 12,
+  maxRounds = 50,
   client,
   model,
   onProgress,
@@ -359,12 +360,14 @@ async function runSubagent({
     ];
   }
 
-  const safeMaxRounds = Math.max(1, Math.min(Number(maxRounds) || 20, 50));
+  const parsedMax = Number(maxRounds);
+  const safeMaxRounds = parsedMax === 0 ? Infinity : Math.max(1, Math.min(parsedMax || 50, 300));
+  const subDoomGuard = createDoomLoopTracker({ warnThreshold: 3, abortThreshold: 6 });
   let finalReport = "";
   let roundsUsed = 0;
 
   console.log(
-    `[Subagent: ${cleanRole} (${agentId}${resumed ? ", RESUMED" : ""})] Memulai tugas untuk sesi ${sessionId} (model: ${activeModel}, maks ${safeMaxRounds} langkah)...`
+    `[Subagent: ${cleanRole} (${agentId}${resumed ? ", RESUMED" : ""})] Memulai tugas untuk sesi ${sessionId} (model: ${activeModel}, maks ${Number.isFinite(safeMaxRounds) ? safeMaxRounds : "unlimited"} langkah)...`
   );
 
   const subSessionScope = `${sessionId}__${agentId}`;
@@ -480,14 +483,41 @@ async function runSubagent({
       };
     };
 
+    const executedBatch = [];
     if (canRunParallel) {
       const toolMessages = await Promise.all(toolCalls.map((tc) => runSingleSubagentTool(tc)));
       currentMessages.push(...toolMessages);
+      for (let i = 0; i < toolCalls.length; i++) {
+        let a = {};
+        try { a = JSON.parse(toolCalls[i].function?.arguments || "{}"); } catch (_) {}
+        executedBatch.push({
+          name: toolCalls[i].function?.name,
+          args: a,
+          result: toolMessages[i].content,
+          ok: !String(toolMessages[i].content || "").trimStart().startsWith("❌")
+        });
+      }
     } else {
       for (const tc of toolCalls) {
         const msgObj = await runSingleSubagentTool(tc);
         currentMessages.push(msgObj);
+        let a = {};
+        try { a = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
+        executedBatch.push({
+          name: tc.function?.name,
+          args: a,
+          result: msgObj.content,
+          ok: !String(msgObj.content || "").trimStart().startsWith("❌")
+        });
       }
+    }
+
+    const subLoopCheck = subDoomGuard.recordRound(executedBatch);
+    if (subLoopCheck.status === "warn" && subLoopCheck.warningMessage) {
+      currentMessages.push({ role: "user", content: subLoopCheck.warningMessage });
+    } else if (subLoopCheck.status === "abort") {
+      console.warn(`[Subagent Doom-Loop Guard: ${cleanRole} (${agentId})] Dihentikan: ${subLoopCheck.reason}`);
+      break;
     }
 
     pruneToolOutputsSlidingWindow(currentMessages, 8);
@@ -584,7 +614,7 @@ async function runParallelSubagents({
         useWorktree: Boolean(item.use_worktree ?? useWorktree),
         worktreeRepo: item.worktree_repo || worktreeRepo,
         sessionId,
-        maxRounds: item.max_rounds || 12,
+        maxRounds: item.max_rounds ?? 50,
         client,
         model,
         onProgress:

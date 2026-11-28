@@ -78,7 +78,7 @@ async function toolDelegateTask({
       useWorktree: Boolean(use_worktree),
       worktreeRepo: worktree_repo || "/workspace/work",
       sessionId: sessionId || "default",
-      maxRounds: max_rounds || 12,
+      maxRounds: max_rounds ?? 50,
       client,
       model,
       onProgress: onSubagentProgress,

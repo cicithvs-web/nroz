@@ -13,6 +13,7 @@ const { htmlToCleanMarkdown, focusSectionsByGoal } = require("../tools/web");
 const { toolReactMessage, normalizeTelegramReactionEmoji } = require("../tools/telegramActions");
 const { scanSkillSecurity, buildCandidateSkillUrls } = require("../tools/skillsHub");
 const { toolSearchCatalog } = require("../tools/toolSearch");
+const { createDoomLoopTracker } = require("../lib/doomLoopGuard");
 const { executeTool, getAllToolDefinitions } = require("../agentTools");
 const { sessionWorkspacePath } = require("../lib/paths");
 
@@ -268,3 +269,29 @@ test("5. react_message Telegram normalisasi emoji, Skills Hub Security Guard, & 
   const searchRes = await toolSearchCatalog({ query: "pty stdin", sessionId: "s1" });
   assert.match(searchRes, /process_session/);
 });
+
+test("6. Smart Doom-Loop Guard: maraton produktif 200+ langkah bebas jalan, loop macet ditegur di 3x & direm di 6x", () => {
+  const guard = createDoomLoopTracker({ warnThreshold: 3, abortThreshold: 6 });
+
+  // Skenario 1: Sesi debug produktif 250 ronde (edit -> test -> edit -> test) TIDAK PERNAH di-warn atau di-abort!
+  for (let i = 1; i <= 125; i++) {
+    const rEdit = guard.recordRound([{ name: "apply_patch", args: { patch: `hunk_${i}` }, result: "OK", ok: true }]);
+    assert.equal(rEdit.status, "ok");
+    const rTest = guard.recordRound([{ name: "run_command", args: { command: "npm test" }, result: `Fail #${i}`, ok: false }]);
+    assert.equal(rTest.status, "ok");
+  }
+
+  // Skenario 2: AI macet mengulang panggilan & error yang 100% identik berturut-turut
+  const stuckCall = [{ name: "http_request", args: { method: "GET", url: "https://dead.example/api" }, result: "❌ 502 Bad Gateway", ok: false }];
+  assert.equal(guard.recordRound(stuckCall).status, "ok"); // 1x
+  assert.equal(guard.recordRound(stuckCall).status, "ok"); // 2x
+  const w = guard.recordRound(stuckCall); // 3x -> WARN!
+  assert.equal(w.status, "warn");
+  assert.match(w.warningMessage, /PERINGATAN ANTI-DOOM-LOOP/);
+  assert.equal(guard.recordRound(stuckCall).status, "ok"); // 4x
+  assert.equal(guard.recordRound(stuckCall).status, "ok"); // 5x
+  const ab = guard.recordRound(stuckCall); // 6x -> ABORT!
+  assert.equal(ab.status, "abort");
+  assert.equal(ab.streak, 6);
+});
+
