@@ -6,7 +6,7 @@ const fs = require("fs");
 const { execInSandboxAsync, startBackgroundInSandbox } = require("../sandboxManager.js");
 const { getRenderQueueStatus } = require("../remotionManager.js");
 const { startTerminalStream } = require("../bot/terminalStream.js");
-const { truncate, toSandboxPath, exitCodeOf, toHostPathPreview, tailFile } = require("./common");
+const { truncate, truncateWithSpill, toSandboxPath, exitCodeOf, toHostPathPreview, tailFile } = require("./common");
 
 /** Job run_command yang jalan di latar belakang: id -> { sessionId, logPath, exitPath, startedAt, command } */
 const backgroundJobs = new Map();
@@ -94,24 +94,28 @@ async function toolRunCommand({ command, cwd, sessionId, background, chatId, thr
   const timeoutMs = isInstallCmd ? 300_000 : 120_000;
 
   try {
-    const output = await execInSandboxAsync(sessionId || "default", sandboxCommand, {
+    const sid = sessionId || "default";
+    const output = await execInSandboxAsync(sid, sandboxCommand, {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       cwd: cwd || "/workspace",
       lowPriority
     });
-    return `${catatanPrioritas}${truncate(output || "(Perintah berhasil, tidak ada output)")}`;
+    return `${catatanPrioritas}${truncateWithSpill(output || "(Perintah berhasil, tidak ada output)", { sessionId: sid, label: "cmd" })}`;
   } catch (err) {
     if (err.killed) {
       return (
         `⏱️ Perintah dihentikan karena melebihi timeout ${Math.round(timeoutMs / 1000)} detik.\n` +
-        `Untuk pekerjaan yang lebih lama, jalankan lagi dengan {"background": true} lalu cek lewat check_command_output.`
+        `Untuk pekerjaan yang lebih lama, jalankan lagi dengan {"background": true} lalu cek lewat check_command_output, atau gunakan 'process_session' jika CLI menunggu input interaktif.`
       );
     }
     const stderr = err.stderr ? err.stderr.toString() : "";
     const stdout = err.stdout ? err.stdout.toString() : "";
     const combined = (stdout + "\n" + stderr).trim();
-    return truncate(`❌ Perintah gagal (exit code ${exitCodeOf(err)})\n${combined || err.message}`);
+    return truncateWithSpill(`❌ Perintah gagal (exit code ${exitCodeOf(err)})\n${combined || err.message}`, {
+      sessionId: sessionId || "default",
+      label: "cmd_err"
+    });
   }
 }
 

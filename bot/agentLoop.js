@@ -38,7 +38,11 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "search_raw_memory",
   "system_info",
   "read_skill",
-  "check_command_output"
+  "check_command_output",
+  "vision_analyze",
+  "extract_document",
+  "tool_search",
+  "react_message"
 ]);
 
 /**
@@ -183,7 +187,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           {
             model,
             messages: currentMessages,
-            tools: getAllToolDefinitions(),
+            tools: getAllToolDefinitions(sessionId),
             stream: true
           },
           { signal: currentStreamAbort.signal, sessionId }
@@ -289,7 +293,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             {
               model,
               messages: currentMessages,
-              tools: getAllToolDefinitions(),
+              tools: getAllToolDefinitions(sessionId),
               stream: false
             },
             { maxAttempts: 3, baseDelayMs: 1500, label: "AI Fallback", reqOpts: { sessionId } }
@@ -336,6 +340,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         sessionId,
         chatId,
         threadId: msg.message_thread_id,
+        messageId: msg.message_id,
         client,
         model,
         bot: ctx.bot,

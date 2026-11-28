@@ -29,6 +29,28 @@ function describeToolCall(name, args = {}) {
       return `mengecek output job ${oneLine(args.job_id, 20, "semua")}`;
     case "wait_command_output":
       return `menunggu job ${oneLine(args.job_id, 20, "?")} selesai`;
+    case "process_session": {
+      const act = oneLine(args.action || "poll", 12);
+      if (act === "start") return `membuka terminal interaktif PTY: \`${oneLine(maskSecret(args.command), 65)}\``;
+      if (act === "write" || act === "send_stdin") {
+        return `mengirim input ke ${oneLine(args.pty_id, 10, "PTY")}: "${oneLine(maskSecret(args.key || args.input), 35)}"`;
+      }
+      return `terminal PTY (${act}) ${oneLine(args.pty_id, 12, "")}`.trim();
+    }
+    case "execute_code_rpc":
+      return `menjalankan skrip Programmatic Tool Calling (${oneLine(args.language || "javascript", 12)})`;
+    case "vision_analyze":
+      return `memeriksa visual ${oneLine(path.basename(args.path || ""), 35)}${args.page ? ` (hal. ${args.page})` : ""}`;
+    case "extract_document":
+      return `mengekstrak dokumen ${oneLine(path.basename(args.path || ""), 40)}`;
+    case "tts_speak":
+      return `membuat pesan suara (${oneLine(args.voice || "id-female", 20)}): "${oneLine(args.text, 45)}"`;
+    case "react_message":
+      return `memberi reaksi ${oneLine(args.emoji || "👍", 8)} pada pesan`;
+    case "skills_hub":
+      return `Skills Hub (${oneLine(args.action || "search", 10)}): ${oneLine(args.source || args.query || args.name || "", 45)}`;
+    case "tool_search":
+      return `mencari katalog tool "${oneLine(args.query, 45, "semua")}"`;
     case "run_code": {
       const firstLine = oneLine(
         String(args.code || "")

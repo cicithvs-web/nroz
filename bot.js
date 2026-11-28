@@ -32,6 +32,7 @@ const { handleGenerationStopped } = require("./bot/terminalStream");
 const { activeTurnSessions } = require("./bot/agentLoop");
 const { startSandboxIdleReaper } = require("./sandboxManager.js");
 const { hasActiveBackgroundJobs } = require("./tools/shell.js");
+const { hasActivePtySessions } = require("./tools/processSession.js");
 const { listActivePreviews } = require("./webPreviewManager.js");
 
 // Error yang lolos dari handler async tidak boleh mematikan bot (Node >= 15 keluar
@@ -108,6 +109,7 @@ startSandboxIdleReaper({
       if (String(sid).replace(/[^a-zA-Z0-9_\-]/g, "_") === slug) return true;
     }
     if (hasActiveBackgroundJobs(slug)) return true;
+    if (hasActivePtySessions(slug)) return true;
     return listActivePreviews().some((p) => p.owner && String(p.owner).replace(/[^a-zA-Z0-9_\-]/g, "_") === slug);
   }
 });

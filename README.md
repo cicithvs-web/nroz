@@ -32,10 +32,19 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire 
    - Menyediakan komputer virtual persistent `1280x720` terisolasi per sesi langsung di dalam container sandbox user (`Xvfb` + `Fluxbox` + `Chromium` CDP `127.0.0.1:9222` + `x11vnc` + `noVNC`).
    - Ketik `/desktop` untuk membuka layar virtual live lewat browser HP/PC melalui HTTPS Cloudflare Tunnel, dan AI dapat mengoperasikan layar/browser secara visual menggunakan tool `computer_use`, `@playwright/mcp` (via jembatan TCP CDP dinamis), maupun `browser-cli` di terminal.
 
-5. **🐝 Subagent Delegation & Parallel Swarm (`subagentManager.js`)**:
-   - Tool `delegate_task` dan `delegate_parallel_tasks` memungkinkan AI memecah riset/coding besar ke 2–4 subagent spesialis yang bekerja serentak (*Map-Reduce*) dengan konteks terpisah agar konteks utama tetap hemat.
+5. **🐝 Resumable Subagent, Git Worktree Swarm, & Programmatic Tool Calling (`subagentManager.js`, `tools/codeRpc.js`, `tools/processSession.js`)**:
+   - **Resumable Subagents (`resume_id`) & Model Routing**: setiap subagent mengembalikan `agentId` (`sub_xxxxxx`) sehingga Lead Agent bisa meminta revisi lanjutan tanpa mengulang konteks dari nol, lengkap dengan akses `apply_patch`, `todo_list`, `process_session`, dan `vision_analyze`.
+   - **Isolated Git Worktree Swarm (`use_worktree: true`)**: otomatis membuat branch & worktree terisolasi di `/workspace/.worktrees/<agentId>` saat banyak subagent coder bekerja paralel agar bebas bentrok file!
+   - **Interactive PTY (`process_session`) & Spillover Log Guard**: terminal interaktif berbasis PTY asli yang otomatis mendeteksi prompt konfirmasi (`[y/N]`, password, OTP) dan menerima `send_stdin` / `Ctrl+C`, ditambah penyimpanan otomatis output panjang ke `/workspace/.bg/spill_*.log`.
+   - **Programmatic Tool Calling (`execute_code_rpc`)**: jalankan 1 skrip JS/Python yang memanggil puluhan tool Nroz secara paralel (`Promise.all`) lewat jembatan RPC lokal dan kembalikan hasilnya dalam 1 ronde LLM!
 
-6. **🎥 Remotion React Video Creator + Neural Voiceover (`remotionManager.js`, `ttsManager.js`)**:
+6. **👁️ Multimodal Vision QA, Smart Doc/Web Extractor, Voice Note TTS, & Skills Hub (`tools/visionDoc.js`, `tools/telegramActions.js`, `tools/skillsHub.js`, `tools/toolSearch.js`)**:
+   - **`vision_analyze` & `extract_document`**: inspeksi visual mandiri pada gambar/grafik/halaman PDF di `/workspace` sebelum dikirim ke user, serta ekstraksi teks + tabel Markdown bersih dari `.pdf`, `.docx`, `.xlsx`, `.pptx`, & `.csv`.
+   - **Smart Web Markdown (`read_url`)**: konversi HTML menjadi Markdown utuh (kode & tabel terjaga) dengan fokus `extract_goal` dan *auto-rescue* untuk halaman SPA/anti-bot.
+   - **Native `tts_speak` & `react_message`**: kirim balasan sebagai **Voice Note Telegram bulat** (`.ogg` Opus Edge Neural TTS) serta pasang reaksi emoji native (`🔥`, `👍`, `❤`, `🎉`, `👀`) langsung di pesan user.
+   - **Skills Hub (`skills_hub`) & `tool_search`**: cari dan pasang `SKILL.md` dari GitHub lengkap dengan pemindai keamanan anti-prompt-injection, serta penemuan katalog tool & *lazy loading* MCP (`MCP_LAZY_LOADING=on`).
+
+7. **🎥 Remotion React Video Creator + Neural Voiceover (`remotionManager.js`, `ttsManager.js`)**:
    - Render video MP4 animasi terprogram dari kode React/TypeScript di antrean latar belakang (hingga 15 menit, `REMOTION_MAX_RENDER_SECONDS`).
    - Integrasi **Microsoft Edge Neural TTS** (`id-ID-ArdiNeural`, `id-ID-GadisNeural`, dll.) untuk narasi tunggal (`tts_text`) maupun multi-suara/dialog (`tts_lines`).
    - Hasil ≤ `TELEGRAM_SEND_MAX_MB` (48 MB) dikirim langsung sebagai video Telegram; ukuran di atasnya otomatis dibagikan lewat link unduhan HTTPS Cloudflare Tunnel (`videoShareManager.js`) dengan dukungan HTTP Range.

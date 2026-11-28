@@ -1,25 +1,28 @@
 /**
- * agentTools.js — Pintu masuk tool-calling untuk Nroz Telegram AI Agent
+ * agentTools.js — Pintu masuk tool-calling untuk Nroz Telegram AI Agent (Hermes Superpowers Edition)
  *
  * Implementasi tiap tool ada di folder tools/:
- *   tools/definitions.js  skema tool (format OpenAI function-calling)
- *   tools/shell.js        run_command, check_command_output, wait_command_output, run_code (Docker sandbox)
- *   tools/web.js          web_search, read_url, http_request
- *   tools/files.js        file_read/write/edit/list, send_photo, send_file
- *   tools/media.js        media_download, render_remotion_video, start_web_preview
- *   tools/scheduling.js   create_reminder, create_watchdog, schedule_agent_task
- *   tools/memory.js       record_decision, forget_decision, update_project_context, search_raw_memory
- *   tools/skills.js       read_skill, save_skill
- *   tools/knowledge.js    search_knowledge (RAG semantik, bot/knowledge.js)
- *   tools/ask.js          ask_user (bertanya ke user dengan tombol, menunggu jawaban)
- *   tools/videoRef.js     analyze_video_reference (analisis video referensi -> spec gaya Remotion)
- *   tools/system.js       system_info
- *   tools/describe.js     ringkasan satu baris tiap tool call untuk draft progres
- *
- * Ekspor:
- *   - TOOL_DEFINITIONS, getAllToolDefinitions() : skema tool (bawaan + MCP)
- *   - executeTool(name, args, context)          : menjalankan tool, selalu mengembalikan string
- *   - describeToolCall(name, args)
+ *   tools/definitions.js       skema tool (format OpenAI function-calling)
+ *   tools/shell.js             run_command (+ Spillover Guard), check_command_output, wait_command_output, run_code
+ *   tools/processSession.js    process_session (Interactive PTY + awaiting prompt detector + send_stdin)
+ *   tools/codeRpc.js           execute_code_rpc (Programmatic Tool Calling JS/Python multi-tool RPC 1 ronde)
+ *   tools/web.js               web_search, Smart Markdown read_url (+ SPA rescue), http_request
+ *   tools/files.js             file_read/write/edit/list, apply_patch V4A, code_search, workspace_undo, send_photo, send_file
+ *   tools/visionDoc.js         vision_analyze (QA gambar/PDF lokal), extract_document (PDF/DOCX/XLSX/PPTX/CSV)
+ *   tools/telegramActions.js   tts_speak (Voice Note Opus Telegram), react_message (emoji reaction native)
+ *   tools/skillsHub.js         skills_hub (search, security guard audit, & install SKILL.md GitHub)
+ *   tools/toolSearch.js        tool_search (pencarian katalog tool & on-demand lazy MCP loader)
+ *   tools/media.js             media_download, render_remotion_video, start_web_preview
+ *   tools/scheduling.js        create_reminder, create_watchdog, schedule_agent_task
+ *   tools/memory.js            memory, record_decision, forget_decision, update_project_context, search_raw_memory
+ *   tools/skills.js            read_skill, save_skill
+ *   tools/knowledge.js         search_knowledge, save_knowledge (RAG semantik, bot/knowledge.js)
+ *   tools/ask.js               ask_user (bertanya ke user dengan tombol + live desktop)
+ *   tools/computer.js          computer_use (Unified In-Sandbox Virtual Desktop GUI)
+ *   tools/todo.js              todo_list
+ *   tools/videoRef.js          analyze_video_reference
+ *   tools/system.js            system_info
+ *   tools/describe.js          ringkasan satu baris tiap tool call untuk draft progres
  */
 
 const mcpManager = require("./mcpManager.js");
@@ -27,8 +30,14 @@ const { runSubagent, runParallelSubagents } = require("./subagentManager.js");
 const { TOOL_DEFINITIONS } = require("./tools/definitions");
 const { describeToolCall } = require("./tools/describe");
 const shell = require("./tools/shell");
+const processSession = require("./tools/processSession");
+const codeRpc = require("./tools/codeRpc");
 const web = require("./tools/web");
 const files = require("./tools/files");
+const visionDoc = require("./tools/visionDoc");
+const telegramActions = require("./tools/telegramActions");
+const skillsHub = require("./tools/skillsHub");
+const toolSearch = require("./tools/toolSearch");
 const media = require("./tools/media");
 const scheduling = require("./tools/scheduling");
 const memory = require("./tools/memory");
@@ -41,10 +50,22 @@ const computer = require("./tools/computer");
 const todo = require("./tools/todo");
 
 /**
- * Tool: delegate_task
- * Ada di sini (bukan di tools/) karena subagent butuh executeTool dan TOOL_DEFINITIONS.
+ * Tool: delegate_task (Resumable Subagent + Model Routing + Git Worktree Isolation)
  */
-async function toolDelegateTask({ role, role_description, task, max_rounds, sessionId, client, model, onSubagentProgress }) {
+async function toolDelegateTask({
+  role,
+  role_description,
+  task,
+  resume_id,
+  model_override,
+  use_worktree,
+  worktree_repo,
+  max_rounds,
+  sessionId,
+  client,
+  model,
+  onSubagentProgress
+}) {
   if (!task) return "❌ Parameter 'task' (instruksi tugas) wajib diisi.";
   const safeRole = role || "general";
   try {
@@ -52,17 +73,22 @@ async function toolDelegateTask({ role, role_description, task, max_rounds, sess
       role: safeRole,
       roleDescription: role_description,
       task,
+      resumeId: resume_id || null,
+      modelOverride: model_override || null,
+      useWorktree: Boolean(use_worktree),
+      worktreeRepo: worktree_repo || "/workspace/work",
       sessionId: sessionId || "default",
-      maxRounds: max_rounds || 10,
+      maxRounds: max_rounds || 12,
       client,
       model,
       onProgress: onSubagentProgress,
       executeTool,
-      allToolDefinitions: getAllToolDefinitions()
+      allToolDefinitions: getAllToolDefinitions(sessionId)
     });
 
+    const resumeTag = res.agentId ? ` [ID: ${res.agentId}${res.resumed ? " · dilanjutkan" : " · bisa dilanjutkan via resume_id"}]` : "";
     return (
-      `🤖 [Laporan Subagent: ${res.role.toUpperCase()}] (selesai dalam ${res.roundsUsed} langkah):\n\n` +
+      `🤖 [Laporan Subagent: ${res.role.toUpperCase()}]${resumeTag} (selesai dalam ${res.roundsUsed} langkah):\n\n` +
       `${res.report}`
     );
   } catch (err) {
@@ -71,28 +97,38 @@ async function toolDelegateTask({ role, role_description, task, max_rounds, sess
 }
 
 /**
- * Tool: delegate_parallel_tasks
- * Menjalankan 2–4 subagent sekaligus secara paralel (Swarm / Map-Reduce).
+ * Tool: delegate_parallel_tasks (Parallel Swarm + Optional Isolated Git Worktrees)
  */
-async function toolDelegateParallelTasks({ tasks, sessionId, client, model, onSubagentProgress }) {
+async function toolDelegateParallelTasks({
+  tasks,
+  use_worktree,
+  worktree_repo,
+  sessionId,
+  client,
+  model,
+  onSubagentProgress
+}) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return "❌ Parameter 'tasks' wajib berupa array berisi minimal 1 objek { role, task }.";
   }
   try {
     const results = await runParallelSubagents({
       tasks,
+      useWorktree: Boolean(use_worktree),
+      worktreeRepo: worktree_repo || "/workspace/work",
       sessionId: sessionId || "default",
       client,
       model,
       onProgress: onSubagentProgress,
       executeTool,
-      allToolDefinitions: getAllToolDefinitions()
+      allToolDefinitions: getAllToolDefinitions(sessionId)
     });
 
     const blocks = results.map((res, idx) => {
       const icon = res.success !== false ? "🤖" : "⚠️";
+      const idTag = res.agentId ? ` [ID: ${res.agentId}]` : "";
       return (
-        `${icon} **[Subagent #${idx + 1}: ${String(res.role || "general").toUpperCase()}]** (${res.roundsUsed} langkah):\n` +
+        `${icon} **[Subagent #${idx + 1}: ${String(res.role || "general").toUpperCase()}]**${idTag} (${res.roundsUsed} langkah):\n` +
         `${res.report}`
       );
     });
@@ -106,15 +142,13 @@ async function toolDelegateParallelTasks({ tasks, sessionId, client, model, onSu
   }
 }
 
-/**
- * Peta nama tool ke fungsi implementasinya.
- * Setiap fungsi menerima objek args dan mengembalikan string.
- */
 const TOOL_HANDLERS = {
   run_command: shell.toolRunCommand,
   check_command_output: shell.toolCheckCommandOutput,
   wait_command_output: shell.toolWaitCommandOutput,
+  process_session: processSession.toolProcessSession,
   run_code: shell.toolRunCode,
+  execute_code_rpc: (args) => codeRpc.toolExecuteCodeRpc({ ...args, _executeTool: executeTool }),
   web_search: web.toolWebSearch,
   read_url: web.toolReadUrl,
   system_info: system.toolSystemInfo,
@@ -126,6 +160,12 @@ const TOOL_HANDLERS = {
   code_search: files.toolCodeSearch,
   workspace_undo: files.toolWorkspaceUndo,
   todo_list: todo.toolTodoList,
+  vision_analyze: visionDoc.toolVisionAnalyze,
+  extract_document: visionDoc.toolExtractDocument,
+  tts_speak: telegramActions.toolTtsSpeak,
+  react_message: telegramActions.toolReactMessage,
+  skills_hub: skillsHub.toolSkillsHub,
+  tool_search: toolSearch.toolSearchCatalog,
   http_request: web.toolHttpRequest,
   start_web_preview: media.toolStartWebPreview,
   create_reminder: scheduling.toolCreateReminder,
@@ -148,34 +188,32 @@ const TOOL_HANDLERS = {
   send_photo: files.toolSendPhoto,
   send_file: files.toolSendFile,
   read_skill: skills.toolReadSkill,
-  save_skill: skills.toolSaveSkill,
+  save_skill: skills.toolSaveSkill
 };
 
-/**
- * Mengembalikan seluruh tool definitions gabungan (Tool Bawaan + Tool MCP Aktif)
- */
-function getAllToolDefinitions() {
-  return [...TOOL_DEFINITIONS, ...mcpManager.getMcpToolDefinitions()];
+function getAllToolDefinitions(sessionId = null) {
+  return [...TOOL_DEFINITIONS, ...mcpManager.getMcpToolDefinitions(sessionId)];
 }
 
-/** Field konteks internal yang diteruskan ke handler tool lokal (bukan dari model). */
-const CONTEXT_KEYS = ["sessionId", "chatId", "threadId", "client", "model", "bot", "onMediaSent", "onSubagentProgress"];
+const CONTEXT_KEYS = [
+  "sessionId",
+  "chatId",
+  "threadId",
+  "messageId",
+  "client",
+  "model",
+  "bot",
+  "onMediaSent",
+  "onSubagentProgress"
+];
 
-/**
- * Menjalankan tool berdasarkan nama, argumen, dan context (sessionId dsb).
- * Selalu mengembalikan string — tidak pernah melempar error.
- */
 async function executeTool(name, args, context = {}) {
   try {
-    // 1. Tool dari MCP Server: HANYA argumen murni dari model. Objek context (bot, client)
-    // punya referensi melingkar yang membuat JSON.stringify di transport MCP gagal.
     if (mcpManager.hasMcpTool(name)) {
       const mcpArgs = typeof args === "object" && args !== null ? { ...args } : {};
       return await mcpManager.callMcpTool(name, mcpArgs, context);
     }
 
-    // 2. Argumen untuk handler tool lokal. Field konteks selalu ditimpa dari context,
-    // jadi model tidak bisa memalsukan sessionId/chatId lewat argumen tool.
     const safeArgs = typeof args === "object" && args !== null ? { ...args } : {};
     for (const key of CONTEXT_KEYS) {
       delete safeArgs[key];
@@ -190,7 +228,6 @@ async function executeTool(name, args, context = {}) {
     const result = await handler(safeArgs);
     return typeof result === "string" ? result : String(result);
   } catch (err) {
-    // Lapisan keamanan terakhir — jangan pernah lempar error ke pemanggil
     return `❌ Error tak terduga saat menjalankan tool '${name}': ${err.message}`;
   }
 }
@@ -199,5 +236,5 @@ module.exports = {
   TOOL_DEFINITIONS,
   getAllToolDefinitions,
   executeTool,
-  describeToolCall,
+  describeToolCall
 };

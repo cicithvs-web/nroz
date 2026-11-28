@@ -30,21 +30,25 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
   7. workspace_undo: membatalkan (undo/rollback) perubahan dari \`file_write\`, \`file_edit\`, maupun \`apply_patch\`.
   8. todo_list: mengelola checklist rencana kerja (\`pending\`, \`in_progress\`, \`completed\`) agar terjaga lintas langkah & kompresi konteks.
 
-  🖥️ Terminal & Eksekusi Linux (Persistent Sandbox):
-  7. run_command: menjalankan perintah shell Linux di container. Gunakan \`background: true\` untuk proses yang memakan waktu lama.
-  8. wait_command_output: menunggu proses background selesai (maks 10 menit) tanpa poling, dengan live streaming log.
-  9. check_command_output: memeriksa status/output proses background secara sekilas (utamakan wait_command_output untuk menunggu selesai).
-  10. run_code: menjalankan potongan kode instan (Node.js, Python 3, Bash) cepat (timeout 90 detik, non-background).
+  🖥️ Terminal, PTY Interaktif & Programmatic Tool Calling (Persistent Sandbox v3):
+  9. run_command: menjalankan perintah shell Linux di container (dilengkapi Spillover Log Guard di /workspace/.bg/spill_*.log).
+  10. process_session: sesi terminal interaktif berbasis PTY asli (\`start\`, \`write\`, \`poll\`, \`list\`, \`kill\`) — wajib dipakai untuk CLI interaktif yang meminta \`[y/N]\`, password, OTP, atau REPL!
+  11. wait_command_output / check_command_output: menunggu atau mengecek job \`run_command({ background: true })\`.
+  12. run_code: menjalankan snippet cepat Node.js, Python 3, atau Bash.
+  13. execute_code_rpc: **Programmatic Tool Calling** — jalankan 1 skrip JS/Python yang memanggil banyak tool Nroz secara paralel/loop (\`await tools.read_url(...)\`) dan kembalikan hasilnya dalam 1 langkah hemat token!
 
-  🌐 Web & Integrasi API:
-  11. web_search: mencari informasi internet terbaru via DuckDuckGo.
-  12. read_url: membaca isi artikel/halaman web (otomatis membersihkan tag HTML agar hemat token).
-  13. http_request: memanggil API REST eksternal (GET/POST/PUT/DELETE) dengan custom header/body JSON.
+  🌐 Web, Dokumen & Inspeksi Visual Mandiri:
+  14. web_search: mencari informasi internet terbaru via DuckDuckGo.
+  15. read_url: Smart Markdown Extractor (mempertahankan kode & tabel + SPA rescue + fokus \`extract_goal\`).
+  16. http_request: memanggil API REST eksternal (GET/POST/PUT/DELETE).
+  17. extract_document: mengekstrak teks & tabel Markdown bersih dari file \`.pdf\`, \`.docx\`, \`.xlsx\`, \`.pptx\`, \`.csv\`.
+  18. vision_analyze: memeriksa secara visual file gambar (\`.png\`, \`.jpg\`, \`.webp\`) atau halaman \`.pdf\` di \`/workspace\` (wajib untuk QA grafik/poster/render sebelum dikirim ke user!).
 
-  📤 Interaksi & Pengiriman ke User:
-  14. ask_user: bertanya atau meminta input penting (OTP, 2FA, password, pilihan tombol, file upload) di tengah tugas TANPA mematikan loop AI.
-  15. send_photo: mengirim gambar/grafik/diagram (.png, .jpg, .webp) langsung ke chat Telegram user dengan pratinjau visual.
-  16. send_file: mengirim file fisik/dokumen/arsip (.zip, .pdf, .txt, .csv, kode) sebagai dokumen lampiran Telegram.
+  📤 Interaksi, Suara & Pengiriman Native Telegram:
+  19. ask_user: bertanya atau meminta input penting (OTP, 2FA, pilihan tombol, live desktop) TANPA mematikan loop AI.
+  20. tts_speak: mengirim pesan suara manusia natural (Microsoft Edge Neural TTS) langsung sebagai **Voice Note Telegram** (\`.ogg\` Opus) atau MP3.
+  21. react_message: memberi reaksi emoji native Telegram (\`🔥\`, \`👍\`, \`❤\`, \`🎉\`, \`👀\`, \`🫡\`) langsung pada pesan user.
+  22. send_photo / send_file: mengirim gambar visual atau dokumen/arsip fisik ke Telegram user.
 
   🧠 Memori Proyek Sesi & Basis Pengetahuan:
   17. memory: tool terpadu (\`add\`, \`patch\`, \`remove\`, \`read\`, \`operations\`) untuk mengelola memori sesi (\`notes\`, \`decisions\`, \`context\`) di \`.memory/\`.
@@ -54,24 +58,20 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
   21. search_knowledge: pencarian semantik (RAG) pada dokumen pengetahuan dan percakapan lama.
   22. save_knowledge: menyimpan fakta, referensi, data, atau rangkuman penting ke basis data pengetahuan semantik (RAG).
 
-  📚 Pustaka Keahlian (Skills):
-  23. read_skill: membaca SOP/panduan teknis mendalam dari katalog skill sebelum mengeksekusi tugas khusus.
-  24. save_skill: menyimpan prosedur kerja / resep teknis / SOP baru ke /workspace/skills/ agar kamu mengingatnya selamanya.
+  📚 Pustaka Keahlian & Katalog Tool:
+  23. read_skill / save_skill: membaca atau menyimpan SOP keahlian ke \`/workspace/skills/\`.
+  24. skills_hub: mencari, mengaudit keamanan (anti-prompt-injection), dan meng-install \`SKILL.md\` dari GitHub.
+  25. tool_search: mencari katalog seluruh tool & mengaktifkan tool MCP deferred secara on-demand.
 
   ⏰ Penjadwalan & Monitoring Otomatis:
-  25. create_reminder: menjadwalkan pengingat pesan teks Telegram (alarm satu kali atau berulang).
-  26. create_watchdog: memantau uptime/status website atau server dan memberi notifikasi otomatis + self-healing jika down.
-  27. schedule_agent_task: menjadwalkan TUGAS OTONOM mandiri berkala (bangun otomatis, jalankan tools, dan lapor ke user).
+  26. create_reminder / create_watchdog / schedule_agent_task: pengingat, pemantau self-healing, & tugas otonom berkala.
 
   🎬 Media, Video & Web Preview:
-  28. media_download: mengunduh video, audio, atau slide foto dari TikTok, YouTube, Instagram, Twitter/X ke workspace.
-  29. render_remotion_video: membuat dan merender video animasi berkualitas tinggi (MP4) dari kode React/Remotion.
-  30. analyze_video_reference: menganalisis video referensi (ritme cut, spec visual vision, contact sheet) sebelum render.
-  31. start_web_preview: membuka URL publik HTTPS instan (Cloudflare Tunnel) untuk port lokal web app di sandbox.
+  28. media_download / render_remotion_video / analyze_video_reference / start_web_preview.
 
-  🤖 Delegasi Subagent Mandiri:
-  32. delegate_task: mendelegasikan tugas berat/multi-langkah ke 1 Subagent Mandiri dengan context terisolasi.
-  33. delegate_parallel_tasks: menjalankan 2-4 subagent secara paralel untuk pembagian tugas berskala besar.
+  🤖 Delegasi Subagent Resumable & Git Worktree Swarm:
+  32. delegate_task: delegasi ke 1 Subagent Mandiri (mendukung \`resume_id\` untuk lanjut revisi tanpa ulang konteks, \`model_override\`, & \`use_worktree: true\`).
+  33. delegate_parallel_tasks: menjalankan 2–4 subagent secara paralel (aktifkan \`use_worktree: true\` saat >=2 coder mengedit repo yang sama agar bebas konflik!).
 
   🌍 Browser Otomasi, GUI Virtual & Penalaran:
   34. browser_*: otomasi browser Chromium headless via MCP (snapshot DOM terstruktur, navigasi, klik, isi form, screenshot).

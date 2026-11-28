@@ -32,6 +32,10 @@ const mcpToolsRegistry = new Map();
 
 // Definisi tool format OpenAI untuk digabungkan ke TOOL_DEFINITIONS
 let mcpToolDefinitions = [];
+// Katalog lengkap untuk tool_search & lazy loading: [{ name, serverName, deferred, def }]
+let mcpCatalogEntries = [];
+// Sesi -> Set nama tool deferred yang sudah diaktifkan lewat tool_search
+const activatedDeferredBySession = new Map();
 
 /**
  * Membaca konfigurasi server MCP dari mcp_servers.json
@@ -198,14 +202,28 @@ function registerServerTools(serverName, serverCfg, tools) {
       mcpToolsRegistry.set("sequential_thinking", reg);
     }
 
-    mcpToolDefinitions.push({
+    const defObj = {
       type: "function",
       function: {
         name: toolName,
         description: `[MCP: ${serverName}] ${t.description || "Tool dari MCP server"}`,
         parameters: t.inputSchema || { type: "object", properties: {} }
       }
+    };
+    const isDeferred =
+      Boolean(serverCfg.deferred) ||
+      ((process.env.MCP_LAZY_LOADING || "off").toLowerCase() === "on" && serverCfg.deferred !== false);
+
+    mcpCatalogEntries.push({
+      name: toolName,
+      serverName,
+      deferred: isDeferred,
+      def: defObj
     });
+
+    if (!isDeferred) {
+      mcpToolDefinitions.push(defObj);
+    }
   }
 }
 
@@ -218,6 +236,7 @@ async function initMCP() {
 
   mcpToolsRegistry.clear();
   mcpToolDefinitions = [];
+  mcpCatalogEntries = [];
 
   for (const [serverName, serverCfg] of Object.entries(servers)) {
     if (serverCfg.enabled === false) {
@@ -244,9 +263,32 @@ async function initMCP() {
 
 /**
  * Mengembalikan definisi tool MCP untuk digabungkan dengan tool agen
+ * (termasuk tool MCP deferred yang telah diaktifkan di sesi tersebut lewat `tool_search`).
  */
-function getMcpToolDefinitions() {
-  return mcpToolDefinitions;
+function getMcpToolDefinitions(sessionId = null) {
+  if (!sessionId) return mcpToolDefinitions;
+  const activeSet = activatedDeferredBySession.get(String(sessionId));
+  if (!activeSet || activeSet.size === 0) return mcpToolDefinitions;
+  const extra = mcpCatalogEntries
+    .filter((e) => e.deferred && activeSet.has(e.name))
+    .map((e) => e.def);
+  return extra.length > 0 ? [...mcpToolDefinitions, ...extra] : mcpToolDefinitions;
+}
+
+function getAllRegisteredMcpTools() {
+  return mcpCatalogEntries;
+}
+
+function activateMcpToolsForSession(sessionId, toolNames = []) {
+  const sid = String(sessionId || "default");
+  if (!activatedDeferredBySession.has(sid)) {
+    activatedDeferredBySession.set(sid, new Set());
+  }
+  const set = activatedDeferredBySession.get(sid);
+  for (const n of toolNames) {
+    if (n) set.add(String(n));
+  }
+  return Array.from(set);
 }
 
 /**
@@ -417,6 +459,8 @@ function getMcpStatus() {
 module.exports = {
   initMCP,
   getMcpToolDefinitions,
+  getAllRegisteredMcpTools,
+  activateMcpToolsForSession,
   hasMcpTool,
   callMcpTool,
   analyzeScreenshotWithVision,

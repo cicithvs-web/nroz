@@ -1,26 +1,41 @@
 /**
- * subagentManager.js — Sistem Orchestrasi Subagent Mandiri (Ala Antigravity) untuk Nroz AI
+ * subagentManager.js — Sistem Orchestrasi Subagent Mandiri Generasi v2 (Hermes × Antigravity)
  *
- * Mengelola pendelegasian tugas dari Lead Agent ke Subagent spesialis (Coder, Researcher, Tester)
- * dengan context window terisolasi, hemat token, dan anti-amnesia.
+ * Fitur:
+ * - Resumable Subagent (`agent_id` / `resume_id` ala Hermes `delegate_tool_resumable.py`):
+ *   Lead Agent dapat melanjutkan percakapan/revisi ke subagent yang sama tanpa mengulang konteks dari nol!
+ * - Full V4A Coding Tools: Subagent kini memiliki akses penuh ke `apply_patch`, `todo_list`, `process_session`,
+ *   `vision_analyze`, dan `extract_document`.
+ * - Model Routing (`model_override`): Lead Agent dapat memilih model spesifik per subagent bila diinginkan.
+ * - Isolated Git Worktree Swarm (`use_worktree: true` ala Hermes `subagent_worktree.py`):
+ *   Membuat branch & git worktree terisolasi (`/workspace/.worktrees/<agent_id>`) agar banyak subagent coder paralel
+ *   tidak pernah saling menimpa file!
  */
 
 const path = require("path");
 const fs = require("fs");
+const crypto = require("crypto");
+const { execFileSync } = require("child_process");
 const { createHermesClient } = require("./lib/hermesClient");
 const { createChatCompletionWithRetry, getClient, getConfig } = require("./bot/config");
+const { resolveInWorkspace } = require("./lib/pathGuard");
 
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "run_command",
   "check_command_output",
   "wait_command_output",
+  "process_session",
   "run_code",
   "file_read",
   "file_write",
   "file_edit",
+  "apply_patch",
   "file_list",
   "code_search",
   "workspace_undo",
+  "todo_list",
+  "vision_analyze",
+  "extract_document",
   "web_search",
   "read_url",
   "http_request",
@@ -49,64 +64,177 @@ const SUBAGENT_PARALLEL_SAFE_TOOLS = new Set([
   "http_request",
   "search_knowledge",
   "read_skill",
-  "check_command_output"
+  "check_command_output",
+  "extract_document",
+  "vision_analyze"
 ]);
 
+/** Penyimpanan riwayat subagent yang bisa di-resume: agentId -> state */
+const resumableSubagents = new Map();
+const MAX_STORED_SUBAGENTS = 40;
+const SUBAGENT_TTL_MS = 6 * 3600 * 1000;
+
+function pruneResumableSubagents() {
+  const now = Date.now();
+  for (const [id, st] of resumableSubagents.entries()) {
+    if (now - st.updatedAt > SUBAGENT_TTL_MS) {
+      resumableSubagents.delete(id);
+    }
+  }
+  while (resumableSubagents.size > MAX_STORED_SUBAGENTS) {
+    const oldestKey = resumableSubagents.keys().next().value;
+    if (!oldestKey) break;
+    resumableSubagents.delete(oldestKey);
+  }
+}
+
 /**
- * System prompt khusus per peran subagent (mendukung Preset & Peran Kustom Dinamis)
- * @param {string} role - Nama peran (misal: "coder", "researcher", atau custom seperti "DevOps Engineer", "Data Analyst")
- * @param {string} [roleDescription] - Deskripsi persona dan tanggung jawab khusus yang ditentukan Lead Agent
+ * Membuat Git Worktree terisolasi di `/workspace/.worktrees/<agentId>` dengan path `.git` relatif
+ * sehingga git berfungsi identik baik di Host maupun di dalam Container Docker (`/workspace`).
  */
-function getSubagentSystemPrompt(role, roleDescription = null) {
+function prepareIsolatedWorktree(sessionId, agentId, repoPath = "/workspace/work") {
+  const repoGuard = resolveInWorkspace(repoPath || "/workspace/work", sessionId);
+  if (!repoGuard.ok) throw new Error(repoGuard.error);
+  const hostRepoDir = repoGuard.path;
+  fs.mkdirSync(hostRepoDir, { recursive: true });
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Nroz Agent",
+    GIT_AUTHOR_EMAIL: "nroz@local",
+    GIT_COMMITTER_NAME: "Nroz Agent",
+    GIT_COMMITTER_EMAIL: "nroz@local"
+  };
+
+  if (!fs.existsSync(path.join(hostRepoDir, ".git"))) {
+    execFileSync("git", ["init", "-q"], { cwd: hostRepoDir, env: gitEnv, stdio: "pipe" });
+  }
+  let hasHead = true;
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD"], { cwd: hostRepoDir, env: gitEnv, stdio: "pipe" });
+  } catch (_) {
+    hasHead = false;
+  }
+  if (!hasHead) {
+    try {
+      execFileSync("git", ["add", "-A"], { cwd: hostRepoDir, env: gitEnv, stdio: "pipe" });
+    } catch (_) {}
+    execFileSync("git", ["commit", "--allow-empty", "-q", "-m", "initial snapshot"], {
+      cwd: hostRepoDir,
+      env: gitEnv,
+      stdio: "pipe"
+    });
+  }
+
+  const wtGuard = resolveInWorkspace(`/workspace/.worktrees/${agentId}`, sessionId);
+  if (!wtGuard.ok) throw new Error(wtGuard.error);
+  const hostWtDir = wtGuard.path;
+  fs.mkdirSync(path.dirname(hostWtDir), { recursive: true });
+
+  const branchName = `subagent/${agentId}`;
+  if (!fs.existsSync(hostWtDir)) {
+    execFileSync("git", ["worktree", "add", "-b", branchName, hostWtDir, "HEAD"], {
+      cwd: hostRepoDir,
+      env: gitEnv,
+      stdio: "pipe"
+    });
+
+    // Konversi pointer gitdir absolut ke path relatif agar tembus di Host maupun di dalam Docker `/workspace`
+    const wtGitFile = path.join(hostWtDir, ".git");
+    const adminDir = path.join(hostRepoDir, ".git", "worktrees", agentId);
+    if (fs.existsSync(wtGitFile) && fs.existsSync(adminDir)) {
+      const relToAdmin = path.relative(hostWtDir, adminDir).split(path.sep).join("/");
+      const relToWtGit = path.relative(adminDir, wtGitFile).split(path.sep).join("/");
+      fs.writeFileSync(wtGitFile, `gitdir: ${relToAdmin}\n`, "utf-8");
+      fs.writeFileSync(path.join(adminDir, "gitdir"), `${relToWtGit}\n`, "utf-8");
+    }
+  }
+
+  const wsRoot = resolveInWorkspace("/workspace", sessionId).path;
+  const relSandboxRepo = "/workspace/" + path.relative(wsRoot, hostRepoDir).split(path.sep).join("/");
+  return {
+    agentId,
+    branchName,
+    hostRepoDir,
+    hostWtDir,
+    sandboxRepoPath: relSandboxRepo.replace(/\/+$/, ""),
+    sandboxWorktreePath: `/workspace/.worktrees/${agentId}`
+  };
+}
+
+function summarizeWorktreeStatus(wtInfo) {
+  if (!wtInfo || !fs.existsSync(wtInfo.hostWtDir)) return "";
+  try {
+    const status = execFileSync("git", ["status", "--short"], {
+      cwd: wtInfo.hostWtDir,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "pipe"]
+    }).trim();
+    return (
+      `\n\n🌿 **[Git Worktree Terisolasi]**\n` +
+      `• Folder kerja: \`${wtInfo.sandboxWorktreePath}\` (branch: \`${wtInfo.branchName}\`, repo asal: \`${wtInfo.sandboxRepoPath}\`)\n` +
+      `• Perubahan belum di-commit: ${status ? `\n\`\`\`\n${status.slice(0, 600)}\n\`\`\`` : "(bersih / sudah di-commit)"}\n` +
+      `• Untuk menggabungkan ke repo utama: commit di worktree lalu \`git -C ${wtInfo.sandboxRepoPath} merge ${wtInfo.branchName}\`.`
+    );
+  } catch (_) {
+    return "";
+  }
+}
+
+function getSubagentSystemPrompt(role, roleDescription = null, worktreeInfo = null) {
   const cleanRole = String(role || "Spesialis Teknis").trim();
+  const wtBlock = worktreeInfo
+    ? `\nMODE ISOLASI GIT WORKTREE AKTIF:\n` +
+      `- Kerjakan SEMUA pembuatan/edit kode di dalam folder worktree terisolasimu: ${worktreeInfo.sandboxWorktreePath} (branch '${worktreeInfo.branchName}').\n` +
+      `- JANGAN mengubah file langsung di ${worktreeInfo.sandboxRepoPath} agar tidak bertabrakan dengan subagent lain.\n` +
+      `- Setelah selesai, lakukan 'git add -A && git commit -m "..."' di ${worktreeInfo.sandboxWorktreePath}.\n`
+    : "";
+
   const base =
-    `Kamu adalah Subagent Spesialis: "${cleanRole}" di dalam sistem Nroz AI yang bekerja di lingkungan Linux VPS (Persistent Docker Sandbox).\n` +
+    `Kamu adalah Subagent Spesialis: "${cleanRole}" di dalam sistem Nroz AI yang bekerja di lingkungan Linux VPS (Persistent Docker Sandbox v3).\n` +
     "Folder kerjamu ter-mount sebagai /workspace di dalam sandbox container.\n" +
     "- uploads/   : file mentah dari user (read-only referensi)\n" +
     "- work/      : area utama kamu ngoding, eksperimen, install paket, jalankan script/server\n" +
-    "- artifacts/ : tempat menyimpan file hasil jadi final\n\n" +
-    "ATURAN MUTLAK:\n" +
-    "1. Kerjakan tugas secara mandiri dan tuntas menggunakan tools yang tersedia.\n" +
+    "- artifacts/ : tempat menyimpan file hasil jadi final\n" +
+    wtBlock +
+    "\nATURAN MUTLAK:\n" +
+    "1. Kerjakan tugas secara mandiri dan tuntas menggunakan tools yang tersedia (utamakan apply_patch / file_edit untuk bedah kode, dan todo_list untuk tugas multi-langkah).\n" +
     "2. Jangan pernah menulis placeholder seperti '// TODO' atau '// tambahkan di sini'. Tulis kode/konten yang lengkap.\n" +
     "3. Setelah tugas selesai tuntas, berikan laporan akhir yang padat, jelas, dan faktual tentang apa yang telah kamu kerjakan (file yang dibuat, status pengujian, dan instruksi selanjutnya untuk Lead Agent).\n";
 
   const lower = cleanRole.toLowerCase();
 
-  // Preset 1: Coder
   if (lower === "coder" || lower === "builder" || lower === "programmer" || lower === "software engineer") {
     return (
       base +
       "\nPeran Spesialis: CODER / BUILDER (Software Engineer)\n" +
-      "Fokus utamamu adalah merancang arsitektur kode, membuat/mengedit file proyek di /workspace/work/, " +
-      "menginstall paket dependensi bila dibutuhkan (via run_command), dan memastikan kode tidak ada error sintaks." +
+      "Fokus utamamu adalah merancang arsitektur kode, membuat/mengedit file proyek dengan apply_patch / file_edit, " +
+      "menguji sintaks, dan memastikan kode bebas bug." +
       (roleDescription ? `\n\nInstruksi Khusus Peran:\n${roleDescription.trim()}` : "")
     );
   }
 
-  // Preset 2: Researcher
   if (lower === "researcher" || lower === "analyzer" || lower === "analyst") {
     return (
       base +
       "\nPeran Spesialis: RESEARCHER / ANALYZER (Information Specialist)\n" +
       "Fokus utamamu adalah melakukan penelusuran informasi mendalam dari web (web_search, read_url) " +
-      "atau membedah dokumen/file di /workspace (file_read, file_list). " +
+      "atau membedah dokumen/file/gambar di /workspace (file_read, extract_document, vision_analyze, file_list). " +
       "Sajikan ringkasan temuan yang akurat, terstruktur, padat, dan bebas dari halusinasi." +
       (roleDescription ? `\n\nInstruksi Khusus Peran:\n${roleDescription.trim()}` : "")
     );
   }
 
-  // Preset 3: Tester / QA
   if (lower === "tester" || lower === "auditor" || lower === "qa") {
     return (
       base +
       "\nPeran Spesialis: TESTER / AUDITOR (Quality Assurance & Debugger)\n" +
-      "Fokus utamamu adalah menguji kode, memeriksa apakah server/service berjalan (run_command, http_request), " +
-      "mencari bug atau kelemahan sistem, dan melaporkan secara presisi letak kesalahan beserta solusi perbaikannya." +
+      "Fokus utamamu adalah menguji kode, memeriksa apakah server/service berjalan (run_command, process_session, http_request), " +
+      "memeriksa tampilan visual (vision_analyze), mencari bug, dan melaporkan letak kesalahan beserta solusinya." +
       (roleDescription ? `\n\nInstruksi Khusus Peran:\n${roleDescription.trim()}` : "")
     );
   }
 
-  // DINAMIS: Peran Kustom yang diciptakan bebas oleh Lead Agent
   return (
     base +
     `\nPeran Kustom Dinamis: ${cleanRole.toUpperCase()}\n` +
@@ -116,9 +244,6 @@ function getSubagentSystemPrompt(role, roleDescription = null) {
   );
 }
 
-/**
- * Fallback client jika tidak di-pass dari context
- */
 function getDefaultClientAndModel() {
   const activeCfg = getConfig ? getConfig() : null;
   if (activeCfg && (activeCfg.apiKey || activeCfg.baseUrl)) {
@@ -150,46 +275,34 @@ function getDefaultClientAndModel() {
   return { client, model };
 }
 
-/**
- * Memangkas output tool-calling yang sudah lampau untuk subagent
- */
-function pruneToolOutputsSlidingWindow(messages, keepRecent = 6) {
+function pruneToolOutputsSlidingWindow(messages, keepRecent = 8) {
   let toolCount = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (m.role === "tool") {
       toolCount++;
       if (toolCount > keepRecent) {
-        if (typeof m.content === "string" && m.content.length > 150) {
+        if (typeof m.content === "string" && m.content.length > 180) {
           const firstLine = m.content.split("\n").find((l) => l.trim()) || "Selesai";
           const isError = m.content.includes("❌");
           const statusText = isError ? "[Hasil lampau: Error]" : "[Hasil lampau: Selesai]";
-          m.content = `${statusText} — ${firstLine.slice(0, 100)}`;
+          m.content = `${statusText} — ${firstLine.slice(0, 110)}`;
         }
       }
     }
   }
 }
 
-/**
- * Menjalankan Subagent mandiri dengan isolated context loop
- * @param {object} params
- * @param {string} params.role - "coder" | "researcher" | "tester" | "general"
- * @param {string} params.task - Instruksi tugas lengkap
- * @param {string} [params.sessionId="default"] - ID sesi user Telegram
- * @param {number} [params.maxRounds=20] - Maksimal langkah tool loop (default: 20, max: 50)
- * @param {object} [params.client] - OpenAI instance
- * @param {string} [params.model] - Nama model LLM
- * @param {Function} [params.onProgress] - Callback progress untuk draft Telegram
- * @param {Function} params.executeTool - Fungsi eksekutor tool dari agentTools.js
- * @param {Array} params.allToolDefinitions - Seluruh definisi tool dari agentTools.js
- */
 async function runSubagent({
   role = "general",
   roleDescription = null,
   task,
+  resumeId = null,
+  modelOverride = null,
+  useWorktree = false,
+  worktreeRepo = "/workspace/work",
   sessionId = "default",
-  maxRounds = 10,
+  maxRounds = 12,
   client,
   model,
   onProgress,
@@ -200,34 +313,61 @@ async function runSubagent({
     throw new Error("Instruksi tugas (task) untuk subagent wajib diisi.");
   }
 
-  // Siapkan client dan model
+  pruneResumableSubagents();
+
   let activeClient = client;
-  let activeModel = model;
+  let activeModel = (modelOverride && String(modelOverride).trim()) || model;
   if (!activeClient || !activeModel) {
     const fallback = getDefaultClientAndModel();
     activeClient = activeClient || fallback.client;
     activeModel = activeModel || fallback.model;
   }
 
-  // Filter tools: subagent hanya boleh mengakses tool teknis dasar (TIDAK boleh memanggil delegate_task lagi)
   const allowedTools = allToolDefinitions.filter(
     (t) => t.type === "function" && SUBAGENT_ALLOWED_TOOL_NAMES.has(t.function?.name)
   );
 
-  const cleanRole = String(role || "general").trim();
-  const systemPrompt = getSubagentSystemPrompt(cleanRole, roleDescription);
-  const currentMessages = [
-    { role: "system", content: systemPrompt },
-    { role: "user", content: `Instruksi tugas yang harus kamu selesaikan:\n\n${task.trim()}` }
-  ];
+  let agentId = null;
+  let cleanRole = String(role || "general").trim();
+  let currentMessages = [];
+  let worktreeInfo = null;
+  let resumed = false;
+
+  if (resumeId && resumableSubagents.has(String(resumeId).trim())) {
+    const saved = resumableSubagents.get(String(resumeId).trim());
+    if (String(saved.sessionId) === String(sessionId)) {
+      agentId = saved.agentId;
+      cleanRole = saved.role || cleanRole;
+      worktreeInfo = saved.worktreeInfo || null;
+      currentMessages = [
+        ...saved.messages,
+        { role: "user", content: `Instruksi lanjutan / revisi:\n\n${task.trim()}` }
+      ];
+      resumed = true;
+    }
+  }
+
+  if (!agentId) {
+    agentId = `sub_${crypto.randomBytes(3).toString("hex")}`;
+    if (useWorktree) {
+      worktreeInfo = prepareIsolatedWorktree(sessionId, agentId, worktreeRepo);
+    }
+    const systemPrompt = getSubagentSystemPrompt(cleanRole, roleDescription, worktreeInfo);
+    currentMessages = [
+      { role: "system", content: systemPrompt },
+      { role: "user", content: `Instruksi tugas yang harus kamu selesaikan:\n\n${task.trim()}` }
+    ];
+  }
 
   const safeMaxRounds = Math.max(1, Math.min(Number(maxRounds) || 20, 50));
   let finalReport = "";
   let roundsUsed = 0;
 
-  console.log(`[Subagent: ${cleanRole}] Memulai tugas untuk sesi ${sessionId} (maks ${safeMaxRounds} langkah)...`);
+  console.log(
+    `[Subagent: ${cleanRole} (${agentId}${resumed ? ", RESUMED" : ""})] Memulai tugas untuk sesi ${sessionId} (model: ${activeModel}, maks ${safeMaxRounds} langkah)...`
+  );
 
-  const subSessionScope = `${sessionId}__sub_${cleanRole}`;
+  const subSessionScope = `${sessionId}__${agentId}`;
 
   for (let round = 1; round <= safeMaxRounds; round++) {
     roundsUsed = round;
@@ -248,8 +388,11 @@ async function runSubagent({
       console.error(`[Subagent: ${cleanRole}] Gagal memanggil LLM pada langkah ${round}:`, apiErr.message);
       return {
         success: false,
+        agentId,
+        resumed,
         role: cleanRole,
-        report: `❌ Subagent ${cleanRole} mengalami kendala API LLM: ${apiErr.message}`,
+        model: activeModel,
+        report: `❌ Subagent ${cleanRole} (${agentId}) mengalami kendala API LLM: ${apiErr.message}`,
         roundsUsed
       };
     }
@@ -260,14 +403,17 @@ async function runSubagent({
     const assistantReasoning = message?.reasoning_content || message?.reasoning || "";
     const toolCalls = message?.tool_calls || [];
 
-    // Jika tidak ada tool calls, subagent telah menyelesaikan tugasnya dan memberikan laporan
     if (!toolCalls || toolCalls.length === 0) {
       finalReport = assistantContent || "(Subagent menyelesaikan tugas tanpa catatan teks tambahan)";
-      console.log(`[Subagent: ${cleanRole}] ✅ Tugas selesai pada langkah ${round}!`);
+      currentMessages.push({
+        role: "assistant",
+        content: finalReport,
+        ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {})
+      });
+      console.log(`[Subagent: ${cleanRole} (${agentId})] ✅ Tugas selesai pada langkah ${round}!`);
       break;
     }
 
-    // Catat pesan assistant dengan tool_calls (+ reasoning_content ala Hermes) ke memory terisolasi subagent
     currentMessages.push({
       role: "assistant",
       content: assistantContent || null,
@@ -276,7 +422,6 @@ async function runSubagent({
       ...(message?.reasoning_details ? { reasoning_details: message.reasoning_details } : {})
     });
 
-    // Jalankan tool calls (secara paralel jika semuanya tool baca/query independen)
     const canRunParallel =
       toolCalls.length > 1 && toolCalls.every((tc) => SUBAGENT_PARALLEL_SAFE_TOOLS.has(tc.function?.name));
 
@@ -297,12 +442,16 @@ async function runSubagent({
         };
       }
 
-      console.log(`[Subagent: ${cleanRole}] Step ${round}/${safeMaxRounds} -> ${fnName}(${JSON.stringify(fnArgs).slice(0, 100)})`);
+      // Jika worktree aktif dan subagent menjalankan run_command tanpa cwd eksplisit, arahkan default ke worktree
+      if (worktreeInfo && fnName === "run_command" && !fnArgs.cwd) {
+        fnArgs.cwd = worktreeInfo.sandboxWorktreePath;
+      }
 
       if (typeof onProgress === "function") {
         try {
           onProgress({
             role: cleanRole,
+            agentId,
             step: round,
             total: safeMaxRounds,
             tool: fnName,
@@ -313,7 +462,13 @@ async function runSubagent({
 
       let toolResult = "";
       try {
-        toolResult = await executeTool(fnName, fnArgs, { sessionId, client: activeClient, model: activeModel });
+        // Isolasi todo_list subagent agar tidak menimpa todo_list Lead Agent
+        const effectiveSid = fnName === "todo_list" ? subSessionScope : sessionId;
+        toolResult = await executeTool(fnName, fnArgs, {
+          sessionId: effectiveSid,
+          client: activeClient,
+          model: activeModel
+        });
       } catch (execErr) {
         toolResult = `❌ Error saat menjalankan tool ${fnName}: ${execErr.message}`;
       }
@@ -335,17 +490,15 @@ async function runSubagent({
       }
     }
 
-    // Pangkas output tool lama secara sliding window
-    pruneToolOutputsSlidingWindow(currentMessages, 6);
+    pruneToolOutputsSlidingWindow(currentMessages, 8);
   }
 
-  // Jika sampai batas langkah belum ada jawaban final, minta subagent merangkum hasil kerjanya
   if (!finalReport) {
     try {
-      console.warn(`[Subagent: ${cleanRole}] Batas ${safeMaxRounds} langkah tercapai. Meminta rangkuman akhir...`);
       currentMessages.push({
         role: "user",
-        content: "Batas langkah tugas telah tercapai. Berikan ringkasan padat dari apa saja yang sudah berhasil kamu selesaikan dan statusnya saat ini."
+        content:
+          "Batas langkah tugas telah tercapai. Berikan ringkasan padat dari apa saja yang sudah berhasil kamu selesaikan dan statusnya saat ini."
       });
 
       const summaryRes = await createChatCompletionWithRetry(
@@ -358,35 +511,45 @@ async function runSubagent({
         { maxAttempts: 2, baseDelayMs: 1000, label: `SubagentSummary:${cleanRole}`, reqOpts: { sessionId: subSessionScope } }
       );
 
-      finalReport = summaryRes.choices[0]?.message?.content?.trim() || "⚠️ Subagent menyelesaikan langkah kerja namun belum menghasilkan kesimpulan lengkap.";
-    } catch (e) {
+      finalReport =
+        summaryRes.choices[0]?.message?.content?.trim() ||
+        "⚠️ Subagent menyelesaikan langkah kerja namun belum menghasilkan kesimpulan lengkap.";
+      currentMessages.push({ role: "assistant", content: finalReport });
+    } catch (_) {
       finalReport = "⚠️ Batas langkah pengerjaan tercapai sebelum subagent memberikan laporan lengkap.";
     }
   }
 
+  resumableSubagents.set(agentId, {
+    agentId,
+    sessionId: String(sessionId),
+    role: cleanRole,
+    roleDescription,
+    messages: currentMessages,
+    worktreeInfo,
+    updatedAt: Date.now()
+  });
+
+  const wtSummary = summarizeWorktreeStatus(worktreeInfo);
+
   return {
     success: true,
+    agentId,
+    resumed,
     role: cleanRole,
-    report: finalReport,
+    model: activeModel,
+    worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
+    report: `${finalReport}${wtSummary}`,
     roundsUsed
   };
 }
 
 const MAX_PARALLEL_SUBAGENTS = 4;
 
-/**
- * Menjalankan beberapa Subagent sekaligus secara paralel (Swarm / Map-Reduce).
- * @param {object} params
- * @param {Array<{role: string, role_description?: string, task: string, max_rounds?: number}>} params.tasks
- * @param {string} [params.sessionId="default"]
- * @param {object} [params.client]
- * @param {string} [params.model]
- * @param {Function} [params.onProgress]
- * @param {Function} params.executeTool
- * @param {Array} params.allToolDefinitions
- */
 async function runParallelSubagents({
   tasks = [],
+  useWorktree = false,
+  worktreeRepo = "/workspace/work",
   sessionId = "default",
   client,
   model,
@@ -416,8 +579,12 @@ async function runParallelSubagents({
         role: cleanRole,
         roleDescription: item.role_description || null,
         task: String(item.task),
+        resumeId: item.resume_id || null,
+        modelOverride: item.model || null,
+        useWorktree: Boolean(item.use_worktree ?? useWorktree),
+        worktreeRepo: item.worktree_repo || worktreeRepo,
         sessionId,
-        maxRounds: item.max_rounds || 10,
+        maxRounds: item.max_rounds || 12,
         client,
         model,
         onProgress:
@@ -437,6 +604,7 @@ async function runParallelSubagents({
     }
     return {
       success: false,
+      agentId: null,
       role: cleanRole,
       report: `❌ Subagent ${cleanRole} gagal dieksekusi: ${res.reason?.message || res.reason}`,
       roundsUsed: 0
@@ -444,9 +612,15 @@ async function runParallelSubagents({
   });
 }
 
+function getResumableSubagentState(agentId) {
+  return resumableSubagents.get(agentId) || null;
+}
+
 module.exports = {
   runSubagent,
   runParallelSubagents,
+  prepareIsolatedWorktree,
+  getResumableSubagentState,
   MAX_PARALLEL_SUBAGENTS,
   getSubagentSystemPrompt,
   SUBAGENT_ALLOWED_TOOL_NAMES
