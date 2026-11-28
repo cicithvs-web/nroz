@@ -387,6 +387,9 @@ async function runSubagent({
         },
         { maxAttempts: 3, baseDelayMs: 1500, label: `Subagent:${cleanRole}`, reqOpts: { sessionId: subSessionScope } }
       );
+      if (res && res._usedModel) {
+        activeModel = res._usedModel;
+      }
     } catch (apiErr) {
       console.error(`[Subagent: ${cleanRole}] Gagal memanggil LLM pada langkah ${round}:`, apiErr.message);
       return {

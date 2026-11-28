@@ -8,7 +8,7 @@ const { getAllToolDefinitions, executeTool, describeToolCall } = require("../age
 const { saveMemory } = require("../dbHelper.js");
 const { appendRawLog, saveTurnCheckpoint, clearTurnCheckpoint, invalidateMemorySnapshot } = require("../workspaceMemoryManager.js");
 const ctx = require("./context");
-const { getClient, getConfig, createChatCompletionWithRetry } = require("./config");
+const { getClient, getConfig, getModelChain, createChatCompletionWithRetry } = require("./config");
 const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
 const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
@@ -93,7 +93,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
   const chatId = msg.chat.id;
   const isPrivate = msg.chat?.type === "private" && Number(chatId) > 0;
   const client = getClient();
-  const model = getConfig().model;
+  let model = getConfig().model;
   const turnStartMs = Date.now();
 
   let rawAnswer = "";
@@ -191,83 +191,109 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       let assistantReasoningDetails = null;
       let toolCalls = [];
 
-      // 1. Streaming real-time via Hermes Wire Transport -> sendRichMessageDraft (chat pribadi) + pengumpul token (grup)
-      currentStreamAbort = new AbortController();
-      try {
-        const stream = await client.chat.completions.create(
-          {
-            model,
-            messages: currentMessages,
-            tools: getAllToolDefinitions(sessionId),
-            stream: true
-          },
-          { signal: currentStreamAbort.signal, sessionId }
-        );
+      // 1. Streaming real-time dengan kaskade otomatis (Utama -> Fallback 1 -> Fallback 2 -> ...)
+      // Model yang berhasil menjawab otomatis menjadi `model` aktif untuk sisa giliran & teks footer!
+      const streamChain = getModelChain(model);
+      if (streamChain.length === 0 && model) streamChain.push(model);
 
-        let lastDraftTime = 0;
-        let lastDraftLen = 0;
-        const toolCallAccumulator = {};
+      for (let mIdx = 0; mIdx < streamChain.length; mIdx++) {
+        const candidateModel = streamChain[mIdx];
+        assistantContent = "";
+        assistantReasoning = "";
+        assistantReasoningDetails = null;
+        toolCalls = [];
 
-        for await (const chunk of stream) {
+        if (mIdx > 0 && isPrivate && !isDraftStreaming(chatId)) {
+          await pushRichDraft({
+            statusText: `🔄 Model sebelumnya gangguan — beralih ke ${candidateModel}...`
+          });
+        }
+
+        currentStreamAbort = new AbortController();
+        try {
+          const stream = await client.chat.completions.create(
+            {
+              model: candidateModel,
+              messages: currentMessages,
+              tools: getAllToolDefinitions(sessionId),
+              stream: true
+            },
+            { signal: currentStreamAbort.signal, sessionId }
+          );
+
+          let lastDraftTime = 0;
+          let lastDraftLen = 0;
+          const toolCallAccumulator = {};
+
+          for await (const chunk of stream) {
+            if (turnState.cancelled) {
+              currentStreamAbort.abort();
+              break;
+            }
+
+            const choice = chunk.choices && chunk.choices[0];
+            if (!choice) continue;
+
+            const delta = choice.delta || {};
+            const rDelta = extractDeltaText(delta.reasoning_content || delta.reasoning);
+            const cDelta = extractDeltaText(delta.content);
+
+            if (rDelta) assistantReasoning += rDelta;
+            if (cDelta) assistantContent += cDelta;
+            if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
+              assistantReasoningDetails = [...(assistantReasoningDetails || []), ...delta.reasoning_details];
+            }
+
+            if (isPrivate && (rDelta || cDelta)) {
+              const now = Date.now();
+              const totalLen = assistantReasoning.length + assistantContent.length;
+              if (now - lastDraftTime >= RICH_DRAFT_INTERVAL_MS && totalLen !== lastDraftLen) {
+                lastDraftTime = now;
+                lastDraftLen = totalLen;
+                await pushRichDraft({
+                  content: assistantContent,
+                  reasoning: assistantReasoning,
+                  statusText: assistantContent ? "" : `💭 Sedang bernalar (${candidateModel})...`
+                });
+              }
+            }
+
+            if (delta.tool_calls) {
+              for (const tc of delta.tool_calls) {
+                const idx = tc.index ?? 0;
+                if (!toolCallAccumulator[idx]) {
+                  toolCallAccumulator[idx] = { id: tc.id || "", type: "function", function: { name: "", arguments: "" } };
+                }
+                if (tc.id) toolCallAccumulator[idx].id = tc.id;
+                if (tc.function?.name) toolCallAccumulator[idx].function.name += tc.function.name;
+                if (tc.function?.arguments) toolCallAccumulator[idx].function.arguments += tc.function.arguments;
+                if (tc.extra_content) toolCallAccumulator[idx].extra_content = tc.extra_content;
+                if (tc.function?.thought_signature) {
+                  toolCallAccumulator[idx].function.thought_signature = tc.function.thought_signature;
+                }
+              }
+            }
+          }
+
+          toolCalls = Object.values(toolCallAccumulator);
+          model = candidateModel; // Kunci ke model yang benar-benar berhasil menjawab!
+          isStreamSuccess = true;
+          break;
+        } catch (streamErr) {
           if (turnState.cancelled) {
-            currentStreamAbort.abort();
+            model = candidateModel;
+            isStreamSuccess = true; // sengaja di-abort oleh tombol Stop / /stop
             break;
           }
-
-          const choice = chunk.choices && chunk.choices[0];
-          if (!choice) continue;
-
-          const delta = choice.delta || {};
-          const rDelta = extractDeltaText(delta.reasoning_content || delta.reasoning);
-          const cDelta = extractDeltaText(delta.content);
-
-          if (rDelta) assistantReasoning += rDelta;
-          if (cDelta) assistantContent += cDelta;
-          if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
-            assistantReasoningDetails = [...(assistantReasoningDetails || []), ...delta.reasoning_details];
-          }
-
-          if (isPrivate && (rDelta || cDelta)) {
-            const now = Date.now();
-            const totalLen = assistantReasoning.length + assistantContent.length;
-            if (now - lastDraftTime >= RICH_DRAFT_INTERVAL_MS && totalLen !== lastDraftLen) {
-              lastDraftTime = now;
-              lastDraftLen = totalLen;
-              await pushRichDraft({
-                content: assistantContent,
-                reasoning: assistantReasoning,
-                statusText: assistantContent ? "" : "💭 Sedang bernalar..."
-              });
-            }
-          }
-
-          if (delta.tool_calls) {
-            for (const tc of delta.tool_calls) {
-              const idx = tc.index ?? 0;
-              if (!toolCallAccumulator[idx]) {
-                toolCallAccumulator[idx] = { id: tc.id || "", type: "function", function: { name: "", arguments: "" } };
-              }
-              if (tc.id) toolCallAccumulator[idx].id = tc.id;
-              if (tc.function?.name) toolCallAccumulator[idx].function.name += tc.function.name;
-              if (tc.function?.arguments) toolCallAccumulator[idx].function.arguments += tc.function.arguments;
-              if (tc.extra_content) toolCallAccumulator[idx].extra_content = tc.extra_content;
-              if (tc.function?.thought_signature) {
-                toolCallAccumulator[idx].function.thought_signature = tc.function.thought_signature;
-              }
-            }
-          }
+          const nextCandidate = streamChain[mIdx + 1];
+          console.warn(
+            `[Stream AI] Model '${candidateModel}' gagal (${streamErr.message})${
+              nextCandidate ? `; mencoba fallback '${nextCandidate}'...` : ""
+            }`
+          );
+        } finally {
+          currentStreamAbort = null;
         }
-
-        toolCalls = Object.values(toolCallAccumulator);
-        isStreamSuccess = true;
-      } catch (streamErr) {
-        if (turnState.cancelled) {
-          isStreamSuccess = true; // sengaja di-abort oleh tombol Stop / /stop
-        } else {
-          console.warn(`[Stream AI] Streaming gagal: ${streamErr.message}`);
-        }
-      } finally {
-        currentStreamAbort = null;
       }
 
       // Jika user menekan Stop saat teks sedang mengalir, simpan & kirim jawaban parsialnya dengan rapi!
@@ -309,6 +335,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             },
             { maxAttempts: 3, baseDelayMs: 1500, label: "AI Fallback", reqOpts: { sessionId } }
           );
+          if (fallbackRes._usedModel) {
+            model = fallbackRes._usedModel;
+          }
           const choice = fallbackRes.choices[0];
           assistantContent = choice.message?.content || "";
           assistantReasoning = extractDeltaText(choice.message?.reasoning_content || choice.message?.reasoning);

@@ -215,8 +215,35 @@ function isTransientApiError(err) {
 }
 
 /**
+ * Menyusun rantai prioritas model `[utama, fallback1, fallback2, ...]`.
+ * Jika `preferredModel` sedang aktif (misal sudah pindah ke fallback1 di ronde sebelumnya),
+ * rantai dimulai dari `preferredModel` lalu maju ke `fallback2, fallback3, ...` agar tidak
+ * membuang waktu menembak ulang model utama yang sedang down!
+ */
+function getModelChain(preferredModel = "") {
+  const configuredFallbacks =
+    currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
+      ? currentConfig.fallbackModels
+      : parseFallbackModels(process.env.FALLBACK_MODEL || "");
+  const primary = String(currentConfig.model || process.env.MODEL || "").trim();
+
+  const baseList = [];
+  for (const m of [primary, ...configuredFallbacks]) {
+    if (m && !baseList.includes(m)) baseList.push(m);
+  }
+
+  const pref = String(preferredModel || "").trim();
+  if (!pref) return baseList;
+  const idx = baseList.indexOf(pref);
+  if (idx === -1) return [pref, ...baseList];
+  if (idx === 0) return baseList;
+  return [...baseList.slice(idx), ...baseList.slice(0, idx)];
+}
+
+/**
  * Memanggil client.chat.completions.create dengan Exponential Backoff Auto-Retry
- * (menghormati `Retry-After` ala Hermes Agent) serta opsi FALLBACK_MODEL otomatis.
+ * serta kaskade multi-fallback berantai (`utama -> fallback 1 -> fallback 2 -> ...`).
+ * Menyematkan properti `_usedModel` pada hasil agar pemanggil tahu persis model mana yang berhasil menjawab!
  */
 async function createChatCompletionWithRetry(
   activeClient,
@@ -230,44 +257,42 @@ async function createChatCompletionWithRetry(
       ? activeClient.chat.completions.create(callParams, reqOpts)
       : activeClient.chat.completions.create(callParams);
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await invoke(params);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < maxAttempts && isTransientApiError(err)) {
-        const retryHeaderWait = Number(err?.retryAfterMs || 0);
-        const waitMs = retryHeaderWait > 0 ? retryHeaderWait : baseDelayMs * Math.pow(2, attempt - 1);
-        console.warn(
-          `[${label} Retry] Percobaan ${attempt}/${maxAttempts} gagal (${err.message}); mencoba ulang dalam ${waitMs}ms...`
-        );
-        await new Promise((r) => setTimeout(r, waitMs));
-        continue;
-      }
-      break;
+  const chain = getModelChain(params.model);
+  if (chain.length === 0 && params.model) chain.push(params.model);
+
+  for (let mIdx = 0; mIdx < chain.length; mIdx++) {
+    const candidateModel = chain[mIdx];
+    const attemptsForModel = mIdx === 0 ? maxAttempts : Math.min(2, maxAttempts);
+
+    if (mIdx > 0) {
+      console.warn(
+        `[${label} Fallback ${mIdx}/${chain.length - 1}] Beralih ke model cadangan '${candidateModel}' (sebelumnya gagal: ${lastErr?.message})...`
+      );
     }
-  }
 
-  const configuredFallbacks =
-    currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
-      ? currentConfig.fallbackModels
-      : parseFallbackModels(process.env.FALLBACK_MODEL || "");
-  const fallbackList = configuredFallbacks.filter((m) => m && m !== params.model);
-
-  for (let i = 0; i < fallbackList.length; i++) {
-    const fbModel = fallbackList[i];
-    try {
-      console.warn(
-        `[${label} Fallback ${i + 1}/${fallbackList.length}] Model '${params.model}' gagal (${lastErr?.message}); mencoba '${fbModel}'...`
-      );
-      const res = await invoke({ ...params, model: fbModel });
-      console.log(`[${label} Fallback] ✅ Berhasil dijawab menggunakan model cadangan '${fbModel}'.`);
-      return res;
-    } catch (fbErr) {
-      lastErr = fbErr;
-      console.warn(
-        `[${label} Fallback ${i + 1}/${fallbackList.length}] Model cadangan '${fbModel}' juga gagal: ${fbErr.message}`
-      );
+    for (let attempt = 1; attempt <= attemptsForModel; attempt++) {
+      try {
+        const res = await invoke({ ...params, model: candidateModel });
+        if (res && typeof res === "object") {
+          res._usedModel = candidateModel;
+        }
+        if (mIdx > 0) {
+          console.log(`[${label} Fallback] ✅ Berhasil dijawab menggunakan '${candidateModel}'.`);
+        }
+        return res;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < attemptsForModel && isTransientApiError(err)) {
+          const retryHeaderWait = Number(err?.retryAfterMs || 0);
+          const waitMs = retryHeaderWait > 0 ? retryHeaderWait : baseDelayMs * Math.pow(2, attempt - 1);
+          console.warn(
+            `[${label} Retry ${candidateModel}] Percobaan ${attempt}/${attemptsForModel} gagal (${err.message}); ulang dalam ${waitMs}ms...`
+          );
+          await new Promise((r) => setTimeout(r, waitMs));
+          continue;
+        }
+        break;
+      }
     }
   }
 
@@ -289,6 +314,7 @@ module.exports = {
   maskKey,
   isOwner,
   parseFallbackModels,
+  getModelChain,
   isTransientApiError,
   createChatCompletionWithRetry
 };

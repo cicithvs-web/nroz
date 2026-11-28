@@ -295,3 +295,62 @@ test("6. Smart Doom-Loop Guard: maraton produktif 200+ langkah bebas jalan, loop
   assert.equal(ab.streak, 6);
 });
 
+test("7. Multi-Fallback Model Cascade: Utama gagal -> Fallback 1 gagal -> Fallback 2 berhasil & _usedModel terupdate", async () => {
+  const { updateConfig, getModelChain, createChatCompletionWithRetry } = require("../bot/config");
+  const cfgPath = path.join(__dirname, "..", "config.json");
+  const hadCfgFile = fs.existsSync(cfgPath);
+  const prev = { ...require("../bot/config").getConfig() };
+  try {
+    updateConfig({
+      model: "deepseek-v4.1-flash",
+      fallbackModels: ["glm-5.3-flash", "qwen3-coder-plus"]
+    });
+
+    assert.deepEqual(getModelChain("deepseek-v4.1-flash"), [
+      "deepseek-v4.1-flash",
+      "glm-5.3-flash",
+      "qwen3-coder-plus"
+    ]);
+    // Saat sudah berpindah ke fallback 1, ronde berikutnya mulai dari fallback 1 lalu lanjut ke fallback 2!
+    assert.deepEqual(getModelChain("glm-5.3-flash"), [
+      "glm-5.3-flash",
+      "qwen3-coder-plus",
+      "deepseek-v4.1-flash"
+    ]);
+
+    const triedModels = [];
+    const mockClient = {
+      chat: {
+        completions: {
+          create: async (params) => {
+            triedModels.push(params.model);
+            if (params.model === "deepseek-v4.1-flash") {
+              throw new Error("404 model deepseek-v4.1-flash unavailable");
+            }
+            if (params.model === "glm-5.3-flash") {
+              throw new Error("400 model glm-5.3-flash quota exceeded");
+            }
+            return {
+              id: "ok_fb2",
+              choices: [{ message: { role: "assistant", content: "Dijawab oleh Fallback 2!" } }]
+            };
+          }
+        }
+      }
+    };
+
+    const res = await createChatCompletionWithRetry(
+      mockClient,
+      { model: "deepseek-v4.1-flash", messages: [{ role: "user", content: "Halo" }], stream: false },
+      { maxAttempts: 2, baseDelayMs: 10, label: "TestCascade" }
+    );
+    assert.deepEqual(triedModels, ["deepseek-v4.1-flash", "glm-5.3-flash", "qwen3-coder-plus"]);
+    assert.equal(res._usedModel, "qwen3-coder-plus");
+    assert.equal(res.choices[0].message.content, "Dijawab oleh Fallback 2!");
+  } finally {
+    updateConfig(prev);
+    if (!hadCfgFile && fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+  }
+});
+
+
