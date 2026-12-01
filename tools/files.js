@@ -13,9 +13,10 @@
  */
 
 const fs = require("fs");
+const fsp = require("fs/promises");
 const path = require("path");
 const crypto = require("crypto");
-const { execFileSync } = require("child_process");
+const { execFileSync, spawn } = require("child_process");
 const { getSessionWorkspace } = require("../sandboxManager.js");
 const { truncate, toSandboxPath, resolveFilePath, isSensitiveFile } = require("./common");
 const { parseV4aPatch, applyHunkToContent } = require("../lib/v4aPatch");
@@ -1047,6 +1048,7 @@ const IGNORED_SEARCH_DIRS = new Set([
   "node_modules",
   ".memory",
   ".bg",
+  ".worktrees",
   "__pycache__",
   ".next",
   "dist",
@@ -1184,8 +1186,299 @@ async function toolFileList({ path: dirPath, depth = 1, pattern, sessionId }) {
   }
 }
 
+const JS_LOOKAROUND_RE = /\(\?(?:=|!|<=|<!)/;
+const RG_TIMEOUT_MS = 15_000;
+
+function toRipgrepGlob(pattern) {
+  if (!pattern || !String(pattern).trim()) return null;
+  const p = String(pattern).trim();
+  if (p.startsWith("*.")) return p;
+  if (p.startsWith(".")) return `*${p}`;
+  if (p.includes("*") || p.includes("?") || p.includes("{")) return p;
+  return `*${p}*`;
+}
+
 /**
- * Tool: code_search
+ * Eksekutor pencarian berbasis `ripgrep` (`rg --json`) secara async non-blocking.
+ * Mengembalikan `{ supported: false }` bila binary `rg` tidak tersedia atau regex butuh fallback.
+ */
+function runRipgrepJsonSearch({
+  rootPath,
+  query,
+  filePattern,
+  caseSensitive,
+  fixedStrings = false,
+  limit,
+  mode,
+  sessionId
+}) {
+  return new Promise((resolve) => {
+    let isDir = true;
+    try {
+      isDir = fs.statSync(rootPath).isDirectory();
+    } catch (_) {}
+
+    const args = [
+      "--json",
+      "--no-follow",
+      isDir ? "--no-ignore-parent" : "--no-ignore",
+      "--hidden",
+      "--max-filesize",
+      "2M"
+    ];
+
+    if (isDir) {
+      const rootBase = path.basename(rootPath);
+      for (const dirName of IGNORED_SEARCH_DIRS) {
+        if (dirName === rootBase) continue;
+        args.push("--glob", `!**/${dirName}/**`);
+      }
+    }
+    // Saring awal file kredensial umum sebelum post-filter `isSensitiveFile`
+    args.push("--glob", "!**/.env", "--glob", "!**/.env.*", "--glob", "!**/*.pem", "--glob", "!**/*.key");
+
+    const iglob = toRipgrepGlob(filePattern);
+    if (iglob) {
+      args.push("--iglob", iglob);
+    }
+
+    if (!caseSensitive) args.push("--ignore-case");
+    if (fixedStrings) args.push("--fixed-strings");
+
+    args.push("--", query, rootPath);
+
+    let searchCwd = rootPath;
+    try {
+      if (!fs.statSync(rootPath).isDirectory()) {
+        searchCwd = path.dirname(rootPath);
+      }
+    } catch (_) {}
+
+    let child;
+    try {
+      // Set cwd ke rootPath agar `--no-ignore-parent` tidak pernah membaca `.gitignore` milik host di luar `/workspace`!
+      child = spawn("rg", args, { cwd: searchCwd, stdio: ["ignore", "pipe", "pipe"] });
+    } catch (_) {
+      return resolve({ supported: false });
+    }
+
+    const rawMatches = []; // [{ fullPath, displayPath, lineNumber, lineText }]
+    const fileCounts = new Map();
+    let totalHitCount = 0;
+    let filesScanned = 0;
+    let remainder = "";
+    let stderrBuf = "";
+    let spawnErr = false;
+    let earlyKilled = false;
+
+    const timer = setTimeout(() => {
+      earlyKilled = true;
+      try {
+        child.kill("SIGKILL");
+      } catch (_) {}
+    }, RG_TIMEOUT_MS);
+
+    const processJsonLine = (line) => {
+      if (!line) return;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch (_) {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+
+      if (msg.type === "summary") {
+        const searches = Number(msg.data?.stats?.searches);
+        if (Number.isFinite(searches) && searches >= 0) filesScanned = searches;
+        return;
+      }
+
+      if (msg.type !== "match") return;
+      const fullPath = msg.data?.path?.text;
+      if (!fullPath || isSensitiveFile(fullPath)) return;
+
+      const displayPath = toSandboxPath(fullPath, sessionId);
+      const lineNumber = Number(msg.data?.line_number) || 1;
+      const rawText = String(msg.data?.lines?.text ?? "").replace(/\r?\n$/, "");
+
+      totalHitCount++;
+      fileCounts.set(displayPath, (fileCounts.get(displayPath) || 0) + 1);
+
+      if (mode === "content" && rawMatches.length < limit) {
+        rawMatches.push({ fullPath, displayPath, lineNumber, lineText: rawText });
+        if (rawMatches.length >= limit && !earlyKilled) {
+          // Untuk mode content tanpa perlu hitungan penuh seluruh repo raksasa, hentikan segera setelah kuota cukup
+          earlyKilled = true;
+          try {
+            child.kill("SIGTERM");
+          } catch (_) {}
+        }
+      } else if (mode === "files_only" && fileCounts.size >= limit && !earlyKilled) {
+        earlyKilled = true;
+        try {
+          child.kill("SIGTERM");
+        } catch (_) {}
+      }
+    };
+
+    child.stdout.on("data", (chunk) => {
+      remainder += chunk.toString("utf-8");
+      let nl;
+      while ((nl = remainder.indexOf("\n")) !== -1) {
+        const line = remainder.slice(0, nl);
+        remainder = remainder.slice(nl + 1);
+        processJsonLine(line);
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      if (stderrBuf.length < 2048) stderrBuf += chunk.toString("utf-8");
+    });
+
+    child.on("error", () => {
+      spawnErr = true;
+      clearTimeout(timer);
+      resolve({ supported: false });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (spawnErr) return;
+      if (remainder) {
+        processJsonLine(remainder);
+        remainder = "";
+      }
+      // Exit code 2 pada rg menandakan syntax error pada regex (mis. kurung belum ditutup) -> sinyal retry fixed-strings
+      if (code === 2 && !earlyKilled) {
+        return resolve({ supported: false, regexError: true, stderr: stderrBuf });
+      }
+      if (!filesScanned && fileCounts.size > 0) {
+        filesScanned = fileCounts.size;
+      }
+      resolve({
+        supported: true,
+        rawMatches,
+        fileCounts,
+        totalHitCount,
+        filesScanned
+      });
+    });
+  });
+}
+
+/**
+ * Fallback async Node.js murni (non-blocking dengan yield `setImmediate`) bila binary `rg` tidak tersedia
+ * atau pola regex memakai sintaks khusus JavaScript lookaround.
+ */
+async function runAsyncNodeSearch({
+  rootPath,
+  query,
+  filePattern,
+  caseSensitive,
+  limit,
+  mode,
+  sessionId
+}) {
+  const flags = caseSensitive ? "" : "i";
+  let matcher;
+  try {
+    const regex = new RegExp(query, flags);
+    matcher = (line) => regex.test(line);
+  } catch (_) {
+    const needle = caseSensitive ? query : query.toLowerCase();
+    matcher = (line) => (caseSensitive ? line : line.toLowerCase()).includes(needle);
+  }
+
+  const rawMatches = [];
+  const fileCounts = new Map();
+  let totalHitCount = 0;
+  let filesScanned = 0;
+  let opsSinceYield = 0;
+
+  const maybeYield = async () => {
+    if (++opsSinceYield >= 25) {
+      opsSinceYield = 0;
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+
+  const searchOneFile = async (fullPath) => {
+    if (mode === "content" && rawMatches.length >= limit) return;
+    if (mode !== "content" && fileCounts.size >= limit) return;
+    if (isSensitiveFile(fullPath)) return;
+
+    await maybeYield();
+    try {
+      const st = await fsp.lstat(fullPath);
+      if (st.isSymbolicLink() || !st.isFile() || st.size > 2 * 1024 * 1024 || st.size === 0) return;
+      const buf = await fsp.readFile(fullPath);
+      const checkLen = Math.min(buf.length, 1024);
+      for (let i = 0; i < checkLen; i++) {
+        if (buf[i] === 0) return;
+      }
+      filesScanned++;
+      const lines = buf.toString("utf-8").split(/\r?\n/);
+      const displayPath = toSandboxPath(fullPath, sessionId);
+      let hitsInThisFile = 0;
+
+      for (let idx = 0; idx < lines.length; idx++) {
+        if (!matcher(lines[idx])) continue;
+        hitsInThisFile++;
+        totalHitCount++;
+        if (mode === "content" && rawMatches.length < limit) {
+          rawMatches.push({
+            fullPath,
+            displayPath,
+            lineNumber: idx + 1,
+            lineText: lines[idx]
+          });
+          if (rawMatches.length >= limit) break;
+        }
+      }
+
+      if (hitsInThisFile > 0) {
+        fileCounts.set(displayPath, hitsInThisFile);
+      }
+    } catch (_) {}
+  };
+
+  const walk = async (dir) => {
+    if (mode === "content" && rawMatches.length >= limit) return;
+    if (mode !== "content" && fileCounts.size >= limit) return;
+    let entries;
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+    for (const entry of entries) {
+      if (mode === "content" && rawMatches.length >= limit) break;
+      if (mode !== "content" && fileCounts.size >= limit) break;
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORED_SEARCH_DIRS.has(entry.name)) continue;
+        await walk(full);
+      } else if (entry.isFile()) {
+        if (!matchFilePattern(entry.name, filePattern)) continue;
+        await searchOneFile(full);
+      }
+    }
+  };
+
+  const rootStat = await fsp.stat(rootPath);
+  if (rootStat.isFile()) {
+    await searchOneFile(rootPath);
+  } else if (rootStat.isDirectory()) {
+    await walk(rootPath);
+  }
+
+  return { rawMatches, fileCounts, totalHitCount, filesScanned };
+}
+
+/**
+ * Tool: code_search (P2 Upgrade: Async Native `ripgrep` Engine + Non-Blocking JS Fallback)
  * Mendukung context_lines (±N baris sekitar) dan output_mode ('content' | 'files_only' | 'count').
  */
 async function toolCodeSearch({
@@ -1196,7 +1489,8 @@ async function toolCodeSearch({
   context_lines = 0,
   output_mode = "content",
   max_results = 30,
-  sessionId
+  sessionId,
+  _forceJsEngine = false
 }) {
   if (!query || typeof query !== "string" || !query.trim()) {
     return "❌ Parameter 'query' wajib diisi (teks atau pola regex yang dicari).";
@@ -1213,116 +1507,106 @@ async function toolCodeSearch({
   const limit = Math.min(Math.max(Number(max_results) || 30, 1), 80);
   const ctxLines = Math.min(Math.max(parseInt(context_lines, 10) || 0, 0), 5);
   const mode = ["content", "files_only", "count"].includes(output_mode) ? output_mode : "content";
-  const flags = case_sensitive ? "" : "i";
-  let matcher;
-  try {
-    const regex = new RegExp(query, flags);
-    matcher = (line) => regex.test(line);
-  } catch (_) {
-    const needle = case_sensitive ? query : query.toLowerCase();
-    matcher = (line) => (case_sensitive ? line : line.toLowerCase()).includes(needle);
+
+  let searchOut = null;
+  const useRipgrep = !_forceJsEngine && !JS_LOOKAROUND_RE.test(query);
+
+  if (useRipgrep) {
+    let rgRes = await runRipgrepJsonSearch({
+      rootPath,
+      query,
+      filePattern: file_pattern,
+      caseSensitive: Boolean(case_sensitive),
+      fixedStrings: false,
+      limit,
+      mode,
+      sessionId
+    });
+    if (!rgRes.supported && rgRes.regexError) {
+      // Pola bukan regex valid (misal mencari literal "foo(bar"): ulangi cepat dengan --fixed-strings
+      rgRes = await runRipgrepJsonSearch({
+        rootPath,
+        query,
+        filePattern: file_pattern,
+        caseSensitive: Boolean(case_sensitive),
+        fixedStrings: true,
+        limit,
+        mode,
+        sessionId
+      });
+    }
+    if (rgRes.supported) {
+      searchOut = rgRes;
+    }
   }
 
-  const matches = [];
-  const fileCounts = new Map(); // displayPath -> count
-  let totalHitCount = 0;
-  let filesScanned = 0;
-
-  const searchOneFile = (fullPath) => {
-    if (mode === "content" && totalHitCount >= limit) return;
-    if (mode !== "content" && fileCounts.size >= limit) return;
-    if (isSensitiveFile(fullPath)) return;
-
-    try {
-      const st = fs.lstatSync(fullPath);
-      if (st.isSymbolicLink() || !st.isFile() || st.size > 2 * 1024 * 1024 || st.size === 0) return;
-      const buf = fs.readFileSync(fullPath);
-      const checkLen = Math.min(buf.length, 1024);
-      for (let i = 0; i < checkLen; i++) {
-        if (buf[i] === 0) return;
-      }
-      filesScanned++;
-      const lines = buf.toString("utf-8").split(/\r?\n/);
-      const displayPath = toSandboxPath(fullPath, sessionId);
-      let hitsInThisFile = 0;
-
-      for (let idx = 0; idx < lines.length; idx++) {
-        if (!matcher(lines[idx])) continue;
-        hitsInThisFile++;
-        totalHitCount++;
-
-        if (mode === "content" && matches.length < limit) {
-          if (ctxLines === 0) {
-            matches.push(`${displayPath}:${idx + 1}: ${lines[idx].trim().slice(0, 180)}`);
-          } else {
-            const cStart = Math.max(0, idx - ctxLines);
-            const cEnd = Math.min(lines.length - 1, idx + ctxLines);
-            const block = [];
-            for (let k = cStart; k <= cEnd; k++) {
-              const marker = k === idx ? ">" : " ";
-              block.push(`  ${marker} ${String(k + 1).padStart(4, " ")} | ${lines[k].slice(0, 160)}`);
-            }
-            matches.push(`📄 ${displayPath}:${idx + 1}\n${block.join("\n")}`);
-          }
-          if (matches.length >= limit) break;
-        }
-      }
-
-      if (hitsInThisFile > 0) {
-        fileCounts.set(displayPath, hitsInThisFile);
-      }
-    } catch (_) {}
-  };
-
-  const walk = (dir) => {
-    if (mode === "content" && matches.length >= limit) return;
-    if (mode !== "content" && fileCounts.size >= limit) return;
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch (_) {
-      return;
-    }
-    for (const entry of entries) {
-      if (mode === "content" && matches.length >= limit) break;
-      if (mode !== "content" && fileCounts.size >= limit) break;
-      if (entry.isSymbolicLink()) continue;
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        if (IGNORED_SEARCH_DIRS.has(entry.name)) continue;
-        walk(full);
-      } else if (entry.isFile()) {
-        if (!matchFilePattern(entry.name, file_pattern)) continue;
-        searchOneFile(full);
-      }
-    }
-  };
-
-  const rootStat = fs.statSync(rootPath);
-  if (rootStat.isFile()) {
-    searchOneFile(rootPath);
-  } else if (rootStat.isDirectory()) {
-    walk(rootPath);
+  if (!searchOut) {
+    searchOut = await runAsyncNodeSearch({
+      rootPath,
+      query,
+      filePattern: file_pattern,
+      caseSensitive: Boolean(case_sensitive),
+      limit,
+      mode,
+      sessionId
+    });
   }
 
-  if (fileCounts.size === 0 && matches.length === 0) {
-    return `🔍 Tidak ditemukan kecocokan untuk "${query}" (${filesScanned} file diperiksa di ${toSandboxPath(rootPath, sessionId)}).`;
+  const { rawMatches, fileCounts, totalHitCount, filesScanned } = searchOut;
+  const scannedLabel = filesScanned > 0 ? `${filesScanned} file diperiksa` : "pencarian selesai";
+
+  if (fileCounts.size === 0 && rawMatches.length === 0) {
+    return `🔍 Tidak ditemukan kecocokan untuk "${query}" (${scannedLabel} di ${toSandboxPath(rootPath, sessionId)}).`;
   }
 
   if (mode === "files_only") {
-    const fileList = [...fileCounts.keys()];
+    const fileList = [...fileCounts.keys()].slice(0, limit);
     return truncate(
-      `🔎 File yang memuat "${query}" (${fileList.length} file dari ${filesScanned} diperiksa):\n\n` +
+      `🔎 File yang memuat "${query}" (${fileList.length} file, ${scannedLabel}):\n\n` +
         fileList.join("\n")
     );
   }
 
   if (mode === "count") {
-    const countLines = [...fileCounts.entries()].map(([f, n]) => `${f}: ${n} kecocokan`);
+    const entries = [...fileCounts.entries()].slice(0, limit);
+    const countLines = entries.map(([f, n]) => `${f}: ${n} kecocokan`);
     return truncate(
       `🔎 Jumlah kecocokan "${query}" (${totalHitCount} total di ${fileCounts.size} file):\n\n` +
         countLines.join("\n")
     );
+  }
+
+  // Format mode === "content" (baca baris konteks ±ctxLines hanya untuk file yang benar-benar cocok)
+  const matches = [];
+  const fileLinesCache = new Map();
+  for (const hit of rawMatches) {
+    if (ctxLines === 0) {
+      matches.push(`${hit.displayPath}:${hit.lineNumber}: ${hit.lineText.trim().slice(0, 180)}`);
+      continue;
+    }
+    let lines = fileLinesCache.get(hit.fullPath);
+    if (!lines) {
+      try {
+        const content = await fsp.readFile(hit.fullPath, "utf-8");
+        lines = content.split(/\r?\n/);
+      } catch (_) {
+        lines = [];
+      }
+      fileLinesCache.set(hit.fullPath, lines);
+    }
+    const idx = hit.lineNumber - 1;
+    if (lines.length === 0 || idx < 0 || idx >= lines.length) {
+      matches.push(`${hit.displayPath}:${hit.lineNumber}: ${hit.lineText.trim().slice(0, 180)}`);
+      continue;
+    }
+    const cStart = Math.max(0, idx - ctxLines);
+    const cEnd = Math.min(lines.length - 1, idx + ctxLines);
+    const block = [];
+    for (let k = cStart; k <= cEnd; k++) {
+      const marker = k === idx ? ">" : " ";
+      block.push(`  ${marker} ${String(k + 1).padStart(4, " ")} | ${lines[k].slice(0, 160)}`);
+    }
+    matches.push(`📄 ${hit.displayPath}:${hit.lineNumber}\n${block.join("\n")}`);
   }
 
   const sep = ctxLines > 0 ? "\n\n" : "\n";
@@ -1331,7 +1615,7 @@ async function toolCodeSearch({
       ? `\n\n(Menampilkan ${limit} hasil pertama. Persempit query atau isi 'path' / 'file_pattern' jika perlu.)`
       : "";
   return truncate(
-    `🔎 Hasil pencarian "${query}" (${matches.length} baris cocok dari ${filesScanned} file):\n\n` +
+    `🔎 Hasil pencarian "${query}" (${matches.length} baris cocok, ${scannedLabel}):\n\n` +
       matches.join(sep) +
       moreNote,
     8000
@@ -1448,6 +1732,7 @@ module.exports = {
   toolCodeSearch,
   toolWorkspaceUndo,
   checkFileSyntax,
+  getTypeScriptCompiler,
   noteFileKnown,
   toolSendPhoto,
   toolSendFile,

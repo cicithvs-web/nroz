@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS chat_memory (
   telegram_message_id BIGINT
 );
 CREATE INDEX IF NOT EXISTS idx_chat_memory_chat_ts ON chat_memory (chat_id, ts DESC);
+-- Transkrip tool giliran (JSON: assistant tool_calls + hasil tool) yang menempel di baris jawaban final assistant.
+ALTER TABLE chat_memory ADD COLUMN IF NOT EXISTS transcript TEXT;
 
 -- 1 baris per chat: penanda topik, ringkasan, status pause
 CREATE TABLE IF NOT EXISTS chat_state (

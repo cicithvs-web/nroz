@@ -9,6 +9,7 @@
 const { saveMemory, isChatPaused, getHistoryForAI } = require("../dbHelper.js");
 const { appendRawLog } = require("../workspaceMemoryManager.js");
 const { buildMessagesWithSystem } = require("./prompt");
+const { getTurnHistoryBudget } = require("./contextBudget");
 const { executeAICompletionAndReply } = require("./agentLoop");
 const { turnQueue, QueueFullError } = require("./turnQueue");
 const { startTyping, stopTyping, sendMessageSafe } = require("./send");
@@ -65,7 +66,7 @@ async function runAgentTask({ sessionId, chatId, threadId = null, sourceLabel, p
       try {
         typing = startTyping(chatIdStr, threadId);
 
-        const history = await getHistoryForAI(sid, 12);
+        const history = await getHistoryForAI(sid, getTurnHistoryBudget());
         await saveMemory(sid, "user", triggerText);
         appendRawLog(sid, "user", triggerText);
 

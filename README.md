@@ -34,7 +34,8 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire 
 
 5. **🐝 Resumable Subagent, Git Worktree Swarm, & Programmatic Tool Calling (`subagentManager.js`, `tools/codeRpc.js`, `tools/processSession.js`)**:
    - **Resumable Subagents (`resume_id`) & Model Routing**: setiap subagent mengembalikan `agentId` (`sub_xxxxxx`) sehingga Lead Agent bisa meminta revisi lanjutan tanpa mengulang konteks dari nol, lengkap dengan akses `apply_patch`, `todo_list`, `process_session`, dan `vision_analyze`.
-   - **Isolated Git Worktree Swarm (`use_worktree: true`)**: otomatis membuat branch & worktree terisolasi di `/workspace/.worktrees/<agentId>` saat banyak subagent coder bekerja paralel agar bebas bentrok file!
+   - **Isolated Git Worktree Swarm (`use_worktree: true` + `manage_worktree`)**: otomatis membuat branch & worktree terisolasi di `/workspace/.worktrees/<agentId>` saat banyak subagent coder bekerja paralel agar bebas bentrok file, lengkap dengan tool `manage_worktree` (`list`, `diff`, `merge` + auto-commit + safe abort bila konflik, & `cleanup`), serta dukungan penuh `contextBudget` + `midTurnCompressor` + auto-load `AGENTS.md`/`CLAUDE.md` di dalam subagent!
+   - **Mid-Turn Live Steering (`LIVE_STEERING=on`)**: kirim instruksi tambahan/revisi langsung saat AI sedang maraton tanpa perlu `/stop` atau menunggu antrean penuh — arahan disisipkan mulus ke batas ronde tool berikutnya dengan kontinuitas transkrip penuh!
    - **Interactive PTY (`process_session`) & Spillover Log Guard**: terminal interaktif berbasis PTY asli yang otomatis mendeteksi prompt konfirmasi (`[y/N]`, password, OTP) dan menerima `send_stdin` / `Ctrl+C`, ditambah penyimpanan otomatis output panjang ke `/workspace/.bg/spill_*.log`.
    - **Programmatic Tool Calling (`execute_code_rpc`)**: jalankan 1 skrip JS/Python yang memanggil puluhan tool Nroz secara paralel (`Promise.all`) lewat jembatan RPC lokal dan kembalikan hasilnya dalam 1 ronde LLM!
 
@@ -54,17 +55,22 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire 
    - Mentranskripsikan pesan suara/audio Telegram secara lokal memakai **Faster-Whisper** dan langsung menindaklanjutinya dengan AI Agent.
 
 8. **🧠 Memori Hybrid Sesi Nroz × Hermes & Katalog Skill (`workspaceMemoryManager.js`, `bot/midTurnCompressor.js`, `bot/knowledge.js`)**:
-   - **Murni Terisolasi per Sesi (Tanpa `USER.md` Global)**: seluruh memori dikelola rapi di dalam `/workspace/<sessionId>/.memory/` (`notes.md`, `decisions.md`, `project_context.md`, `todos.json`, `last_turn.json`).
-   - **Frozen Snapshot Memory Injection**: membekukan snapshot memori sesi selama giliran berjalan sehingga *prefix prompt cache* upstream tetap 100% hangat meskipun AI memperbarui memori di tengah tugas.
+   - **Murni Terisolasi per Sesi (Tanpa `USER.md` Global)**: seluruh memori dikelola rapi di dalam `/workspace/<sessionId>/.memory/` (`notes.md`, `decisions.md`, `project_context.md`, `todos.json`, `last_turn.json`, `turn_traces.json`).
+   - **Frozen Snapshot Memory & Auto-Discovery `AGENTS.md` / `CLAUDE.md`**: membekukan snapshot memori sesi selama giliran berjalan DAN otomatis memuat aturan repositori hierarkis (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `.claude/rules/*.md`, `.cursorrules`) dari dalam `/workspace/work/<proyek>`, dipadukan dengan **Cache-Safe Batch Micro-Compaction** (`lib/toolOutputPruner.js`) agar *prefix prompt cache* upstream tetap 100% hangat antar-ronde!
    - **Tool `memory` Terpadu + `autoMemory.js`**: mendukung operasi bedah `add`, `patch` (`old_text` -> `content`), `remove`, `read`, dan `operations` batch pada memori sesi, berdampingan dengan ekstraksi keputusan otomatis saat *background compaction*.
-   - **Mid-Turn Context Compression (`bot/midTurnCompressor.js`)**: memadatkan putaran tool lama secara otomatis di tengah tugas coding maraton saat melampaui `MID_TURN_COMPRESS_CHARS` sekaligus menyuntikkan ulang daftar `todo_list` aktif!
+   - **Mid-Turn Context Compression (`bot/midTurnCompressor.js`)**: memadatkan putaran tool lama secara otomatis di tengah tugas coding maraton saat mendekati batas konteks model, sekaligus menyuntikkan ulang daftar `todo_list` aktif. Peringkas membaca output tool asli (bukan versi yang sudah dipangkas sliding window), dan ringkasan kompresi sebelumnya digabung, bukan ditumpuk.
+   - **Anggaran Konteks Berbasis Token (`bot/contextBudget.js`)**: ukuran konteks diambil dari `usage.prompt_tokens` asli API (Anthropic: termasuk token cache), dengan rasio karakter/token yang dikalibrasi otomatis per model. Ambang kompresi dan anggaran riwayat dihitung dari context window model aktif (bisa dipaksa lewat `MODEL_CONTEXT_TOKENS`).
+   - **Transkrip Tool Lintas Giliran (`bot/turnTranscript.js`, kolom `chat_memory.transcript`)**: pesan tool_calls + hasil tool setiap giliran disimpan bersama jawaban finalnya, lalu dimuat ulang ke riwayat giliran berikutnya (utuh, atau diringkas bila anggaran sempit). Saat konteks mendekati penuh, transkrip giliran lama dibuang lebih dulu sebelum giliran aktif diringkas.
+   - **Jejak Kerja Antar Giliran (`.memory/turn_traces.json`)**: cadangan ringkas (path, perintah, hasil, ekor pesan error) untuk giliran yang transkripnya tidak muat atau tidak tersimpan (mis. giliran yang gagal di tengah jalan).
+   - **Ringkasan Antar Giliran (`bot/compaction.js`)**: hanya pesan yang keluar dari anggaran riwayat yang diringkas, jadi tidak ada pesan yang muncul dua kali (mentah + ringkasan). Peringkas membaca kepala+ekor pesan panjang beserta daftar langkah tool-nya, dan ringkasan yang terlalu panjang dipadatkan ulang oleh LLM, bukan dipotong di tengah.
    - **Memori Semantik / RAG (`pgvector`) & Self-Learning Skills (`/skills`, `/learn`)**: mengindeks dokumen upload (`search_knowledge` / `save_knowledge`) serta menyimpan SOP baru menjadi skill permanen (`save_skill`).
 
 9. **🛠️ Coding Tools Kelas Hermes × Codex (`tools/files.js`, `lib/v4aPatch.js`, `tools/todo.js`)**:
    - **`apply_patch` (Format V4A Multi-File Patch)**: edit banyak file sekaligus, buat file baru, hapus, atau rename file dalam 1 panggilan atomik (*dry-run overlay* + toleransi indentasi/kutip + terintegrasi penuh dengan `workspace_undo`!).
    - **Read-Before-Overwrite & Staleness Guard**: melindungi file lama dari timpaan buta (`file_write`) bila belum pernah di-`file_read` atau telah berubah di disk.
    - **Instant Syntax Linter Multi-Bahasa**: validasi otomatis `.js`, `.ts`, `.tsx`, `.jsx`, `.py`, `.sh`, dan `.json` sesaat setelah ditulis/di-patch.
-   - **Eksplorasi & Perencanaan Cepat**: `file_list` pohon rekursif (`depth` 1–5 & filter `pattern`), `file_read` mode `tail` + pemotongan batas baris utuh, `code_search` dengan `context_lines` (±N baris), serta `todo_list` terstruktur yang tampil live di draft Telegram!
+   - **Eksplorasi, Code Intelligence Semantik (`code_intel`), & Perencanaan Cepat**: `file_list` pohon rekursif (`depth` 1–5 & filter `pattern`), `code_search` berbasis **`ripgrep` async non-blocking** (`context_lines` ±N baris + fallback JS async), **`code_intel`** (outline simbol AST file/repo `symbols`, `definition`, `references`, & *cross-file typecheck* `diagnostics` TypeScript/JS + Python), serta `todo_list` terstruktur yang tampil live di draft Telegram!
+   - **Deterministic `PreToolUse` / `PostToolUse` Lifecycle Hooks & Approval Gate (`lib/toolHooks.js`, `/approval`)**: mencegat perintah destruktif/berisiko tinggi (`git push --force`, `rm -rf` root workspace, `npm publish`, deploy produksi, eksfiltrasi kredensial) secara deterministik lewat tombol konfirmasi inline Telegram (`smart` / `strict` / `off`), serta mendukung skrip eksternal `hooks.json` dengan semantik `exit 2` ala Claude Code!
 
 10. **⏰ Pengingat, Self-Healing Watchdog, Tugas Terjadwal, & Webhook Masuk**:
    - Pengingat satu kali / berulang (`daily`, `weekdays`, `weekly`, `monthly`), `schedule_agent_task` (membangunkan AI secara otonom sesuai jadwal), dan `create_watchdog` dengan mode **Self-Healing** (otomatis membangunkan AI untuk memperbaiki server saat terdeteksi down).
@@ -178,7 +184,14 @@ Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah m
 | | `TURN_QUEUE_MAX` | `5` | Maksimal antrean pesan per sesi saat AI sibuk |
 | | `MEDIA_BATCH_DEBOUNCE_MS` | `1200` | Jeda penggabungan album/multi-file kiriman user (ms) |
 | | `MAX_TOOL_ROUNDS` | `0` *(unlimited)* | Default tanpa batas langkah selama produktif (dilindungi *Smart Doom-Loop Guard*: tegur `3x`, rem `6x` identik) |
-| | `MID_TURN_COMPRESS_CHARS` | `90000` | Ambang karakter pemicu kompresi konteks tengah-giliran |
+| | `MODEL_CONTEXT_TOKENS` | *(tebak dari nama model)* | Paksa ukuran context window model (token) |
+| | `CONTEXT_MAX_TOKENS` | `128000` | Plafon window efektif untuk anggaran konteks |
+| | `MID_TURN_COMPRESS_RATIO` | `0.7` | Kompresi tengah-giliran mulai saat prompt (token asli API) mencapai rasio ini dari window efektif |
+| | `MID_TURN_COMPRESS_CHARS` | *(kosong)* | Ambang karakter tetap (perilaku lama); jika diisi mengalahkan rasio |
+| | `HISTORY_BUDGET_RATIO` | `0.15` | Porsi window efektif untuk riwayat chat mentah (maks `HISTORY_MAX_MESSAGES`=40, min `HISTORY_MIN_MESSAGES`=4) |
+| | `TRANSCRIPT_BUDGET_RATIO` | `0.2` | Porsi window efektif untuk transkrip tool giliran lalu (`0` = matikan) |
+| | `SUMMARY_TARGET_CHARS` / `SUMMARY_MAX_CHARS` | `3000` / `6000` | Target panjang ringkasan antar giliran / batas sebelum dipadatkan ulang |
+| | `TURN_TRACE_KEEP` | `3` | Jumlah giliran terakhir yang jejak tool-nya disisipkan (batas `TURN_TRACE_INJECT_CHARS`=4000) |
 | | `FILE_READ_MAX_CHARS` | `12000` | Kuota karakter maksimal sekali baca di `file_read` |
 | | `TELEGRAM_SEND_MAX_MB` | `48` | Batas MB upload langsung sebelum beralih ke link Tunnel |
 | **Rich UI** | `USE_RICH_MESSAGE` | `on` | Aktifkan `sendRichMessage` & streaming draft native |
@@ -243,6 +256,7 @@ Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah m
 - `/start` — Menampilkan menu utama dan fitur bot
 - `/newtopic` — Memulai topik / sesi baru (membersihkan konteks obrolan aktif)
 - `/stop` — Menghentikan pekerjaan AI yang sedang berjalan beserta antrean giliran
+- `/approval [smart|strict|off|reset]` — Melihat atau mengatur mode gerbang keamanan tool (`PreToolUse`; `/approval off` khusus Owner)
 - `/workspace` — Melihat daftar file dan ukuran di `/workspace` kamu
 - `/desktop` & `/stopdesktop` — Membuka / menutup layar komputer virtual live (`noVNC` via HTTPS Tunnel)
 - `/sandbox` & `/resetsandbox` — Memeriksa status atau mereset container Docker sandbox pribadi

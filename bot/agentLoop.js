@@ -6,15 +6,27 @@
 
 const { getAllToolDefinitions, executeTool, describeToolCall } = require("../agentTools.js");
 const { saveMemory } = require("../dbHelper.js");
-const { appendRawLog, saveTurnCheckpoint, clearTurnCheckpoint, invalidateMemorySnapshot } = require("../workspaceMemoryManager.js");
+const {
+  appendRawLog,
+  saveTurnCheckpoint,
+  clearTurnCheckpoint,
+  saveTurnTrace,
+  invalidateMemorySnapshot
+} = require("../workspaceMemoryManager.js");
 const ctx = require("./context");
 const { getClient, getConfig, getModelChain, createChatCompletionWithRetry } = require("./config");
 const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
 const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
 const { triggerBackgroundCompaction } = require("./compaction");
-const { maybeCompressMidTurnMessages } = require("./midTurnCompressor");
+const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./midTurnCompressor");
+const { createContextTracker } = require("./contextBudget");
+const { serializeTurnTranscript } = require("./turnTranscript");
 const { createDoomLoopTracker } = require("../lib/doomLoopGuard");
+const {
+  pruneToolOutputsSlidingWindow,
+  pruneToolOutputsBatchCacheSafe
+} = require("../lib/toolOutputPruner");
 const { formatTodoDetailsForTelegram } = require("../tools/todo");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
@@ -32,6 +44,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "file_read",
   "file_list",
   "code_search",
+  "code_intel",
   "web_search",
   "read_url",
   "http_request",
@@ -46,23 +59,56 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "react_message"
 ]);
 
+const MAX_STEERING_QUEUE = 10;
+
+function isLiveSteeringEnabled() {
+  return (process.env.LIVE_STEERING || "on").toLowerCase() !== "off";
+}
+
+function getActiveTurnState(sessionId) {
+  if (sessionId === undefined || sessionId === null) return null;
+  return activeTurnSessions.get(sessionId) || activeTurnSessions.get(String(sessionId)) || null;
+}
+
 /**
- * Memangkas output tool lama (sliding window) agar context window tidak membengkak
- * dalam tugas maraton. Hanya `keepRecent` output tool terbaru yang utuh.
+ * True bila sesi sedang menjalankan loop AI aktif dan masih bisa menerima arahan tengah-giliran (Live Steering).
  */
-function pruneToolOutputsSlidingWindow(messages, keepRecent = 8) {
-  let toolCount = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.role === "tool") {
-      toolCount++;
-      if (toolCount > keepRecent && typeof m.content === "string" && m.content.length > 150) {
-        const firstLine = m.content.split("\n").find((l) => l.trim()) || "Selesai";
-        const statusText = m.content.includes("❌") ? "[Hasil lampau: Error]" : "[Hasil lampau: Selesai]";
-        m.content = `${statusText} — ${firstLine.slice(0, 100)}`;
-      }
-    }
+function canSteerActiveTurn(sessionId) {
+  if (!isLiveSteeringEnabled()) return false;
+  const ts = getActiveTurnState(sessionId);
+  if (!ts || ts.cancelled || ts.finishing) return false;
+  return Array.isArray(ts.steeringQueue) && ts.steeringQueue.length < MAX_STEERING_QUEUE;
+}
+
+/**
+ * Menyuntikkan pesan baru user langsung ke giliran AI yang sedang berjalan tanpa harus antre penuh
+ * (gaya Live Steering di Claude Code & Codex). Mengembalikan `true` jika diterima.
+ */
+function steerActiveTurn(sessionId, { text, messageId = null, persistFn = null } = {}) {
+  const clean = String(text || "").trim();
+  if (!clean || !canSteerActiveTurn(sessionId)) return false;
+  const ts = getActiveTurnState(sessionId);
+  if (!ts || ts.cancelled || ts.finishing) return false;
+
+  ts.steeringQueue.push({
+    text: clean,
+    messageId,
+    receivedAt: Date.now()
+  });
+
+  if (typeof persistFn === "function") {
+    try {
+      const p = Promise.resolve(persistFn());
+      ts.persistedPromises.push(p);
+    } catch (_) {}
   }
+
+  if (typeof ts.onSteered === "function") {
+    try {
+      ts.onSteered(clean.replace(/\s+/g, " "));
+    } catch (_) {}
+  }
+  return true;
 }
 
 const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu;
@@ -71,6 +117,27 @@ const EMOJI_RE = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu;
 function firstResultLine(result) {
   const line = String(result || "").split("\n").find((l) => l.trim()) || "";
   return line.replace(EMOJI_RE, "").trim().slice(0, 120);
+}
+
+// Argumen kunci per langkah untuk jejak kerja (path lengkap, perintah, URL), karena `desc` hanya nama file.
+const TRACE_ARG_KEYS = ["path", "file", "file_path", "target_path", "command", "cmd", "url", "query", "pattern", "start_line", "pid", "name"];
+
+function traceArgs(fnArgs) {
+  if (!fnArgs || typeof fnArgs !== "object") return "";
+  const parts = [];
+  for (const key of TRACE_ARG_KEYS) {
+    const val = fnArgs[key];
+    if (val === undefined || val === null || val === "" || typeof val === "object") continue;
+    parts.push(`${key}=${String(val).replace(/\s+/g, " ").slice(0, 120)}`);
+  }
+  return parts.join(", ").slice(0, 200);
+}
+
+/** Ekor output tool yang gagal (pesan error/stack trace biasanya di akhir). */
+function failureDetail(result) {
+  const text = String(result || "").trim();
+  if (!text) return "";
+  return text.slice(-400).replace(/\s+/g, " ").trim();
 }
 
 function isFailedResult(result) {
@@ -121,15 +188,52 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
   const steps = [];
   let lastAssistantNote = "";
 
+  // Output tool utuh (sebelum dipangkas sliding window) untuk Mid-Turn Compression: tool_call_id -> teks.
+  const originalToolOutputs = new Map();
+  // Ukuran konteks dari usage.prompt_tokens asli API (cadangan: perkiraan karakter).
+  const contextTracker = createContextTracker(model);
+  // ID giliran: menghubungkan transkrip di chat_memory dengan jejak di .memory/turn_traces.json.
+  const turnId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  // Pesan terakhir input (pesan user pemicu). Posisinya dicari ulang tiap kali karena kompresi bisa membuang
+  // transkrip riwayat di depannya; semua setelahnya adalah pesan giliran ini.
+  const turnAnchor = messages[messages.length - 1];
+  const turnStartIndex = () => {
+    const idx = currentMessages.indexOf(turnAnchor);
+    return idx >= 0 ? idx + 1 : currentMessages.length;
+  };
+  let totalSteeredCount = 0;
+  const buildTranscript = () => {
+    try {
+      // Output tool lama di currentMessages mungkin sudah dipangkas batch; pakai versi utuh bila masih ada.
+      const turnMsgs = currentMessages
+        .slice(turnStartIndex())
+        .map((m) =>
+          m.role === "tool" && originalToolOutputs.has(m.tool_call_id)
+            ? { ...m, content: originalToolOutputs.get(m.tool_call_id) }
+            : m
+        );
+      return serializeTurnTranscript(turnMsgs, { turnId, steeredCount: totalSteeredCount });
+    } catch (e) {
+      console.warn(`[Transcript] Gagal menyusun transkrip giliran ${turnId}:`, e.message);
+      return null;
+    }
+  };
+
   const checkpoint = (status) => {
     if (steps.length === 0) return;
     saveTurnCheckpoint(sessionId, { status, userRequest: userPromptForFiles, steps, lastAssistantNote });
+    saveTurnTrace(sessionId, { status, userRequest: userPromptForFiles, steps, finalNote: lastAssistantNote, turnId });
+    invalidateMemorySnapshot(sessionId);
   };
 
   let currentStreamAbort = null;
   const turnState = {
     cancelled: false,
+    finishing: false,
     draftId: turnDraftId,
+    steeringQueue: [],
+    persistedPromises: [],
+    onSteered: null,
     abort: () => {
       if (currentStreamAbort) {
         try {
@@ -156,6 +260,51 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     });
   };
 
+  turnState.onSteered = (preview) => {
+    if (isPrivate && !isDraftStreaming(chatId)) {
+      pushRichDraft({
+        statusText: `🧭 Arahan baru diterima ("${preview.slice(0, 48)}") — menyesuaikan setelah langkah ini...`
+      }).catch(() => {});
+    }
+  };
+
+  const consumeSteeringQueue = async () => {
+    if (!turnState.steeringQueue.length || turnState.cancelled) return false;
+    const batch = turnState.steeringQueue.splice(0);
+    totalSteeredCount += batch.length;
+    const combinedText = batch
+      .map((b, idx) => (batch.length > 1 ? `(${idx + 1}) ${b.text}` : b.text))
+      .join("\n\n");
+    const preview = combinedText.replace(/\s+/g, " ").slice(0, 90);
+
+    stepIndex++;
+    steps.push({
+      n: stepIndex,
+      desc: `menerima arahan susulan user: "${preview}"`,
+      ok: true,
+      result:
+        batch.length > 1
+          ? `${batch.length} pesan arahan disisipkan ke giliran aktif`
+          : "Disisipkan langsung ke giliran aktif"
+    });
+
+    currentMessages.push({
+      role: "user",
+      content:
+        `[🧭 Arahan Baru dari User di Tengah Pengerjaan — sesuaikan rencana & langkahmu dengan instruksi terbaru ini]:\n\n` +
+        combinedText
+    });
+
+    if (typeof doomGuard.reset === "function") doomGuard.reset();
+
+    if (isPrivate && !isDraftStreaming(chatId)) {
+      await pushRichDraft({
+        statusText: `🧭 Menyesuaikan pekerjaan dengan arahan barumu...`
+      });
+    }
+    return true;
+  };
+
   try {
     // Di chat pribadi, matikan typing biasa dan tampilkan placeholder native <tg-thinking> seketika!
     if (isPrivate && !isDraftStreaming(chatId)) {
@@ -166,6 +315,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
       // Cek apakah user menekan tombol Stop native atau mengirim /stop
       if (turnState.cancelled) {
+        turnState.finishing = true;
         console.log(`[Tool Loop] Dihentikan oleh user di sesi ${sessionId}`);
         stopTyping(typing);
         checkpoint("stopped");
@@ -175,6 +325,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             (steps.length ? `\n\n${steps.length} langkah yang sudah dikerjakan tercatat; ketik *lanjutkan* untuk meneruskan.` : "")
         );
         return;
+      }
+
+      if (round > 0 && turnState.steeringQueue.length > 0) {
+        await consumeSteeringQueue();
       }
 
       // Early Warning 10 langkah sebelum batas maraton (hanya jika user memasang batas angka eksplisit MAX_TOOL_ROUNDS > 0)
@@ -210,6 +364,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         }
 
         currentStreamAbort = new AbortController();
+        contextTracker.setModel(candidateModel);
+        contextTracker.noteRequest(estimateMessagesChars(currentMessages));
         try {
           const stream = await client.chat.completions.create(
             {
@@ -230,6 +386,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
               currentStreamAbort.abort();
               break;
             }
+
+            // Chunk usage biasanya datang terakhir dengan choices kosong (stream_options.include_usage).
+            if (chunk.usage) contextTracker.noteUsage(chunk.usage);
 
             const choice = chunk.choices && chunk.choices[0];
             if (!choice) continue;
@@ -298,7 +457,11 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
       // Jika user menekan Stop saat teks sedang mengalir, simpan & kirim jawaban parsialnya dengan rapi!
       if (turnState.cancelled) {
+        turnState.finishing = true;
         stopTyping(typing);
+        if (turnState.persistedPromises.length > 0) {
+          await Promise.allSettled(turnState.persistedPromises);
+        }
         if (assistantContent.trim() || assistantReasoning.trim()) {
           const elapsedSec = ((Date.now() - turnStartMs) / 1000).toFixed(1);
           const partialText = assistantContent.trim() || "_Generasi dihentikan saat proses berpikir._";
@@ -309,8 +472,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             showThinking: SHOW_THINKING_ON,
             showSteps: SHOW_STEPS_ON
           });
-          await saveMemory(sessionId, "assistant", partialText, sentPartial?.message_id);
+          await saveMemory(sessionId, "assistant", partialText, sentPartial?.message_id, { transcript: buildTranscript() });
           appendRawLog(sessionId, "assistant", partialText, { messageId: sentPartial?.message_id });
+          saveTurnTrace(sessionId, { status: "stopped", userRequest: userPromptForFiles, steps, finalNote: partialText, turnId });
+          invalidateMemorySnapshot(sessionId);
           return;
         }
         checkpoint("stopped");
@@ -324,6 +489,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
       // 2. Fallback non-streaming jika stream gagal (dilengkapi Auto-Retry Exponential Backoff)
       if (!isStreamSuccess) {
+        contextTracker.noteRequest(estimateMessagesChars(currentMessages));
         try {
           const fallbackRes = await createChatCompletionWithRetry(
             client,
@@ -338,6 +504,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           if (fallbackRes._usedModel) {
             model = fallbackRes._usedModel;
           }
+          contextTracker.setModel(model);
+          if (fallbackRes.usage) contextTracker.noteUsage(fallbackRes.usage);
           const choice = fallbackRes.choices[0];
           assistantContent = choice.message?.content || "";
           assistantReasoning = extractDeltaText(choice.message?.reasoning_content || choice.message?.reasoning);
@@ -356,8 +524,22 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         }
       }
 
-      // Tidak ada tool call = jawaban final!
+      // Tidak ada tool call = jawaban final (kecuali ada arahan Live Steering yang baru masuk saat model menjawab!)
       if (!toolCalls || toolCalls.length === 0) {
+        if (turnState.steeringQueue.length > 0 && !turnState.cancelled) {
+          if (assistantContent.trim()) {
+            lastAssistantNote = assistantContent.trim();
+            currentMessages.push({
+              role: "assistant",
+              content: assistantContent,
+              ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+              ...(assistantReasoningDetails ? { reasoning_details: assistantReasoningDetails } : {})
+            });
+          }
+          await consumeSteeringQueue();
+          continue;
+        }
+        turnState.finishing = true;
         rawAnswer = assistantContent;
         finalReasoning = assistantReasoning;
         finalAnswerReceived = true;
@@ -384,6 +566,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         client,
         model,
         bot: ctx.bot,
+        shouldAbort: () => Boolean(turnState.cancelled),
         onMediaSent: (type) => {
           if (type === "photo") turnMediaSent.photos++;
           if (type === "file") turnMediaSent.files++;
@@ -437,9 +620,17 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           const result = results[i];
           const ok = !isFailedResult(result);
           const ringkas = firstResultLine(result);
-          steps.push({ n: item.stepNo, desc: item.langkah.slice(0, 140), ok, result: ringkas });
+          steps.push({
+            n: item.stepNo,
+            desc: item.langkah.slice(0, 140),
+            ok,
+            result: ringkas,
+            args: traceArgs(item.fnArgs),
+            ...(ok ? {} : { detail: failureDetail(result) })
+          });
           roundExecuted.push({ name: item.fnName, args: item.fnArgs, result, ok });
           currentMessages.push({ role: "tool", tool_call_id: item.toolCall.id, content: result });
+          originalToolOutputs.set(item.toolCall.id, result);
         }
 
         if (isPrivate) {
@@ -473,7 +664,14 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
           const ok = !isFailedResult(result);
           const ringkas = firstResultLine(result);
-          steps.push({ n: stepIndex, desc: langkah.slice(0, 140), ok, result: ringkas });
+          steps.push({
+            n: stepIndex,
+            desc: langkah.slice(0, 140),
+            ok,
+            result: ringkas,
+            args: traceArgs(fnArgs),
+            ...(ok ? {} : { detail: failureDetail(result) })
+          });
           roundExecuted.push({ name: fnName, args: fnArgs, result, ok });
 
           if (isPrivate) {
@@ -483,29 +681,49 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           }
 
           currentMessages.push({ role: "tool", tool_call_id: toolCall.id, content: result });
+          originalToolOutputs.set(toolCall.id, result);
         }
       }
 
-      // Smart Anti-Doom-Loop Check: tegur pada 3x pengulangan identik, rem darurat pada 6x pengulangan identik
-      const loopCheck = doomGuard.recordRound(roundExecuted);
-      if (loopCheck.status === "warn" && loopCheck.warningMessage) {
-        console.warn(`[Doom-Loop Guard] Sesi ${sessionId}: peringatan streak identik (${loopCheck.streak}x).`);
-        currentMessages.push({ role: "user", content: loopCheck.warningMessage });
-      } else if (loopCheck.status === "abort") {
-        console.warn(`[Doom-Loop Guard] Sesi ${sessionId}: menghentikan paksa loop macet (${loopCheck.reason})`);
-        doomLoopReason = loopCheck.reason;
-        break;
+      // Tarik arahan Live Steering yang masuk selama eksekusi tool agar langsung terbawa di ronde berikutnya
+      if (turnState.steeringQueue.length > 0 && !turnState.cancelled) {
+        await consumeSteeringQueue();
+      } else {
+        // Smart Anti-Doom-Loop Check: tegur pada 3x pengulangan identik, rem darurat pada 6x pengulangan identik
+        const loopCheck = doomGuard.recordRound(roundExecuted);
+        if (loopCheck.status === "warn" && loopCheck.warningMessage) {
+          console.warn(`[Doom-Loop Guard] Sesi ${sessionId}: peringatan streak identik (${loopCheck.streak}x).`);
+          currentMessages.push({ role: "user", content: loopCheck.warningMessage });
+        } else if (loopCheck.status === "abort") {
+          console.warn(`[Doom-Loop Guard] Sesi ${sessionId}: menghentikan paksa loop macet (${loopCheck.reason})`);
+          doomLoopReason = loopCheck.reason;
+          turnState.finishing = true;
+          break;
+        }
       }
 
-      pruneToolOutputsSlidingWindow(currentMessages, 8);
+      pruneToolOutputsBatchCacheSafe(currentMessages);
       await maybeCompressMidTurnMessages(currentMessages, {
         client,
         model,
-        sessionId
+        sessionId,
+        thresholdChars: contextTracker.thresholdChars(),
+        originalToolOutputs,
+        turnStartIdx: turnStartIndex()
       });
     }
 
+    turnState.finishing = true;
     stopTyping(typing);
+    if (finalAnswerReceived) {
+      saveTurnTrace(sessionId, {
+        status: "done",
+        userRequest: userPromptForFiles,
+        steps,
+        finalNote: cleanFileTags(rawAnswer || "").trim(),
+        turnId
+      });
+    }
     // Segarkan frozen snapshot di akhir giliran agar pembaruan memori yang ditulis selama giliran ini siap untuk giliran berikutnya
     invalidateMemorySnapshot(sessionId);
 
@@ -552,11 +770,16 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       showSteps: SHOW_STEPS_ON
     });
 
+    if (turnState.persistedPromises.length > 0) {
+      await Promise.allSettled(turnState.persistedPromises);
+    }
+
+    const transcript = buildTranscript();
     if (sent && sent.message_id) {
-      await saveMemory(sessionId, "assistant", answer, sent.message_id);
+      await saveMemory(sessionId, "assistant", answer, sent.message_id, { transcript });
       appendRawLog(sessionId, "assistant", answer, { messageId: sent.message_id });
     } else {
-      await saveMemory(sessionId, "assistant", answer);
+      await saveMemory(sessionId, "assistant", answer, null, { transcript });
       appendRawLog(sessionId, "assistant", answer);
     }
 
@@ -571,14 +794,20 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     // 5. Padatkan riwayat ke Summary di background jika obrolan sudah banyak
     triggerBackgroundCompaction(sessionId);
   } finally {
+    turnState.finishing = true;
     if (activeTurnSessions.get(sessionId) === turnState) activeTurnSessions.delete(sessionId);
   }
 }
 
 module.exports = {
   activeTurnSessions,
+  canSteerActiveTurn,
+  steerActiveTurn,
   pruneToolOutputsSlidingWindow,
+  pruneToolOutputsBatchCacheSafe,
   executeAICompletionAndReply,
   firstResultLine,
-  isFailedResult
+  isFailedResult,
+  traceArgs,
+  failureDetail
 };

@@ -103,6 +103,15 @@ function describeToolCall(name, args = {}) {
       return `daftar isi ${oneLine(args.path || ".", 40)}`;
     case "code_search":
       return `mencari kode "${oneLine(args.query, 45)}"${args.file_pattern ? ` (${oneLine(args.file_pattern, 15)})` : ""}`;
+    case "code_intel": {
+      const act = String(args.action || "symbols").toLowerCase();
+      const sym = oneLine(args.symbol || args.query || "", 35);
+      const tgt = oneLine(path.basename(args.path || "work"), 35);
+      if (act === "definition" || act === "def") return `mencari definisi simbol \`${sym}\``;
+      if (act === "references" || act === "refs") return `melacak referensi simbol \`${sym}\``;
+      if (act === "diagnostics" || act === "typecheck") return `menjalankan typecheck & diagnostik proyek (${tgt})`;
+      return `memetakan simbol AST (${tgt})`;
+    }
     case "system_info":
       return "mengecek kondisi server";
     case "start_web_preview":
@@ -172,6 +181,14 @@ function describeToolCall(name, args = {}) {
       const list = Array.isArray(args.tasks) ? args.tasks : [];
       const roles = list.map((t) => oneLine(t?.role || "agent", 12)).join(", ");
       return `menjalankan ${list.length} subagent paralel (${roles || "swarm"})`;
+    }
+    case "manage_worktree": {
+      const act = String(args.action || "list").toLowerCase();
+      const target = oneLine(args.agent_id || args.worktree_id || "semua", 20);
+      if (act === "merge") return `menggabungkan worktree ${target} ke repo utama`;
+      if (act === "diff") return `memeriksa diff worktree ${target}`;
+      if (act === "cleanup") return `membersihkan worktree ${target}`;
+      return "memeriksa daftar Git worktree aktif";
     }
     case "send_photo":
       return `mengirim foto ${oneLine(path.basename(args.file_path || ""), 30)} ke Telegram`;

@@ -13,14 +13,20 @@ Skill ini digunakan ketika user memberikan tugas besar, kompleks, berdurasi panj
 2. **Keahlian Khusus & Persona Ahli:**
    Subagent beroperasi dengan fokus 100% pada perannya tanpa terdistraksi oleh riwayat chat lain.
 
-## Cara Menggunakan Tool `delegate_task`
+## Cara Menggunakan Tool `delegate_task`, `delegate_parallel_tasks`, & `manage_worktree`
 Panggil tool `delegate_task` dengan parameter:
 - `role`: Nama peran subagent.
   - Preset standar: `"coder"`, `"researcher"`, `"tester"`, `"general"`.
   - **Peran Kustom Dinamis (Bebas):** Kamu bebas menciptakan peran baru apa pun sesuai kebutuhan (contoh: `"Cybersecurity Auditor"`, `"Data Analyst"`, `"Game Story Writer"`, `"DevOps Specialist"`, `"UI Designer"`, dll).
 - `role_description`: Deskripsi persona, keahlian khusus, dan standar output subagent (sangat disarankan diisi jika membuat peran kustom).
 - `task`: Instruksi tugas lengkap dan spesifik.
-- `max_rounds`: Batas ronde tool subagent (default: 10, maksimal: 20).
+- `resume_id`: ID subagent sebelumnya (`sub_xxxxxx`) bila ingin meminta revisi tanpa mengulang konteks dari nol.
+- `use_worktree`: Set `true` bila menugaskan beberapa coder di repo yang sama (`delegate_parallel_tasks`) agar masing-masing bekerja di Git Worktree terisolasi (`/workspace/.worktrees/<id>`).
+- `max_rounds`: Batas ronde tool subagent (default: 50, maksimal: 300, atau `0` untuk unlimited dengan Doom-Loop Guard).
+
+Setelah subagent yang memakai `use_worktree: true` selesai:
+1. Periksa daftar atau diff perubahan dengan `manage_worktree({ action: "list" })` atau `manage_worktree({ action: "diff", agent_id: "sub_xxxxxx" })`.
+2. Gabungkan otomatis ke repo utama sekaligus bersihkan worktree & branch sementara dengan `manage_worktree({ action: "merge", agent_id: "sub_xxxxxx" })`.
 
 ## Konvensi Folder Kerja Subagent
 - Seluruh eksperimen, source code, dan draft subagent ditaruh di:

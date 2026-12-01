@@ -196,8 +196,12 @@ function maskKey(key) {
   return key.slice(0, 7) + "..." + key.slice(-4);
 }
 
-function isOwner(msg) {
-  const senderId = String(msg.from?.id || "");
+function isOwner(msgOrUserId) {
+  if (msgOrUserId === null || msgOrUserId === undefined) return false;
+  const senderId =
+    typeof msgOrUserId === "object"
+      ? String(msgOrUserId.from?.id || "")
+      : String(msgOrUserId);
   return Boolean(OWNER_ID) && senderId === OWNER_ID;
 }
 

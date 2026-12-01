@@ -351,16 +351,23 @@ test("code_search, instant syntax checker pada file_write, dan createChatComplet
       updateConfig({ fallbackModels: prevFallbacks });
     }
 
-    // 6. computer_use (Virtual Desktop 1280x720): move mouse, list_tabs, screenshot
-    const moveRes = await executeTool("computer_use", { action: "move", x: 500, y: 300 }, ctx);
-    assert.match(moveRes, /\(500, 300\)/);
-    const shotRes = await executeTool(
-      "computer_use",
-      { action: "screenshot", send_to_chat: false, analyze_visual: false },
-      ctx
-    );
-    assert.match(shotRes, /Screenshot layar komputer berhasil diambil/);
-    assert.match(shotRes, /1280x720/);
+    // 6. computer_use (Virtual Desktop 1280x720): jalankan hanya bila daemon Docker tersedia di mesin uji
+    let hasDocker = false;
+    try {
+      require("child_process").execFileSync("docker", ["info"], { stdio: "ignore", timeout: 3000 });
+      hasDocker = true;
+    } catch (_) {}
+    if (hasDocker) {
+      const moveRes = await executeTool("computer_use", { action: "move", x: 500, y: 300 }, ctx);
+      assert.match(moveRes, /\(500, 300\)/);
+      const shotRes = await executeTool(
+        "computer_use",
+        { action: "screenshot", send_to_chat: false, analyze_visual: false },
+        ctx
+      );
+      assert.match(shotRes, /Screenshot layar komputer berhasil diambil/);
+      assert.match(shotRes, /1280x720/);
+    }
 
     // 7. sendMessageSafe auto-retry saat jaringan ke Telegram kedip (ETIMEDOUT)
     const botCtx = require("../bot/context");

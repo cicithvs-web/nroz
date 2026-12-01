@@ -26,7 +26,7 @@
  */
 
 const mcpManager = require("./mcpManager.js");
-const { runSubagent, runParallelSubagents } = require("./subagentManager.js");
+const { runSubagent, runParallelSubagents, toolManageWorktree } = require("./subagentManager.js");
 const { TOOL_DEFINITIONS } = require("./tools/definitions");
 const { describeToolCall } = require("./tools/describe");
 const shell = require("./tools/shell");
@@ -34,6 +34,7 @@ const processSession = require("./tools/processSession");
 const codeRpc = require("./tools/codeRpc");
 const web = require("./tools/web");
 const files = require("./tools/files");
+const codeIntel = require("./tools/codeIntel");
 const visionDoc = require("./tools/visionDoc");
 const telegramActions = require("./tools/telegramActions");
 const skillsHub = require("./tools/skillsHub");
@@ -48,6 +49,8 @@ const ask = require("./tools/ask");
 const videoRef = require("./tools/videoRef");
 const computer = require("./tools/computer");
 const todo = require("./tools/todo");
+const ctx = require("./bot/context");
+const { runPreToolUseHooks, runPostToolUseHooks } = require("./lib/toolHooks");
 
 /**
  * Tool: delegate_task (Resumable Subagent + Model Routing + Git Worktree Isolation)
@@ -62,8 +65,12 @@ async function toolDelegateTask({
   worktree_repo,
   max_rounds,
   sessionId,
+  chatId,
+  threadId,
+  bot,
   client,
   model,
+  shouldAbort,
   onSubagentProgress
 }) {
   if (!task) return "❌ Parameter 'task' (instruksi tugas) wajib diisi.";
@@ -78,9 +85,13 @@ async function toolDelegateTask({
       useWorktree: Boolean(use_worktree),
       worktreeRepo: worktree_repo || "/workspace/work",
       sessionId: sessionId || "default",
+      chatId,
+      threadId,
+      bot,
       maxRounds: max_rounds ?? 50,
       client,
       model,
+      shouldAbort,
       onProgress: onSubagentProgress,
       executeTool,
       allToolDefinitions: getAllToolDefinitions(sessionId)
@@ -104,8 +115,12 @@ async function toolDelegateParallelTasks({
   use_worktree,
   worktree_repo,
   sessionId,
+  chatId,
+  threadId,
+  bot,
   client,
   model,
+  shouldAbort,
   onSubagentProgress
 }) {
   if (!Array.isArray(tasks) || tasks.length === 0) {
@@ -117,8 +132,12 @@ async function toolDelegateParallelTasks({
       useWorktree: Boolean(use_worktree),
       worktreeRepo: worktree_repo || "/workspace/work",
       sessionId: sessionId || "default",
+      chatId,
+      threadId,
+      bot,
       client,
       model,
+      shouldAbort,
       onProgress: onSubagentProgress,
       executeTool,
       allToolDefinitions: getAllToolDefinitions(sessionId)
@@ -158,6 +177,7 @@ const TOOL_HANDLERS = {
   apply_patch: files.toolApplyPatch,
   file_list: files.toolFileList,
   code_search: files.toolCodeSearch,
+  code_intel: codeIntel.toolCodeIntel,
   workspace_undo: files.toolWorkspaceUndo,
   todo_list: todo.toolTodoList,
   vision_analyze: visionDoc.toolVisionAnalyze,
@@ -185,6 +205,7 @@ const TOOL_HANDLERS = {
   search_raw_memory: memory.toolSearchRawMemory,
   delegate_task: toolDelegateTask,
   delegate_parallel_tasks: toolDelegateParallelTasks,
+  manage_worktree: toolManageWorktree,
   send_photo: files.toolSendPhoto,
   send_file: files.toolSendFile,
   read_skill: skills.toolReadSkill,
@@ -203,21 +224,41 @@ const CONTEXT_KEYS = [
   "client",
   "model",
   "bot",
+  "shouldAbort",
   "onMediaSent",
   "onSubagentProgress"
 ];
 
 async function executeTool(name, args, context = {}) {
   try {
-    if (mcpManager.hasMcpTool(name)) {
-      const mcpArgs = typeof args === "object" && args !== null ? { ...args } : {};
-      return await mcpManager.callMcpTool(name, mcpArgs, context);
+    const rawUserArgs = typeof args === "object" && args !== null ? { ...args } : {};
+    for (const key of CONTEXT_KEYS) {
+      delete rawUserArgs[key];
     }
 
-    const safeArgs = typeof args === "object" && args !== null ? { ...args } : {};
-    for (const key of CONTEXT_KEYS) {
-      delete safeArgs[key];
-      if (context && context[key] !== undefined) safeArgs[key] = context[key];
+    const hookCtx = {
+      ...context,
+      _hasBot: Boolean(context?.bot || ctx.bot)
+    };
+    const pre = await runPreToolUseHooks({
+      toolName: name,
+      args: rawUserArgs,
+      context: hookCtx,
+      askUserFn: context?._askUserFn || ask.toolAskUser
+    });
+    if (!pre.allowed) {
+      return pre.blockedMessage || `⛔ Eksekusi tool '${name}' diblokir oleh kebijakan PreToolUse.`;
+    }
+    const vettedArgs = pre.args || rawUserArgs;
+
+    if (mcpManager.hasMcpTool(name)) {
+      const mcpOut = await mcpManager.callMcpTool(name, vettedArgs, context);
+      return await runPostToolUseHooks({
+        toolName: name,
+        args: vettedArgs,
+        result: mcpOut,
+        context: hookCtx
+      });
     }
 
     const handler = TOOL_HANDLERS[name];
@@ -225,8 +266,20 @@ async function executeTool(name, args, context = {}) {
       return `❌ Tool '${name}' tidak ditemukan. Tool yang tersedia: ${Object.keys(TOOL_HANDLERS).join(", ")}`;
     }
 
+    const safeArgs = { ...vettedArgs };
+    for (const key of CONTEXT_KEYS) {
+      delete safeArgs[key];
+      if (context && context[key] !== undefined) safeArgs[key] = context[key];
+    }
+
     const result = await handler(safeArgs);
-    return typeof result === "string" ? result : String(result);
+    const strResult = typeof result === "string" ? result : String(result);
+    return await runPostToolUseHooks({
+      toolName: name,
+      args: vettedArgs,
+      result: strResult,
+      context: hookCtx
+    });
   } catch (err) {
     return `❌ Error tak terduga saat menjalankan tool '${name}': ${err.message}`;
   }

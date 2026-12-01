@@ -487,6 +487,53 @@ const TOOL_DEFINITIONS = [
     },
   },
 
+  // --- h3) code_intel (Semantic Code Intelligence: AST Symbols, Go-to-Def, References, Cross-File Diagnostics) ---
+  {
+    type: "function",
+    function: {
+      name: "code_intel",
+      description:
+        "Code Intelligence semantik ala LSP / Claude Code / Cursor untuk memetakan kode secara cepat & memverifikasi tipe lintas-file: " +
+        "1) 'symbols' — ekstrak daftar class/method/function/interface/type/export beserta nomor baris pada 1 file ATAU peta simbol seluruh folder proyek; " +
+        "2) 'definition' — lompat langsung ke deklarasi AST sebuah simbol (fungsi/class/tipe); " +
+        "3) 'references' — temukan seluruh referensi kata-utuh simbol lintas file (dikelompokkan ke DEFINITION, IMPORT/EXPORT, USAGE); " +
+        "4) 'diagnostics' — jalankan pengecekan tipe & kompilasi LINTAS FILE (TypeScript/JS Program typecheck + Python AST/import check) untuk menangkap bug argumen, properti hilang, atau tipe meleset!",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["symbols", "definition", "references", "diagnostics"],
+            description:
+              "Jenis operasi: 'symbols' (outline file / repo symbol map), 'definition' (cari deklarasi simbol), 'references' (cari semua pemakaian simbol), atau 'diagnostics' (typecheck lintas file).",
+          },
+          path: {
+            type: "string",
+            description:
+              "Path file atau direktori target di workspace (default: '/workspace/work'). Untuk 'symbols', isi path file untuk outline detail atau path folder untuk peta simbol repo.",
+          },
+          symbol: {
+            type: "string",
+            description: "Wajib untuk action='definition' dan 'references': nama simbol (fungsi, class, interface, variabel) yang dicari.",
+          },
+          check_js: {
+            type: "boolean",
+            description: "Opsional untuk action='diagnostics' (default: false pada repo TS, otomatis true pada repo JS murni). Paksa typecheck juga pada file .js/.jsx.",
+          },
+          max_files: {
+            type: "number",
+            description: "Opsional untuk action='symbols' pada folder (default: 25, maks: 60).",
+          },
+          max_results: {
+            type: "number",
+            description: "Opsional untuk action='references' (default: 40, maks: 100).",
+          },
+        },
+        required: ["action"],
+      },
+    },
+  },
+
   // --- i) http_request ---
   {
     type: "function",
@@ -1028,6 +1075,53 @@ const TOOL_DEFINITIONS = [
           },
         },
         required: ["tasks"],
+      },
+    },
+  },
+
+  // --- r3) manage_worktree (Git Worktree Lifecycle: list / diff / merge / cleanup) ---
+  {
+    type: "function",
+    function: {
+      name: "manage_worktree",
+      description:
+        "Mengelola siklus hidup Git Worktree subagent di '/workspace/.worktrees/<agent_id>' (ala Codex & Claude Code worktrees): " +
+        "melihat daftar worktree aktif ('list'), memeriksa perubahan kode ('diff'), menggabungkan otomatis hasil kerja subagent ke repo utama beserta pembersihan branch ('merge'), atau membersihkan worktree sisa ('cleanup').",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "diff", "merge", "cleanup"],
+            description:
+              "Operasi worktree: 'list' (daftar semua worktree sesi), 'diff' (lihat perubahan dibanding HEAD repo utama), 'merge' (auto-commit jika perlu + merge ke repo utama + hapus worktree), atau 'cleanup' (hapus worktree & branch).",
+          },
+          agent_id: {
+            type: "string",
+            description:
+              "ID subagent pemilik worktree (misal 'sub_a1b2c3'). Untuk action='cleanup', isi 'all' atau kosongkan bila ingin membersihkan seluruh worktree yang sudah bersih.",
+          },
+          auto_commit: {
+            type: "boolean",
+            description:
+              "Khusus action='merge' (default: true). Jika true, file yang belum di-commit di worktree otomatis di-commit sebelum digabungkan.",
+          },
+          commit_message: {
+            type: "string",
+            description: "Opsional. Pesan commit khusus saat auto_commit berjalan pada action='merge'.",
+          },
+          cleanup: {
+            type: "boolean",
+            description:
+              "Khusus action='merge' (default: true). Jika true, folder worktree & branch sementara dihapus otomatis setelah merge sukses.",
+          },
+          force: {
+            type: "boolean",
+            description:
+              "Khusus action='cleanup' (default: false). Set true hanya bila sengaja ingin membuang worktree yang belum di-merge.",
+          },
+        },
+        required: ["action"],
       },
     },
   },

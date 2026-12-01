@@ -18,17 +18,19 @@ const {
   handleAccessDenied
 } = require("./access");
 const { buildMessagesWithSystem } = require("./prompt");
-const { executeAICompletionAndReply } = require("./agentLoop");
+const { executeAICompletionAndReply, canSteerActiveTurn, steerActiveTurn } = require("./agentLoop");
 const { runQueued } = require("./queuedTurn");
 const { saveMemory, getHistoryForAI, getReplyContext, isChatPaused } = require("../dbHelper.js");
 const { ensureWorkspaceStructure, appendRawLog } = require("../workspaceMemoryManager.js");
 const { transcribeAudio } = require("../voiceManager.js");
 const { resolveInWorkspace } = require("../lib/pathGuard");
 const { isOwner } = require("./config");
+const { getTurnHistoryBudget } = require("./contextBudget");
 const { handleRestore } = require("./dbBackup");
 const { takePendingAskAnswer, takePendingAskMedia, pendingAskCount } = require("../tools/ask");
 const { ingestFileBuffer, ingestChatMessage } = require("./knowledge");
 const { defaultMediaBatcher, allocateUniqueUploadName } = require("../lib/mediaBatcher");
+const { toolReactMessage } = require("../tools/telegramActions");
 
 /**
  * Menyimpan file kiriman user ke workspace dari HOST. Sandbox bisa menaruh symlink
@@ -47,6 +49,25 @@ function writeUploadSafely(sessionId, hostPath, data) {
 }
 
 function registerHandlers(bot) {
+  async function formatIncomingUserText(msg, sessionId) {
+    let userText = msg.text || "";
+    const BOT_USERNAME = ctx.botUsername;
+    if (BOT_USERNAME) {
+      userText = userText.replace(new RegExp(`@${BOT_USERNAME}\\b`, "gi"), "").trim() || userText;
+    }
+
+    if (msg.reply_to_message) {
+      const isTopicRoot = msg.message_thread_id && msg.reply_to_message.message_id === msg.message_thread_id;
+      if (!isTopicRoot) {
+        const replied = await getReplyContext(sessionId, msg.reply_to_message.message_id);
+        if (replied) {
+          userText = `Pesan yang direply:\n\n${replied.content}\n\nPesan baru:\n\n${userText}`;
+        }
+      }
+    }
+    return userText;
+  }
+
   // === HANDLER TEKS ===
   bot.on("message", async (msg) => {
     if (msg.from && msg.from.is_bot) return; // [FIX] Mencegah infinite loop bot spam
@@ -78,27 +99,42 @@ function registerHandlers(bot) {
 
     if (!msg.text) return;
     const chatId = msg.chat.id;
+
+    // Mid-Turn Live Steering (gaya Claude Code / Codex): jika loop AI sedang berjalan di sesi ini,
+    // suntikkan arahan baru langsung ke ronde berikutnya tanpa harus mengantre sampai selesai!
+    if (canSteerActiveTurn(sessionId)) {
+      try {
+        const steeredText = await formatIncomingUserText(msg, sessionId);
+        const accepted = steerActiveTurn(sessionId, {
+          text: steeredText,
+          messageId: msg.message_id,
+          persistFn: () => {
+            appendRawLog(sessionId, "user", steeredText, { messageId: msg.message_id, steered: true });
+            ingestChatMessage(sessionId, "user", steeredText).catch((e) =>
+              console.warn("[Knowledge] ingest steered chat gagal:", e.message)
+            );
+            return saveMemory(sessionId, "user", steeredText, msg.message_id);
+          }
+        });
+        if (accepted) {
+          toolReactMessage({
+            emoji: "🫡",
+            chatId,
+            messageId: msg.message_id,
+            bot
+          }).catch(() => {});
+          return;
+        }
+      } catch (steerErr) {
+        console.warn("[Live Steering] Gagal menyisipkan arahan, lanjut ke antrean reguler:", steerErr.message);
+      }
+    }
+
     await runQueued(msg, sessionId, async () => {
       let typing;
       try {
         typing = startTyping(chatId, msg.message_thread_id);
-        let userText = msg.text;
-
-        // Bersihkan mention bot dari userText jika ada
-        const BOT_USERNAME = ctx.botUsername;
-        if (BOT_USERNAME) {
-          userText = userText.replace(new RegExp(`@${BOT_USERNAME}\\b`, "gi"), "").trim() || userText;
-        }
-
-        if (msg.reply_to_message) {
-          const isTopicRoot = msg.message_thread_id && msg.reply_to_message.message_id === msg.message_thread_id;
-          if (!isTopicRoot) {
-            const replied = await getReplyContext(sessionId, msg.reply_to_message.message_id);
-            if (replied) {
-              userText = `Pesan yang direply:\n\n${replied.content}\n\nPesan baru:\n\n${userText}`;
-            }
-          }
-        }
+        const userText = await formatIncomingUserText(msg, sessionId);
 
         await saveMemory(sessionId, "user", userText, msg.message_id);
         appendRawLog(sessionId, "user", userText, { messageId: msg.message_id });
@@ -110,7 +146,7 @@ function registerHandlers(bot) {
         await executeAICompletionAndReply({
           msg,
           sessionId,
-          messages: buildMessagesWithSystem(await getHistoryForAI(sessionId, 12), sessionId),
+          messages: buildMessagesWithSystem(await getHistoryForAI(sessionId, getTurnHistoryBudget()), sessionId),
           userPromptForFiles: userText,
           typing
         });
@@ -298,7 +334,7 @@ function registerHandlers(bot) {
             messageId: firstMsg.message_id
           });
 
-          const currentHistory = await getHistoryForAI(sessionId, 12);
+          const currentHistory = await getHistoryForAI(sessionId, getTurnHistoryBudget());
           await executeAICompletionAndReply({
             msg: firstMsg,
             sessionId,
@@ -344,7 +380,7 @@ function registerHandlers(bot) {
               }
             ];
 
-            const currentHistory = await getHistoryForAI(sessionId, 12);
+            const currentHistory = await getHistoryForAI(sessionId, getTurnHistoryBudget());
             await executeAICompletionAndReply({
               msg: firstMsg,
               sessionId,
@@ -453,7 +489,7 @@ function registerHandlers(bot) {
             { messageId: firstMsg.message_id }
           );
 
-          const currentHistory = await getHistoryForAI(sessionId, 12);
+          const currentHistory = await getHistoryForAI(sessionId, getTurnHistoryBudget());
           await executeAICompletionAndReply({
             msg: firstMsg,
             sessionId,
@@ -515,7 +551,7 @@ function registerHandlers(bot) {
         await saveMemory(sessionId, "user", memSummary);
         appendRawLog(sessionId, "user", memSummary, { messageId: firstMsg.message_id });
 
-        const currentHistory = await getHistoryForAI(sessionId, 12);
+        const currentHistory = await getHistoryForAI(sessionId, getTurnHistoryBudget());
         const userMessageObj =
           visionParts.length > 0
             ? { role: "user", content: [{ type: "text", text: multiPrompt }, ...visionParts] }
@@ -672,7 +708,7 @@ function registerHandlers(bot) {
           (promptCaption ? `• Catatan caption: "${promptCaption}"\n` : "") +
           `\nInstruksi AI Agent: User menyampaikan pesan di atas melalui rekaman suara. Tanggapi, jawab, atau eksekusi instruksinya secara cerdas, ramah, dan solutif.`;
 
-        const currentHistory = await getHistoryForAI(sessionId, 12);
+        const currentHistory = await getHistoryForAI(sessionId, getTurnHistoryBudget());
         await executeAICompletionAndReply({
           msg,
           sessionId,
@@ -772,7 +808,7 @@ function registerHandlers(bot) {
           { messageId: msg.message_id }
         );
 
-        const currentHistory = await getHistoryForAI(sessionId, 12);
+        const currentHistory = await getHistoryForAI(sessionId, getTurnHistoryBudget());
         await executeAICompletionAndReply({
           msg,
           sessionId,

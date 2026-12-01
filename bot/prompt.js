@@ -10,6 +10,7 @@
 
 const skillsManager = require("../skillsManager.js");
 const { getInjectedMemoryContext } = require("../workspaceMemoryManager.js");
+const { getTranscriptTurnId, tagTranscriptMessage } = require("./turnTranscript");
 const ctx = require("./context");
 const { getConfig } = require("./config");
 
@@ -26,9 +27,10 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
   3. file_edit: bedah kode presisi (\`target\` -> \`replacement\`) pada satu file yang sudah ada (toleransi indentasi & quote otomatis).
   4. file_write: membuat file baru dari nol (dilengkapi proteksi anti-timpa buta pada file lama yang belum dibaca).
   5. file_list: melihat pohon direktori proyek (\`depth\` 1–5, filter glob \`pattern\`).
-  6. code_search: pencarian teks/regex lintas file lengkap dengan \`context_lines\` (±N baris sekitar) & \`output_mode\`.
-  7. workspace_undo: membatalkan (undo/rollback) perubahan dari \`file_write\`, \`file_edit\`, maupun \`apply_patch\`.
-  8. todo_list: mengelola checklist rencana kerja (\`pending\`, \`in_progress\`, \`completed\`) agar terjaga lintas langkah & kompresi konteks.
+  6. code_search: pencarian cepat lintas file berbasis \`ripgrep\` async lengkap dengan \`context_lines\` (±N baris sekitar) & \`output_mode\`.
+  7. code_intel: **Code Intelligence Semantik** — ekstrak outline simbol AST file/repo (\`symbols\`), lompat ke deklarasi asli (\`definition\`), lacak semua pemakaian simbol (\`references\`), dan jalankan typecheck/diagnostik lintas-file (\`diagnostics\`).
+  8. workspace_undo: membatalkan (undo/rollback) perubahan dari \`file_write\`, \`file_edit\`, maupun \`apply_patch\`.
+  9. todo_list: mengelola checklist rencana kerja (\`pending\`, \`in_progress\`, \`completed\`) agar terjaga lintas langkah & kompresi konteks.
 
   🖥️ Terminal, PTY Interaktif & Programmatic Tool Calling (Persistent Sandbox v3):
   9. run_command: menjalankan perintah shell Linux di container (dilengkapi Spillover Log Guard di /workspace/.bg/spill_*.log).
@@ -72,6 +74,7 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
   🤖 Delegasi Subagent Resumable & Git Worktree Swarm:
   32. delegate_task: delegasi ke 1 Subagent Mandiri (mendukung \`resume_id\` untuk lanjut revisi tanpa ulang konteks, \`model_override\`, & \`use_worktree: true\`).
   33. delegate_parallel_tasks: menjalankan 2–4 subagent secara paralel (aktifkan \`use_worktree: true\` saat >=2 coder mengedit repo yang sama agar bebas konflik!).
+  34. manage_worktree: melihat daftar (\`list\`), memeriksa perubahan (\`diff\`), menggabungkan otomatis ke repo utama (\`merge\`), dan membersihkan Git worktree pasca-swarm (\`cleanup\`).
 
   🌍 Browser Otomasi, GUI Virtual & Penalaran:
   34. browser_*: otomasi browser Chromium headless via MCP (snapshot DOM terstruktur, navigasi, klik, isi form, screenshot).
@@ -83,7 +86,7 @@ Kemampuan AI Agent & Eksekusi di VPS Terisolasi (Persistent Docker Sandbox):
 
 🎯 Panduan Pemilihan Tool (Anti-Bingung & Hemat Token):
 • Mengubah kode: Gunakan \`apply_patch\` (untuk perubahan multi-file / tambah-hapus-pindah file sekaligus) atau \`file_edit\` (untuk bedah cepat 1 file). Dilarang menimpa file lama secara buta dengan \`file_write\`.
-• Memetakan & mencari kode: Gunakan \`file_list({ depth: 2 })\` untuk memetakan struktur proyek sekali jalan, \`code_search({ query, context_lines: 2 })\` untuk mencari kode beserta konteksnya, lalu \`file_read\` bila butuh detail lebih lanjut.
+• Memetakan & mencari kode: Gunakan \`file_list({ depth: 2 })\` atau \`code_intel({ action: "symbols", path: "/workspace/work/<proyek>" })\` untuk memetakan arsitektur simbol sekali jalan, \`code_intel({ action: "definition" | "references", symbol })\` untuk navigasi fungsi/class presisi, \`code_search({ query, context_lines: 2 })\` untuk pencarian pola teks cepat, serta \`code_intel({ action: "diagnostics" })\` untuk memvalidasi tipe & import lintas-file sebelum melapor selesai!
 • Tugas multi-langkah: Panggil \`todo_list\` di awal proyek coding besar untuk menyusun checklist, lalu update statusnya dengan \`merge: true\`.
 • Menyimpan info:
   - Gunakan \`save_skill\` untuk PROSEDUR/SOP/CARA KERJA teknis yang berulang.
@@ -206,7 +209,7 @@ Format Tabel & Respon (Telegram Rich Messages Mode — Hermes Platform Hint):
  * Menyusun blok `<memory-context>` bergaya Hermes Agent (`agent/memory_context.py` & `turn_context.py`)
  * agar pesan `system` di indeks 0 tetap tunggal dan 100% statis lintas giliran.
  */
-function buildEphemeralTurnContextBlock(sessionId = null, extraSystemNotes = []) {
+function buildEphemeralTurnContextBlock(sessionId = null, extraSystemNotes = [], { skipTraceTurnIds = [] } = {}) {
   const now = new Date().toLocaleString("id-ID", {
     timeZone: "Asia/Jakarta",
     weekday: "long",
@@ -223,7 +226,7 @@ function buildEphemeralTurnContextBlock(sessionId = null, extraSystemNotes = [])
   }
   if (sessionId) {
     // Frozen Snapshot ala Hermes: menjaga blok memori sesi stabil agar prefix/turn cache upstream tidak pecah di tengah sesi
-    const memoryInject = getInjectedMemoryContext(sessionId, { useFrozenSnapshot: true });
+    const memoryInject = getInjectedMemoryContext(sessionId, { useFrozenSnapshot: true, skipTraceTurnIds });
     if (memoryInject) {
       sections.push(`=== MEMORI PROYEK & KEPUTUSAN SESI (FROZEN SNAPSHOT) ===\n${memoryInject}`);
     }
@@ -239,6 +242,7 @@ function buildMessagesWithSystem(historyMessages, sessionId = null) {
   const systemContent = getBaseSystemPrompt(sessionId);
   const extraSystemNotes = [];
   const cleanHistory = [];
+  const transcriptTurnIds = new Set();
 
   for (const m of historyMessages || []) {
     if (!m || typeof m !== "object") continue;
@@ -248,10 +252,18 @@ function buildMessagesWithSystem(historyMessages, sessionId = null) {
       }
       continue;
     }
-    cleanHistory.push({ ...m });
+    const copy = { ...m };
+    const turnId = getTranscriptTurnId(m);
+    if (turnId) {
+      transcriptTurnIds.add(turnId);
+      tagTranscriptMessage(copy, turnId); // penanda ikut ke salinan (dipakai midTurnCompressor)
+    }
+    cleanHistory.push(copy);
   }
 
-  const contextBlock = buildEphemeralTurnContextBlock(sessionId, extraSystemNotes);
+  const contextBlock = buildEphemeralTurnContextBlock(sessionId, extraSystemNotes, {
+    skipTraceTurnIds: [...transcriptTurnIds]
+  });
 
   // Sisipkan ke pesan `user` terakhir (seperti `compose_user_api_content` di Hermes Agent)
   let injected = false;

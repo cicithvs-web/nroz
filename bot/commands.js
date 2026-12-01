@@ -16,6 +16,7 @@ const {
   maskKey,
   isOwner
 } = require("./config");
+const { getTurnHistoryBudget } = require("./contextBudget");
 const { HERMES_VERSION, hermesUserAgent, resolveHermesApiMode } = require("../lib/hermesClient");
 const { replyText, startTyping, stopTyping } = require("./send");
 const { turnQueue } = require("./turnQueue");
@@ -41,7 +42,8 @@ const skillsManager = require("../skillsManager.js");
 const webhookManager = require("../webhookManager.js");
 const { cancelPendingAsks } = require("../tools/ask");
 const { clearSessionTodos } = require("../tools/todo");
-const { invalidateMemorySnapshot } = require("../workspaceMemoryManager.js");
+const { invalidateMemorySnapshot, clearTurnTraces } = require("../workspaceMemoryManager.js");
+const { getApprovalMode, setSessionApprovalMode, clearSessionApprovals } = require("../lib/toolHooks");
 const {
   startDesktopTunnel,
   stopDesktopTunnel,
@@ -60,7 +62,9 @@ const PUBLIC_COMMANDS = [
   { command: "start", description: "Menu utama dan daftar fitur" },
   { command: "newtopic", description: "Mulai topik baru (bersihkan konteks obrolan)" },
   { command: "stop", description: "Hentikan pekerjaan AI yang sedang berjalan" },
+  { command: "approval", description: "🛡️ Mode konfirmasi keamanan tool (smart/strict/off)" },
   { command: "tasks", description: "Lihat & batalkan pengingat dan pemantau web" },
+  { command: "canceltask", description: "Batalkan tugas atau pengingat berdasarkan ID" },
   { command: "workspace", description: "Daftar file di workspace kamu" },
   { command: "desktop", description: "🖥️ Buka Layar Komputer Virtual (Live Web Desktop)" },
   { command: "stopdesktop", description: "🛑 Tutup link publik Live Desktop" },
@@ -182,10 +186,10 @@ function registerCommands(bot) {
     }
 
     let text =
-      "Halo! Saya *Nroz AI Agent* 🤖\n\nSiap membantumu berdiskusi, mengeksekusi kode, memeriksa server VPS, browsing internet, mengelola proyek coding di *Persistent Docker Sandbox* terisolasi, serta berbagai fitur canggih:\n• 🎙️ *Voice Note Transcriber* (bicara langsung via pesan suara)\n• 📊 *Data Analyst & Auto Chart* (grafik & visualisasi data otomatis)\n• 🎥 *Remotion React Video Creator* (bikin video MP4 animasi dari React)\n• 🌐 *Instant Web Preview* (link publik HTTPS live via Cloudflare Tunnel)\n• ⏰ *Pengingat & Pemantau Web* (Reminder & Server Watchdog)\n• 🎬 *Media Downloader & Converter* (yt-dlp & ffmpeg)\n\n*Perintah Tersedia:*\n• /newtopic : Mulai obrolan / topik baru\n• /workspace : Cek daftar file di folder server kamu\n• /sandbox : Cek status container sandbox Docker kamu\n• /resetsandbox : Reset container sandbox jika terjadi error\n• /tasks : Cek jadwal pengingat & pemantau web aktif\n• /clean : Hapus & bersihkan file di workspace kamu\n• /summary : Lihat ringkasan memori percakapan\n• /pause & /resume : Jeda / aktifkan respon bot";
+      "Halo! Saya *Nroz AI Agent* 🤖\n\nSiap membantumu berdiskusi, mengeksekusi kode, memeriksa server VPS, browsing internet, mengelola proyek coding di *Persistent Docker Sandbox* terisolasi, serta berbagai fitur canggih:\n• 🎙️ *Voice Note Transcriber* (bicara langsung via pesan suara)\n• 📊 *Data Analyst & Code Intelligence* (`code_intel` AST, `ripgrep`, & grafik otomatis)\n• 🎥 *Remotion React Video Creator* (bikin video MP4 animasi dari React)\n• 🌐 *Instant Web Preview & Live Desktop* (link publik HTTPS & `noVNC` via Cloudflare Tunnel)\n• ⏰ *Pengingat & Self-Healing Watchdog* (Reminder, Cron Agent, & Pemantau Server)\n• 🎬 *Media Downloader & Converter* (yt-dlp & ffmpeg)\n\n*Perintah Tersedia:*\n• /newtopic : Mulai obrolan / topik baru\n• /stop : Hentikan pekerjaan AI yang sedang berjalan\n• /approval : Cek / atur mode gerbang keamanan tool (`smart`/`strict`/`off`)\n• /workspace : Cek daftar file di folder server kamu\n• /desktop & /stopdesktop : Buka / tutup layar komputer virtual live (`noVNC`)\n• /sandbox & /resetsandbox : Cek status atau reset container sandbox Docker\n• /tasks & /canceltask : Cek atau batalkan jadwal pengingat & pemantau web\n• /skills & /learn : Lihat katalog skill AI atau simpan skill baru\n• /summary : Lihat ringkasan memori percakapan\n• /clean : Hapus & bersihkan file di workspace kamu\n• /pause & /resume : Jeda / aktifkan respon bot";
     if (isOwner(msg)) {
       text +=
-        "\n\n👑 *Menu Khusus Owner:*\n• /config : Cek & kelola Model, Base URL, dan API Key\n• /cleanall : Bersihkan semua workspace > 3 hari\n• /approve <id> : Izinkan user manual\n• /reject <id> : Tolak/cabut user manual\n• /backup : Backup database (file .sql)\n• /backupfull : Backup penuh database + workspace (.tar.gz)\n• /restore : Restore database dari file backup";
+        "\n\n👑 *Menu Khusus Owner:*\n• /config : Cek & kelola Model, Fallback, Base URL, API Mode, Reasoning, & API Key\n• /setmodel, /setfallback, /setbaseurl, /setapimode, /setreasoning, /setapikey, /resetconfig\n• /hooks, /addhook, /delhook, /webhookurl : Kelola endpoint webhook masuk\n• /cleanall : Bersihkan semua workspace > 3 hari\n• /approve <id> & /reject <id> : Izinkan / cabut akses user\n• /backup, /backupfull, & /restore : Backup & restore database/workspace";
     }
     await replyText(msg, text);
   });
@@ -409,6 +413,48 @@ function registerCommands(bot) {
     }
   });
 
+  // --- PERINTAH MODE KEBIJAKAN PERSETUJUAN PRETOOLUSE (/approval) ---
+  bot.onText(/^\/approval(?:@\w+)?(?:\s+(\S+))?$/, async (msg, match) => {
+    if (msg.from && msg.from.is_bot) return;
+
+    const access = await checkUserAccess(msg);
+    if (!access.allowed) {
+      return handleAccessDenied(msg, access.status);
+    }
+
+    const sessionId = getSessionId(msg);
+    const arg = (match && match[1] ? match[1] : "").trim().toLowerCase();
+
+    if (!arg) {
+      const current = getApprovalMode(sessionId);
+      await replyText(
+        msg,
+        `🛡️ *Mode PreToolUse Approval Sesi Ini:* \`${current}\`\n\n` +
+          `Gunakan \`/approval <mode>\` untuk mengubah:\n` +
+          `• \`smart\` *(default)* — coding normal bebas; hanya konfirmasi \`git push --force\`, \`rm -rf\` root workspace, \`npm/cargo publish\`, & deploy prod.\n` +
+          `• \`strict\` — konfirmasi tambahan untuk semua \`git push\`, SSH eksternal, & HTTP mutasi.\n` +
+          `• \`off\` — full-auto tanpa konfirmasi (tetap memblokir fork bomb & SSRF metadata).\n` +
+          `• \`reset\` — kembali ke nilai bawaan \`.env\` & hapus whitelist sesi.`
+      );
+      return;
+    }
+
+    if (arg === "off" && !isOwner(msg)) {
+      await replyText(msg, "⛔ Hanya Owner yang dapat menonaktifkan gerbang keamanan (`/approval off`).");
+      return;
+    }
+
+    try {
+      if (arg === "reset" || arg === "default") {
+        clearSessionApprovals(sessionId);
+      }
+      const next = setSessionApprovalMode(sessionId, arg);
+      await replyText(msg, `✅ Mode PreToolUse Approval untuk sesi ini diatur ke: *${next}*`);
+    } catch (err) {
+      await replyText(msg, `❌ ${err.message}`);
+    }
+  });
+
   bot.onText(/^\/newtopic(?:@\w+)?$/, async (msg) => {
     if (msg.from && msg.from.is_bot) return; // Cegah bot merespons bot
 
@@ -420,6 +466,8 @@ function registerCommands(bot) {
     const sessionId = getSessionId(msg);
     await newTopic(sessionId);
     clearSessionTodos(sessionId);
+    clearTurnTraces(sessionId);
+    clearSessionApprovals(sessionId);
     invalidateMemorySnapshot(sessionId);
 
     // Jika dipanggil di dalam Forum Topic Supergroup, coba hapus forum topic di Telegram secara otomatis
@@ -515,7 +563,7 @@ function registerCommands(bot) {
         await executeAICompletionAndReply({
           msg,
           sessionId,
-          messages: buildMessagesWithSystem(await getHistoryForAI(sessionId, 12), sessionId),
+          messages: buildMessagesWithSystem(await getHistoryForAI(sessionId, getTurnHistoryBudget()), sessionId),
           userPromptForFiles: promptInstruction,
           typing
         });
@@ -602,6 +650,7 @@ function registerCommands(bot) {
 • *Fallback Model:* ${fbDisplay}
 • *Base URL:* \`${currentConfig.baseUrl || "(belum diatur)"}\`
 • *API Key:* \`${maskKey(currentConfig.apiKey)}\`
+• *PreToolUse Approval:* \`${getApprovalMode(getSessionId(msg))}\`
 • *Owner ID:* \`${OWNER_ID}\`
 
 *Perintah untuk mengubah:*
@@ -620,6 +669,9 @@ Contoh: \`/setapimode auto\`
 
 • \`/setreasoning <auto|none|low|medium|high|xhigh|max>\`
 Contoh: \`/setreasoning medium\`
+
+• \`/approval <smart|strict|off|reset>\`
+Atur mode konfirmasi keamanan tool (\`PreToolUse\`)
 
 • \`/setapikey <api_key>\`
 Contoh: \`/setapikey clv_live_xxxxxx\`
