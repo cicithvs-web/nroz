@@ -209,7 +209,47 @@ function isOwner(msgOrUserId) {
  * Deteksi apakah error API LLM bersifat sementara (timeout, jaringan putus, 429, 5xx, shim router)
  * sehingga layak di-retry secara otomatis.
  */
+// Cooldown ringan per model agar giliran baru tidak terus menembak model yang sedang down
+const modelCooldownState = new Map(); // model -> { failures, openUntil, openedCount }
+const MODEL_CB_THRESHOLD = Number(process.env.CIRCUIT_FAILURE_THRESHOLD) || 2;
+const MODEL_CB_BASE_MS = Number(process.env.CIRCUIT_BASE_COOLDOWN_MS) || 30_000;
+const MODEL_CB_MAX_MS = Number(process.env.CIRCUIT_MAX_COOLDOWN_MS) || 300_000;
+
+function recordModelSuccess(modelName) {
+  if (!modelName) return;
+  modelCooldownState.delete(String(modelName).trim());
+}
+
+function recordModelFailure(modelName, err) {
+  const key = String(modelName || "").trim();
+  if (!key) return;
+  const st = modelCooldownState.get(key) || { failures: 0, openUntil: 0, openedCount: 0 };
+  st.failures += 1;
+  const status = Number(err?.status || err?.statusCode || 0);
+  if (status === 401 || status === 402 || status === 404 || st.failures >= MODEL_CB_THRESHOLD) {
+    st.openedCount += 1;
+    const retryAfter = Number(err?.retryAfterMs || 0);
+    const exp = Math.min(MODEL_CB_MAX_MS, MODEL_CB_BASE_MS * Math.pow(2, st.openedCount - 1));
+    st.openUntil = Date.now() + Math.max(retryAfter, exp);
+  }
+  modelCooldownState.set(key, st);
+}
+
+function sortByModelHealth(models) {
+  const now = Date.now();
+  const healthy = [];
+  const cooling = [];
+  for (const m of models) {
+    const st = modelCooldownState.get(m);
+    if (st && st.openUntil > now) cooling.push({ m, until: st.openUntil });
+    else healthy.push(m);
+  }
+  cooling.sort((a, b) => a.until - b.until);
+  return [...healthy, ...cooling.map((x) => x.m)];
+}
+
 function isTransientApiError(err) {
+  if (err?.code === "STREAM_STALL" || err?.isTransient) return true;
   const status = Number(err?.status || err?.statusCode || 0);
   if (status === 408 || status === 429 || (status >= 500 && status <= 599)) return true;
   const msg = String(err?.message || err || "");
@@ -237,11 +277,13 @@ function getModelChain(preferredModel = "") {
   }
 
   const pref = String(preferredModel || "").trim();
-  if (!pref) return baseList;
-  const idx = baseList.indexOf(pref);
-  if (idx === -1) return [pref, ...baseList];
-  if (idx === 0) return baseList;
-  return [...baseList.slice(idx), ...baseList.slice(0, idx)];
+  let ordered = baseList;
+  if (pref) {
+    const idx = baseList.indexOf(pref);
+    if (idx === -1) ordered = [pref, ...baseList];
+    else if (idx > 0) ordered = [...baseList.slice(idx), ...baseList.slice(0, idx)];
+  }
+  return sortByModelHealth(ordered);
 }
 
 /**
@@ -277,6 +319,7 @@ async function createChatCompletionWithRetry(
     for (let attempt = 1; attempt <= attemptsForModel; attempt++) {
       try {
         const res = await invoke({ ...params, model: candidateModel });
+        recordModelSuccess(candidateModel);
         if (res && typeof res === "object") {
           res._usedModel = candidateModel;
         }
@@ -295,6 +338,7 @@ async function createChatCompletionWithRetry(
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
+        recordModelFailure(candidateModel, err);
         break;
       }
     }
@@ -320,5 +364,7 @@ module.exports = {
   parseFallbackModels,
   getModelChain,
   isTransientApiError,
+  recordModelSuccess,
+  recordModelFailure,
   createChatCompletionWithRetry
 };

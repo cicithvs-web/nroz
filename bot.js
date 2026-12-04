@@ -23,6 +23,7 @@ const { syncConfigFromDb } = require("./bot/config");
 const { initScheduler } = require("./schedulerManager.js");
 const { initWebhooks } = require("./webhookManager.js");
 const { initMCP, closeAllMcp } = require("./mcpManager.js");
+const { closeDb } = require("./dbHelper.js");
 const { startAutoCleanup } = require("./bot/workspace");
 const { registerRenderDelivery } = require("./bot/renderDelivery");
 const { registerCommands, registerBotCommands } = require("./bot/commands");
@@ -32,7 +33,7 @@ const { handleGenerationStopped } = require("./bot/terminalStream");
 const { activeTurnSessions } = require("./bot/agentLoop");
 const { startSandboxIdleReaper } = require("./sandboxManager.js");
 const { hasActiveBackgroundJobs } = require("./tools/shell.js");
-const { hasActivePtySessions } = require("./tools/processSession.js");
+const { hasActivePtySessions, killAllPtySessions } = require("./tools/processSession.js");
 const { listActivePreviews } = require("./webPreviewManager.js");
 
 // Error yang lolos dari handler async tidak boleh mematikan bot (Node >= 15 keluar
@@ -145,7 +146,18 @@ bot.on("polling_error", (error) => {
 });
 
 async function shutdown() {
-  await closeAllMcp();
+  for (const [, ts] of activeTurnSessions.entries()) {
+    try {
+      ts.cancelled = true;
+      if (typeof ts.saveInterruptedCheckpoint === "function") ts.saveInterruptedCheckpoint();
+      if (typeof ts.abort === "function") ts.abort();
+    } catch (_) {}
+  }
+  try {
+    killAllPtySessions();
+  } catch (_) {}
+  await closeAllMcp().catch(() => {});
+  await closeDb().catch(() => {});
   process.exit(0);
 }
 process.on("SIGINT", shutdown);

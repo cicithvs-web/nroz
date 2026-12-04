@@ -34,7 +34,13 @@ function ensureReady() {
       if (!connectionString) {
         throw new Error("DATABASE_URL belum diisi di .env (contoh: postgres://user:pass@localhost:5432/nroz)");
       }
-      pool = new Pool({ connectionString, max: 5 });
+      pool = new Pool({
+        connectionString,
+        max: Number(process.env.PG_POOL_MAX) || 5,
+        connectionTimeoutMillis: Number(process.env.PG_CONNECT_TIMEOUT_MS) || 10_000,
+        idleTimeoutMillis: Number(process.env.PG_IDLE_TIMEOUT_MS) || 30_000,
+        query_timeout: Number(process.env.PG_QUERY_TIMEOUT_MS) || 30_000
+      });
       pool.on("error", (err) => console.error("[PostgreSQL] error idle client:", err.message));
       const schema = fs.readFileSync(path.join(__dirname, "schema.sql"), "utf8");
       await pool.query(schema);

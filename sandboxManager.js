@@ -442,49 +442,84 @@ function execInSandbox(sessionId, command, options = {}) {
 async function execInSandboxAsync(sessionId, command, options = {}) {
   const containerName = await ensureSandboxAsync(sessionId);
   const timeoutMs = options.timeout || 120_000;
+  const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
   const maxBuffer = options.maxBuffer || 4 * 1024 * 1024;
   const cwd = toSandboxCwd(options.cwd);
   const niceArgs = options.lowPriority ? ["nice", "-n", "10", "ionice", "-c2", "-n7"] : [];
+  const shouldAbort = typeof options.shouldAbort === "function" ? options.shouldAbort : null;
 
   return new Promise((resolve, reject) => {
-    const child = spawn("docker", ["exec", "-i", "-w", cwd, containerName, ...niceArgs, "bash", "-s"], {
-      stdio: ["pipe", "pipe", "pipe"]
-    });
+    // Bungkus dengan `timeout --kill-after=5` di dalam container agar proses child di dalam Docker
+    // benar-benar ikut mati saat timeout (bukan hanya memutus client `docker exec` di host).
+    const child = spawn(
+      "docker",
+      ["exec", "-i", "-w", cwd, containerName, ...niceArgs, "timeout", "--kill-after=5", String(timeoutSec), "bash", "-s"],
+      { stdio: ["pipe", "pipe", "pipe"] }
+    );
 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let aborted = false;
     let overflow = false;
 
+    // Timer host diberi margin +3 detik setelah timeout di dalam container agar exit code 124 sempat kembali rapi.
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGKILL");
-    }, timeoutMs);
+      try { child.kill("SIGKILL"); } catch (_) {}
+    }, timeoutMs + 3000);
+
+    const abortPoller = shouldAbort
+      ? setInterval(() => {
+          if (shouldAbort()) {
+            aborted = true;
+            try { child.kill("SIGKILL"); } catch (_) {}
+          }
+        }, 250)
+      : null;
+
+    const cleanupTimers = () => {
+      clearTimeout(timer);
+      if (abortPoller) clearInterval(abortPoller);
+    };
+
+    const checkOverflow = () => {
+      if (stdout.length + stderr.length > maxBuffer) {
+        overflow = true;
+        try { child.kill("SIGKILL"); } catch (_) {}
+      }
+    };
 
     child.stdout.on("data", (chunk) => {
       touchSandbox(sessionId);
       stdout += chunk;
-      if (stdout.length > maxBuffer) {
-        overflow = true;
-        child.kill("SIGKILL");
-      }
+      checkOverflow();
     });
     child.stderr.on("data", (chunk) => {
       touchSandbox(sessionId);
       stderr += chunk;
+      checkOverflow();
     });
     child.stdin.on("error", () => {});
     child.on("error", (err) => {
-      clearTimeout(timer);
+      cleanupTimers();
       err.stdout = stdout;
       err.stderr = stderr;
       reject(err);
     });
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
+      cleanupTimers();
       touchSandbox(sessionId);
-      if (timedOut) {
-        const err = new Error(`Perintah dihentikan setelah ${Math.round(timeoutMs / 1000)} detik`);
+      if (aborted) {
+        const err = new Error("Perintah dibatalkan oleh pengguna (/stop)");
+        err.aborted = true;
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+        return;
+      }
+      if (timedOut || code === 124) {
+        const err = new Error(`Perintah dihentikan setelah ${timeoutSec} detik`);
         err.killed = true;
         err.stdout = stdout;
         err.stderr = stderr;
@@ -492,7 +527,7 @@ async function execInSandboxAsync(sessionId, command, options = {}) {
         return;
       }
       if (overflow) {
-        const err = new Error("Output perintah melebihi batas buffer dan dihentikan");
+        const err = new Error("Output perintah (stdout/stderr) melebihi batas buffer dan dihentikan");
         err.stdout = stdout;
         err.stderr = stderr;
         err.code = code;

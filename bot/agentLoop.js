@@ -14,7 +14,7 @@ const {
   invalidateMemorySnapshot
 } = require("../workspaceMemoryManager.js");
 const ctx = require("./context");
-const { getClient, getConfig, getModelChain, createChatCompletionWithRetry } = require("./config");
+const { getClient, getConfig, getModelChain, createChatCompletionWithRetry, recordModelSuccess, recordModelFailure } = require("./config");
 const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
 const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
@@ -23,6 +23,7 @@ const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./midTu
 const { createContextTracker } = require("./contextBudget");
 const { serializeTurnTranscript } = require("./turnTranscript");
 const { createDoomLoopTracker } = require("../lib/doomLoopGuard");
+const { redactSecrets } = require("../lib/secretRedactor");
 const {
   pruneToolOutputsSlidingWindow,
   pruneToolOutputsBatchCacheSafe
@@ -60,6 +61,56 @@ const PARALLEL_SAFE_TOOLS = new Set([
 ]);
 
 const MAX_STEERING_QUEUE = 10;
+const STREAM_IDLE_TIMEOUT_MS = Number(process.env.STREAM_IDLE_TIMEOUT_MS) || 45_000;
+
+/** Memutus SSE stream yang menggantung diam tanpa chunk agar segera failover ke model cadangan. */
+async function* withStreamIdleWatchdog(stream, { idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS, abortController = null } = {}) {
+  if (!stream || typeof stream[Symbol.asyncIterator] !== "function") return;
+  if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    yield* stream;
+    return;
+  }
+  const iterator = stream[Symbol.asyncIterator]();
+  while (true) {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        const err = new Error(`Stream menggantung tanpa chunk selama ${Math.round(idleTimeoutMs / 1000)}s`);
+        err.code = "STREAM_STALL";
+        err.isTransient = true;
+        if (abortController && typeof abortController.abort === "function") {
+          try { abortController.abort(err); } catch (_) {}
+        }
+        reject(err);
+      }, idleTimeoutMs);
+    });
+    let nextRes;
+    try {
+      nextRes = await Promise.race([iterator.next(), timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (nextRes.done) break;
+    yield nextRes.value;
+  }
+}
+
+function parseToolArgsStrict(fnName, rawArgs) {
+  if (rawArgs === undefined || rawArgs === null || rawArgs === "") return { ok: true, args: {} };
+  if (typeof rawArgs === "object") return { ok: true, args: rawArgs };
+  try {
+    const parsed = JSON.parse(String(rawArgs));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: `❌ Argumen tool '${fnName}' harus berupa objek JSON.` };
+    }
+    return { ok: true, args: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `❌ Argumen JSON untuk tool '${fnName}' rusak (${err.message}). Perbaiki format JSON (escape kutip/newline) lalu panggil ulang.`
+    };
+  }
+}
 
 function isLiveSteeringEnabled() {
   return (process.env.LIVE_STEERING || "on").toLowerCase() !== "off";
@@ -234,6 +285,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     steeringQueue: [],
     persistedPromises: [],
     onSteered: null,
+    saveInterruptedCheckpoint: () => {
+      try { checkpoint("interrupted"); } catch (_) {}
+    },
     abort: () => {
       if (currentStreamAbort) {
         try {
@@ -381,7 +435,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           let lastDraftLen = 0;
           const toolCallAccumulator = {};
 
-          for await (const chunk of stream) {
+          for await (const chunk of withStreamIdleWatchdog(stream, { abortController: currentStreamAbort })) {
             if (turnState.cancelled) {
               currentStreamAbort.abort();
               break;
@@ -435,6 +489,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           }
 
           toolCalls = Object.values(toolCallAccumulator);
+          recordModelSuccess(candidateModel);
           model = candidateModel; // Kunci ke model yang benar-benar berhasil menjawab!
           isStreamSuccess = true;
           break;
@@ -444,6 +499,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             isStreamSuccess = true; // sengaja di-abort oleh tombol Stop / /stop
             break;
           }
+          recordModelFailure(candidateModel, streamErr);
           const nextCandidate = streamChain[mIdx + 1];
           console.warn(
             `[Stream AI] Model '${candidateModel}' gagal (${streamErr.message})${
@@ -588,15 +644,11 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       if (canRunParallel) {
         const prepared = toolCalls.map((toolCall) => {
           const fnName = toolCall.function?.name;
-          let fnArgs = {};
-          try {
-            fnArgs = JSON.parse(toolCall.function?.arguments || "{}");
-          } catch {
-            fnArgs = {};
-          }
+          const parsed = parseToolArgsStrict(fnName, toolCall.function?.arguments || "{}");
+          const fnArgs = parsed.ok ? parsed.args : {};
           stepIndex++;
           const langkah = describeToolCall(fnName, fnArgs);
-          return { toolCall, fnName, fnArgs, stepNo: stepIndex, langkah };
+          return { toolCall, fnName, fnArgs, parseError: parsed.ok ? null : parsed.error, stepNo: stepIndex, langkah };
         });
 
         if (isPrivate) {
@@ -608,9 +660,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
         const results = await Promise.all(
           prepared.map(async (item) => {
-            console.log(`[Agent Tool Parallel] Executing: ${item.fnName}(${JSON.stringify(item.fnArgs).slice(0, 200)})`);
+            if (item.parseError) return item.parseError;
+            console.log(`[Agent Tool Parallel] Executing: ${item.fnName}(${redactSecrets(JSON.stringify(item.fnArgs)).slice(0, 200)})`);
             const res = await executeTool(item.fnName, item.fnArgs, toolCtx);
-            console.log(`[Agent Tool Parallel] Result (${item.fnName}): ${res.slice(0, 200)}...`);
+            console.log(`[Agent Tool Parallel] Result (${item.fnName}): ${redactSecrets(res).slice(0, 200)}...`);
             return res;
           })
         );
@@ -641,12 +694,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           if (turnState.cancelled) break;
 
           const fnName = toolCall.function?.name;
-          let fnArgs = {};
-          try {
-            fnArgs = JSON.parse(toolCall.function?.arguments || "{}");
-          } catch {
-            fnArgs = {};
-          }
+          const parsed = parseToolArgsStrict(fnName, toolCall.function?.arguments || "{}");
+          const fnArgs = parsed.ok ? parsed.args : {};
 
           stepIndex++;
           const langkah = describeToolCall(fnName, fnArgs);
@@ -658,9 +707,14 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             await pushRichDraft({ statusText: actionText });
           }
 
-          console.log(`[Agent Tool] Executing: ${fnName}(${JSON.stringify(fnArgs).slice(0, 200)})`);
-          const result = await executeTool(fnName, fnArgs, toolCtx);
-          console.log(`[Agent Tool] Result (${fnName}): ${result.slice(0, 200)}...`);
+          let result;
+          if (!parsed.ok) {
+            result = parsed.error;
+          } else {
+            console.log(`[Agent Tool] Executing: ${fnName}(${redactSecrets(JSON.stringify(fnArgs)).slice(0, 200)})`);
+            result = await executeTool(fnName, fnArgs, toolCtx);
+            console.log(`[Agent Tool] Result (${fnName}): ${redactSecrets(result).slice(0, 200)}...`);
+          }
 
           const ok = !isFailedResult(result);
           const ringkas = firstResultLine(result);
@@ -728,9 +782,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     invalidateMemorySnapshot(sessionId);
 
     // 3. Siapkan jawaban final (TANPA merusak GFM **bold** atau ### heading agar sendRichMessage merendernya sempurna!)
-    let answer = cleanFileTags(rawAnswer).trim();
-    if (!answer && rawAnswer) answer = rawAnswer.trim();
-    if (!answer && finalReasoning) answer = finalReasoning.trim();
+    let answer = redactSecrets(cleanFileTags(rawAnswer).trim());
+    if (!answer && rawAnswer) answer = redactSecrets(rawAnswer.trim());
+    if (!answer && finalReasoning) answer = redactSecrets(finalReasoning.trim());
 
     if (finalAnswerReceived) {
       clearTurnCheckpoint(sessionId);

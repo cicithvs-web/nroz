@@ -46,6 +46,31 @@ let activeDesktopSessionId = "default";
 let cdpProxyServer = null;
 let cdpProxyListeningPromise = null;
 
+// Cache Set-of-Mark (SoM) elemen interaktif per sesi: sid -> { elements: [...], capturedAt: number }
+const somElementsCache = new Map();
+const SOM_TTL_MS = 3 * 60 * 1000;
+
+function getSomElementById(sessionId, elementId) {
+  const sid = resolveSid(sessionId);
+  const entry = somElementsCache.get(sid);
+  if (!entry || !Array.isArray(entry.elements)) return null;
+  if (Date.now() - entry.capturedAt > SOM_TTL_MS) {
+    somElementsCache.delete(sid);
+    return null;
+  }
+  const num = Number(elementId);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return entry.elements.find((e) => e.id === num) || null;
+}
+
+function invalidateSomCache(sessionId) {
+  somElementsCache.delete(resolveSid(sessionId));
+}
+
+function setSomCacheForTest(sessionId, elements) {
+  somElementsCache.set(resolveSid(sessionId), { elements: elements || [], capturedAt: Date.now() });
+}
+
 function resolveSid(sessionIdOrOpts) {
   if (typeof sessionIdOrOpts === "string" && sessionIdOrOpts.trim()) {
     return getSafeSessionId(sessionIdOrOpts);
@@ -352,7 +377,7 @@ function getMouseLocation(sessionId) {
  * Mengambil screenshot layar desktop (1280x720) langsung dari DISPLAY=:99 di dalam container sandbox sesi,
  * lengkap dengan versi ber-grid koordinat untuk analisis Vision AI.
  */
-async function captureDesktopScreenshot({ withGrid = true, saveToPath = null, sessionId } = {}) {
+async function captureDesktopScreenshot({ withGrid = true, withSom = true, saveToPath = null, sessionId } = {}) {
   const sid = resolveSid(sessionId);
   await ensureDesktopServices({ startBrowser: true, sessionId: sid });
 
@@ -362,8 +387,23 @@ async function captureDesktopScreenshot({ withGrid = true, saveToPath = null, se
 
   const hostRawPath = path.join(bgDir, ".desktop_raw.png");
   const hostGridPath = path.join(bgDir, ".desktop_grid.png");
+  const hostSomPath = path.join(bgDir, ".desktop_som.json");
   const sbRawPath = "/workspace/.bg/.desktop_raw.png";
   const sbGridPath = "/workspace/.bg/.desktop_grid.png";
+  const sbSomPath = "/workspace/.bg/.desktop_som.json";
+
+  // Kumpulkan elemen interaktif Set-of-Mark (SoM) dari tab Chromium aktif (best-effort)
+  let somElements = [];
+  if (withGrid && withSom) {
+    try {
+      somElements = await collectInteractiveElementsViaCDP(sid);
+    } catch (_) {
+      somElements = [];
+    }
+  }
+  try {
+    fs.writeFileSync(hostSomPath, JSON.stringify(somElements), "utf-8");
+  } catch (_) {}
 
   const captureScript = `
 DISPLAY=${DISPLAY_NUM} scrot -o "${sbRawPath}" 2>/dev/null || DISPLAY=${DISPLAY_NUM} import -window root "${sbRawPath}"
@@ -371,29 +411,48 @@ eval $(DISPLAY=${DISPLAY_NUM} xdotool getmouselocation --shell 2>/dev/null || ec
 MX=\${X:-640}
 MY=\${Y:-360}
 if [ "${withGrid ? "1" : "0"}" = "1" ]; then
-  python3 - "${sbRawPath}" "${sbGridPath}" "$MX" "$MY" <<'PY' || cp -f "${sbRawPath}" "${sbGridPath}"
-import sys
+  python3 - "${sbRawPath}" "${sbGridPath}" "$MX" "$MY" "${sbSomPath}" <<'PY' || cp -f "${sbRawPath}" "${sbGridPath}"
+import json, os, sys
 from PIL import Image, ImageDraw
 
-raw_path, grid_path, mx, my = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+raw_path, grid_path, mx, my, som_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
 img = Image.open(raw_path).convert("RGBA")
 w, h = img.size
 overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
 draw = ImageDraw.Draw(overlay)
 
 for x in range(100, w, 100):
-    draw.line([(x, 0), (x, h)], fill=(0, 180, 255, 65), width=1)
+    draw.line([(x, 0), (x, h)], fill=(0, 180, 255, 55), width=1)
     draw.rectangle([(x - 18, 2), (x + 18, 16)], fill=(0, 0, 0, 175))
     draw.text((x - 14, 3), str(x), fill=(255, 255, 0, 255))
 
 for y in range(100, h, 100):
-    draw.line([(0, y), (w, y)], fill=(0, 180, 255, 65), width=1)
+    draw.line([(0, y), (w, y)], fill=(0, 180, 255, 55), width=1)
     draw.rectangle([(2, y - 7), (32, y + 7)], fill=(0, 0, 0, 175))
     draw.text((4, y - 6), str(y), fill=(255, 255, 0, 255))
 
-for x in range(100, w, 100):
-    for y in range(100, h, 100):
-        draw.ellipse([(x - 2, y - 2), (x + 2, y + 2)], fill=(255, 80, 80, 160))
+# Set-of-Mark (SoM) bounding boxes + numbered badges ala Hermes cua-driver
+som_items = []
+if os.path.exists(som_path):
+    try:
+        with open(som_path, "r", encoding="utf-8") as f:
+            som_items = json.load(f)
+    except Exception:
+        som_items = []
+
+for el in som_items:
+    try:
+        eid = str(el["id"])
+        ex, ey, ew, eh = int(el["x"]), int(el["y"]), int(el["w"]), int(el["h"])
+        x2, y2 = min(w - 1, ex + ew), min(h - 1, ey + eh)
+        draw.rectangle([(ex, ey), (x2, y2)], outline=(255, 110, 0, 210), width=2)
+        bw = 10 + 6 * len(eid)
+        bx = max(0, min(w - bw - 1, ex))
+        by = max(0, ey - 14) if ey >= 14 else min(h - 15, ey)
+        draw.rectangle([(bx, by), (bx + bw, by + 14)], fill=(230, 50, 0, 235))
+        draw.text((bx + 4, by + 2), eid, fill=(255, 255, 255, 255))
+    except Exception:
+        pass
 
 draw.ellipse([(mx - 8, my - 8), (mx + 8, my + 8)], outline=(255, 30, 30, 240), width=2)
 draw.ellipse([(mx - 2, my - 2), (mx + 2, my + 2)], fill=(255, 30, 30, 255))
@@ -433,6 +492,7 @@ printf '{"x":%s,"y":%s}\n' "$MX" "$MY"
     gridBase64: gridBuf.toString("base64"),
     mouseX: mouse.x,
     mouseY: mouse.y,
+    somElements,
     width: SCREEN_WIDTH,
     height: SCREEN_HEIGHT
   };
@@ -555,6 +615,102 @@ async function closeBrowserTab(target, sessionId) {
 /**
  * Mencari koordinat layar (X, Y) dari elemen web berdasarkan teks/labelnya via CDP WebSocket container sesi.
  */
+/**
+ * Mengindeks seluruh elemen interaktif yang terlihat di viewport tab Chromium aktif
+ * dalam koordinat layar absolut (Set-of-Mark / SoM ala Hermes cua-driver).
+ */
+async function collectInteractiveElementsViaCDP(sessionId, maxElements = 60) {
+  const sid = resolveSid(sessionId);
+  const tabs = await listBrowserTabs(sid);
+  if (tabs.length === 0 || !tabs[0].webSocketDebuggerUrl) {
+    somElementsCache.set(sid, { elements: [], capturedAt: Date.now() });
+    return [];
+  }
+
+  const wsUrl = tabs[0].webSocketDebuggerUrl;
+  const expression = `(() => {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const chromeTopOffset = Math.max(0, (window.outerHeight || vh) - vh);
+    const chromeLeftOffset = Math.max(0, (window.outerWidth || vw) - vw);
+    const selectors = 'button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="checkbox"], [role="switch"], [contenteditable="true"], summary, label[for]';
+    const rawNodes = Array.from(document.querySelectorAll(selectors));
+    const items = [];
+    for (const el of rawNodes) {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0 || style.pointerEvents === 'none') continue;
+      const r = el.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) continue;
+      if (r.bottom < 0 || r.right < 0 || r.top > vh || r.left > vw) continue;
+      const cx = Math.round((window.screenX || 0) + chromeLeftOffset + r.left + r.width / 2);
+      const cy = Math.round((window.screenY || 0) + chromeTopOffset + r.top + r.height / 2);
+      if (cx < 0 || cy < 0 || cx > 1280 || cy > 720) continue;
+      const sx = Math.max(0, Math.round((window.screenX || 0) + chromeLeftOffset + r.left));
+      const sy = Math.max(0, Math.round((window.screenY || 0) + chromeTopOffset + r.top));
+      const label = (
+        el.getAttribute('aria-label') ||
+        el.innerText ||
+        el.getAttribute('placeholder') ||
+        el.value ||
+        el.getAttribute('title') ||
+        el.getAttribute('name') ||
+        ''
+      ).replace(/\\s+/g, ' ').trim().slice(0, 60);
+      const tag = el.tagName.toLowerCase();
+      const role = el.getAttribute('role') || '';
+      const typeAttr = el.getAttribute('type') || '';
+      const kind = tag === 'input' && typeAttr ? 'input:' + typeAttr : (role || tag);
+      // Hindari duplikasi koordinat pusat yang hampir identik (< 10px)
+      if (items.some((p) => Math.abs(p.cx - cx) < 10 && Math.abs(p.cy - cy) < 10)) continue;
+      items.push({ kind, label, x: sx, y: sy, w: Math.round(r.width), h: Math.round(r.height), cx, cy });
+    }
+    items.sort((a, b) => (Math.abs(a.cy - b.cy) > 12 ? a.cy - b.cy : a.cx - b.cx));
+    return items.slice(0, ${Math.min(Math.max(Number(maxElements) || 60, 10), 100)}).map((it, idx) => ({ id: idx + 1, ...it }));
+  })()`;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (arr) => {
+      if (!settled) {
+        settled = true;
+        const clean = Array.isArray(arr) ? arr : [];
+        somElementsCache.set(sid, { elements: clean, capturedAt: Date.now() });
+        resolve(clean);
+      }
+    };
+    const timer = setTimeout(() => finish([]), 2500);
+    try {
+      const ws = new WebSocket(wsUrl);
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            id: 1,
+            method: "Runtime.evaluate",
+            params: { expression, returnByValue: true }
+          })
+        );
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(String(ev.data || "{}"));
+          if (data.id === 1) {
+            clearTimeout(timer);
+            try { ws.close(); } catch (_) {}
+            finish(data.result?.result?.value || []);
+          }
+        } catch (_) {}
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        finish([]);
+      };
+    } catch (_) {
+      clearTimeout(timer);
+      finish([]);
+    }
+  });
+}
+
 async function findElementByTextViaCDP(searchText, sessionId) {
   const sid = resolveSid(sessionId);
   touchDesktopActivity(sid);
@@ -726,6 +882,10 @@ module.exports = {
   activateBrowserTab,
   closeBrowserTab,
   findElementByTextViaCDP,
+  collectInteractiveElementsViaCDP,
+  getSomElementById,
+  invalidateSomCache,
+  setSomCacheForTest,
   touchDesktopActivity,
   checkSmartSleep,
   getDesktopStatus

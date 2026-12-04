@@ -24,6 +24,7 @@ const { pruneToolOutputsBatchCacheSafe } = require("./lib/toolOutputPruner");
 const { createContextTracker } = require("./bot/contextBudget");
 const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./bot/midTurnCompressor");
 const { discoverRepoInstructions } = require("./workspaceMemoryManager");
+const { writeTextAtomic } = require("./lib/atomicFile");
 
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "run_command",
@@ -78,8 +79,98 @@ const SUBAGENT_PARALLEL_SAFE_TOOLS = new Set([
 
 /** Penyimpanan riwayat subagent yang bisa di-resume: agentId -> state */
 const resumableSubagents = new Map();
+/** Kunci konkurensi agar resume_id yang sama tidak dieksekusi paralel bersamaan. */
+const activeSubagentIds = new Set();
 const MAX_STORED_SUBAGENTS = 40;
 const SUBAGENT_TTL_MS = 6 * 3600 * 1000;
+const DEFAULT_SUBAGENT_TIMEOUT_MS = Number(process.env.SUBAGENT_TIMEOUT_MS) || 10 * 60 * 1000;
+
+function getSubagentDiskPath(sessionId, agentId) {
+  const g = resolveInWorkspace(`/workspace/.memory/subagents/${agentId}.json`, sessionId);
+  return g.ok ? g.path : null;
+}
+
+function saveSubagentStateToDisk(state) {
+  try {
+    const file = getSubagentDiskPath(state.sessionId, state.agentId);
+    if (!file) return;
+    const payload = {
+      agentId: state.agentId,
+      sessionId: state.sessionId,
+      role: state.role,
+      roleDescription: state.roleDescription || null,
+      messages: Array.isArray(state.messages) ? state.messages.slice(-40) : [],
+      worktreeInfo: state.worktreeInfo || null,
+      updatedAt: state.updatedAt
+    };
+    writeTextAtomic(file, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function loadSubagentStateFromDisk(sessionId, agentId) {
+  try {
+    const cleanId = String(agentId || "").trim().replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!cleanId) return null;
+    const file = getSubagentDiskPath(sessionId, cleanId);
+    if (!file || !fs.existsSync(file)) return null;
+    const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
+    if (!parsed || String(parsed.sessionId) !== String(sessionId)) return null;
+    if (Date.now() - Number(parsed.updatedAt || 0) > SUBAGENT_TTL_MS) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Mengarahkan path tool file/patch/search ke dalam folder worktree terisolasi agar subagent
+ * tidak pernah menimpa file di repo utama secara tidak sengaja.
+ */
+function scopePathToWorktree(rawPath, worktreeInfo) {
+  if (!worktreeInfo || typeof rawPath !== "string" || !rawPath.trim()) return rawPath;
+  const p = rawPath.trim().replace(/\\/g, "/");
+  const wtRoot = worktreeInfo.sandboxWorktreePath.replace(/\/+$/, "");
+  const repoRoot = worktreeInfo.sandboxRepoPath.replace(/\/+$/, "");
+
+  if (p === wtRoot || p.startsWith(wtRoot + "/")) return p;
+  if (p === repoRoot) return wtRoot;
+  if (p.startsWith(repoRoot + "/")) return wtRoot + p.slice(repoRoot.length);
+  if (!p.startsWith("/")) return `${wtRoot}/${p.replace(/^\.\//, "")}`;
+  return p;
+}
+
+function scopeToolArgsToWorktree(fnName, fnArgs, worktreeInfo) {
+  if (!worktreeInfo || !fnArgs || typeof fnArgs !== "object") return fnArgs;
+  const out = { ...fnArgs };
+  if (fnName === "run_command" || fnName === "process_session") {
+    out.cwd = out.cwd ? scopePathToWorktree(out.cwd, worktreeInfo) : worktreeInfo.sandboxWorktreePath;
+    return out;
+  }
+  if (["file_read", "file_write", "file_edit", "file_list", "code_search", "code_intel", "workspace_undo"].includes(fnName)) {
+    if (out.path) out.path = scopePathToWorktree(out.path, worktreeInfo);
+    else if (fnName === "file_list" || fnName === "code_search") out.path = worktreeInfo.sandboxWorktreePath;
+    if (out.dir) out.dir = scopePathToWorktree(out.dir, worktreeInfo);
+    return out;
+  }
+  if (fnName === "apply_patch" && typeof out.patch === "string") {
+    out.patch = out.patch.replace(
+      /^(\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*)(.+)$/gm,
+      (_, prefix, fp) => `${prefix}${scopePathToWorktree(fp, worktreeInfo)}`
+    ).replace(
+      /^(\*\*\*\s*Move\s+File:\s*)(.+?)(\s*->\s*)(.+)$/gm,
+      (_, p1, src, arrow, dst) => `${p1}${scopePathToWorktree(src, worktreeInfo)}${arrow}${scopePathToWorktree(dst, worktreeInfo)}`
+    ).replace(
+      /^(\*\*\*\s*Move\s+to:\s*)(.+)$/gim,
+      (_, prefix, dst) => `${prefix}${scopePathToWorktree(dst, worktreeInfo)}`
+    );
+  }
+  return out;
+}
+
+function isSubagentFailedResult(result) {
+  const t = String(result || "").trimStart();
+  return t.startsWith("❌") || t.startsWith("⛔") || t.startsWith("⏱️");
+}
 
 function pruneResumableSubagents() {
   const now = Date.now();
@@ -752,6 +843,7 @@ async function runSubagent({
   threadId = null,
   bot = null,
   maxRounds = 50,
+  timeoutMs = DEFAULT_SUBAGENT_TIMEOUT_MS,
   client,
   model,
   onProgress,
@@ -784,9 +876,26 @@ async function runSubagent({
   let resumed = false;
   let originalToolOutputs = new Map();
 
-  if (resumeId && resumableSubagents.has(String(resumeId).trim())) {
-    const saved = resumableSubagents.get(String(resumeId).trim());
-    if (String(saved.sessionId) === String(sessionId)) {
+  const cleanResumeId = resumeId ? String(resumeId).trim() : "";
+  if (cleanResumeId) {
+    let saved = resumableSubagents.get(cleanResumeId);
+    if (!saved) {
+      saved = loadSubagentStateFromDisk(sessionId, cleanResumeId);
+      if (saved) resumableSubagents.set(cleanResumeId, saved);
+    }
+    if (saved && String(saved.sessionId) === String(sessionId)) {
+      if (activeSubagentIds.has(saved.agentId)) {
+        return {
+          success: false,
+          agentId: saved.agentId,
+          resumed: false,
+          role: saved.role || cleanRole,
+          model: activeModel,
+          worktree: saved.worktreeInfo ? saved.worktreeInfo.sandboxWorktreePath : null,
+          report: `❌ Subagent '${saved.agentId}' sedang aktif berjalan di tugas lain. Tunggu selesai sebelum melakukan resume_id yang sama.`,
+          roundsUsed: 0
+        };
+      }
       agentId = saved.agentId;
       cleanRole = saved.role || cleanRole;
       worktreeInfo = saved.worktreeInfo || null;
@@ -830,9 +939,42 @@ async function runSubagent({
   );
 
   const subSessionScope = `${sessionId}__${agentId}`;
+  activeSubagentIds.add(agentId);
 
+  const subAbort = new AbortController();
+  let abortedByTimeout = false;
+  let abortedByDoomLoop = false;
+  let doomLoopReason = "";
+  const isAborted = () => subAbort.signal.aborted || (typeof shouldAbort === "function" && Boolean(shouldAbort()));
+
+  const wallTimer =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? setTimeout(() => {
+          abortedByTimeout = true;
+          try {
+            subAbort.abort(new Error(`Subagent melebihi batas waktu ${Math.round(Number(timeoutMs) / 1000)} detik`));
+          } catch (_) {}
+        }, Number(timeoutMs))
+      : null;
+
+  const abortPollTimer =
+    typeof shouldAbort === "function"
+      ? setInterval(() => {
+          if (shouldAbort() && !subAbort.signal.aborted) {
+            try {
+              subAbort.abort(new Error("Dibatalkan oleh pengguna"));
+            } catch (_) {}
+          }
+        }, 250)
+      : null;
+
+  try {
   for (let round = 1; round <= safeMaxRounds; round++) {
-    if (typeof shouldAbort === "function" && shouldAbort()) {
+    if (isAborted()) {
+      if (abortedByTimeout) {
+        console.warn(`[Subagent: ${cleanRole} (${agentId})] Melebihi batas waktu (${Math.round(Number(timeoutMs) / 1000)}s).`);
+        break;
+      }
       console.log(`[Subagent: ${cleanRole} (${agentId})] Dihentikan karena giliran utama dibatalkan (/stop).`);
       return {
         success: false,
@@ -861,7 +1003,12 @@ async function runSubagent({
           tools: allowedTools,
           stream: false
         },
-        { maxAttempts: 3, baseDelayMs: 1500, label: `Subagent:${cleanRole}`, reqOpts: { sessionId: subSessionScope } }
+        {
+          maxAttempts: 3,
+          baseDelayMs: 1500,
+          label: `Subagent:${cleanRole}`,
+          reqOpts: { sessionId: subSessionScope, signal: subAbort.signal }
+        }
       );
       if (res && res._usedModel) {
         activeModel = res._usedModel;
@@ -914,10 +1061,17 @@ async function runSubagent({
     const runSingleSubagentTool = async (tc) => {
       const fnName = tc.function?.name;
       let fnArgs = {};
-      try {
-        fnArgs = JSON.parse(tc.function?.arguments || "{}");
-      } catch (_) {
-        fnArgs = {};
+      const rawArgsStr = tc.function?.arguments;
+      if (typeof rawArgsStr === "string" && rawArgsStr.trim()) {
+        try {
+          fnArgs = JSON.parse(rawArgsStr);
+        } catch (parseErr) {
+          return {
+            role: "tool",
+            tool_call_id: tc.id,
+            content: `❌ Argumen JSON untuk tool '${fnName}' rusak (${parseErr.message}). Perbaiki format JSON lalu panggil ulang.`
+          };
+        }
       }
 
       if (!SUBAGENT_ALLOWED_TOOL_NAMES.has(fnName)) {
@@ -928,9 +1082,9 @@ async function runSubagent({
         };
       }
 
-      // Jika worktree aktif dan subagent menjalankan run_command tanpa cwd eksplisit, arahkan default ke worktree
-      if (worktreeInfo && fnName === "run_command" && !fnArgs.cwd) {
-        fnArgs.cwd = worktreeInfo.sandboxWorktreePath;
+      // Arahkan seluruh path tool file/patch/shell ke dalam worktree terisolasi agar tidak menimpa repo utama
+      if (worktreeInfo) {
+        fnArgs = scopeToolArgsToWorktree(fnName, fnArgs, worktreeInfo);
       }
 
       if (typeof onProgress === "function") {
@@ -956,7 +1110,8 @@ async function runSubagent({
           threadId,
           bot,
           client: activeClient,
-          model: activeModel
+          model: activeModel,
+          shouldAbort: isAborted
         });
       } catch (execErr) {
         toolResult = `❌ Error saat menjalankan tool ${fnName}: ${execErr.message}`;
@@ -981,12 +1136,12 @@ async function runSubagent({
           name: toolCalls[i].function?.name,
           args: a,
           result: toolMessages[i].content,
-          ok: !String(toolMessages[i].content || "").trimStart().startsWith("❌")
+          ok: !isSubagentFailedResult(toolMessages[i].content)
         });
       }
     } else {
       for (const tc of toolCalls) {
-        if (typeof shouldAbort === "function" && shouldAbort()) break;
+        if (isAborted()) break;
         const msgObj = await runSingleSubagentTool(tc);
         currentMessages.push(msgObj);
         originalToolOutputs.set(tc.id, msgObj.content);
@@ -996,7 +1151,7 @@ async function runSubagent({
           name: tc.function?.name,
           args: a,
           result: msgObj.content,
-          ok: !String(msgObj.content || "").trimStart().startsWith("❌")
+          ok: !isSubagentFailedResult(msgObj.content)
         });
       }
     }
@@ -1005,6 +1160,8 @@ async function runSubagent({
     if (subLoopCheck.status === "warn" && subLoopCheck.warningMessage) {
       currentMessages.push({ role: "user", content: subLoopCheck.warningMessage });
     } else if (subLoopCheck.status === "abort") {
+      abortedByDoomLoop = true;
+      doomLoopReason = subLoopCheck.reason;
       console.warn(`[Subagent Doom-Loop Guard: ${cleanRole} (${agentId})] Dihentikan: ${subLoopCheck.reason}`);
       break;
     }
@@ -1018,6 +1175,12 @@ async function runSubagent({
       originalToolOutputs,
       turnStartIdx: 2
     });
+  }
+
+  if (abortedByTimeout) {
+    finalReport = `⏱️ Subagent ${cleanRole} (${agentId}) dihentikan karena melebihi batas waktu ${Math.round(Number(timeoutMs) / 1000)} detik pada langkah ke-${roundsUsed}.`;
+  } else if (abortedByDoomLoop) {
+    finalReport = `🛡️ Subagent ${cleanRole} (${agentId}) dihentikan paksa oleh Doom-Loop Guard: ${doomLoopReason}`;
   }
 
   if (!finalReport) {
@@ -1047,7 +1210,7 @@ async function runSubagent({
     }
   }
 
-  resumableSubagents.set(agentId, {
+  const savedState = {
     agentId,
     sessionId: String(sessionId),
     role: cleanRole,
@@ -1056,12 +1219,16 @@ async function runSubagent({
     originalToolOutputs,
     worktreeInfo,
     updatedAt: Date.now()
-  });
+  };
+  resumableSubagents.set(agentId, savedState);
+  saveSubagentStateToDisk(savedState);
 
   const wtSummary = summarizeWorktreeStatus(worktreeInfo);
 
   return {
-    success: true,
+    success: !abortedByDoomLoop && !abortedByTimeout,
+    doomLooped: abortedByDoomLoop,
+    timedOut: abortedByTimeout,
     agentId,
     resumed,
     role: cleanRole,
@@ -1070,6 +1237,11 @@ async function runSubagent({
     report: `${finalReport}${wtSummary}`,
     roundsUsed
   };
+  } finally {
+    if (wallTimer) clearTimeout(wallTimer);
+    if (abortPollTimer) clearInterval(abortPollTimer);
+    activeSubagentIds.delete(agentId);
+  }
 }
 
 const MAX_PARALLEL_SUBAGENTS = 4;
@@ -1164,5 +1336,8 @@ module.exports = {
   getResumableSubagentState,
   MAX_PARALLEL_SUBAGENTS,
   getSubagentSystemPrompt,
-  SUBAGENT_ALLOWED_TOOL_NAMES
+  SUBAGENT_ALLOWED_TOOL_NAMES,
+  scopePathToWorktree,
+  scopeToolArgsToWorktree,
+  isSubagentFailedResult
 };

@@ -15,6 +15,19 @@ const { ensureSandboxAsync, toSandboxCwd, getSafeSessionId } = require("../sandb
 const { truncateWithSpill, toSandboxPath } = require("./common");
 
 const ptySessions = new Map(); // ptyId -> sessionObj
+const MAX_ACTIVE_PTY_PER_SESSION = Number(process.env.MAX_PTY_PER_SESSION) || 5;
+
+function killAllPtySessions() {
+  for (const [id, entry] of ptySessions.entries()) {
+    try {
+      if (!entry.exited && entry.child) {
+        try { entry.child.stdin.write("__NROZ_SIGINT__\n"); } catch (_) {}
+        try { entry.child.kill("SIGKILL"); } catch (_) {}
+      }
+    } catch (_) {}
+    ptySessions.delete(id);
+  }
+}
 let ptyCounter = 0;
 const PTY_IDLE_TTL_MS = 2 * 3600 * 1000; // Bersihkan sesi selesai > 2 jam
 const MAX_BUFFER_CHARS = 120_000;
@@ -203,6 +216,13 @@ async function toolProcessSession(args = {}) {
     const command = String(args.command || "").trim();
     if (!command) return "❌ Parameter 'command' wajib diisi untuk action='start'.";
 
+    const activeCount = Array.from(ptySessions.values()).filter(
+      (s) => s.safeSessionId === safeSid && !s.exited
+    ).length;
+    if (activeCount >= MAX_ACTIVE_PTY_PER_SESSION) {
+      return `⛔ Batas maksimal ${MAX_ACTIVE_PTY_PER_SESSION} sesi PTY aktif per sesi tercapai. Hentikan salah satu sesi lama lewat process_session(action='kill', pty_id='...') terlebih dahulu.`;
+    }
+
     const id = `pty${++ptyCounter}`;
     let child;
 
@@ -341,6 +361,7 @@ async function toolProcessSession(args = {}) {
 module.exports = {
   toolProcessSession,
   hasActivePtySessions,
+  killAllPtySessions,
   stripAnsi,
   detectAwaitingInput
 };

@@ -48,7 +48,7 @@ function lowPriorityFor(command) {
  * Bebas tanpa larangan perintah karena terisolasi 100% di dalam container Docker.
  * background=true -> perintah dijalankan tanpa menunggu, cek hasil pakai check_command_output.
  */
-async function toolRunCommand({ command, cwd, sessionId, background, chatId, threadId }) {
+async function toolRunCommand({ command, cwd, sessionId, background, chatId, threadId, shouldAbort = null }) {
   if (!command || typeof command !== "string") {
     return "❌ Parameter 'command' wajib berupa string.";
   }
@@ -99,10 +99,14 @@ async function toolRunCommand({ command, cwd, sessionId, background, chatId, thr
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024,
       cwd: cwd || "/workspace",
-      lowPriority
+      lowPriority,
+      shouldAbort
     });
     return `${catatanPrioritas}${truncateWithSpill(output || "(Perintah berhasil, tidak ada output)", { sessionId: sid, label: "cmd" })}`;
   } catch (err) {
+    if (err.aborted) {
+      return "🛑 Eksekusi perintah dibatalkan karena tugas dihentikan pengguna (/stop).";
+    }
     if (err.killed) {
       return (
         `⏱️ Perintah dihentikan karena melebihi timeout ${Math.round(timeoutMs / 1000)} detik.\n` +
@@ -167,7 +171,7 @@ async function toolCheckCommandOutput({ job_id, sessionId }) {
  * Satu panggilan menggantikan poling check_command_output berulang-ulang yang memakan
  * ronde tool dan token. Selagi menunggu, user melihat live tail terminal di chat.
  */
-async function toolWaitCommandOutput({ job_id, timeout_seconds, sessionId }) {
+async function toolWaitCommandOutput({ job_id, timeout_seconds, sessionId, shouldAbort = null }) {
   pruneBackgroundJobs();
   const sid = String(sessionId || "default");
   const sessionJobs = [...backgroundJobs.entries()].filter(([, j]) => j.sessionId === sid);
@@ -179,6 +183,9 @@ async function toolWaitCommandOutput({ job_id, timeout_seconds, sessionId }) {
   const timeoutMs = Math.min(Math.max(Number(timeout_seconds) || 600, 5), 600) * 1000;
   const start = Date.now();
   while (!fs.existsSync(job.exitPath) && Date.now() - start < timeoutMs) {
+    if (typeof shouldAbort === "function" && shouldAbort()) {
+      return `🛑 Menunggu job '${job_id}' dibatalkan karena tugas dihentikan pengguna (/stop).`;
+    }
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
 
@@ -196,7 +203,7 @@ async function toolWaitCommandOutput({ job_id, timeout_seconds, sessionId }) {
  * Menjalankan kode dalam bahasa yang didukung (JavaScript, Python, Bash)
  * di dalam Persistent Docker Sandbox user.
  */
-async function toolRunCode({ language, code, sessionId }) {
+async function toolRunCode({ language, code, sessionId, shouldAbort = null }) {
   if (!language || !code) {
     return "❌ Parameter 'language' dan 'code' wajib diisi.";
   }
@@ -220,10 +227,14 @@ async function toolRunCode({ language, code, sessionId }) {
     const output = await execInSandboxAsync(sessionId || "default", sandboxCommand, {
       timeout: 90_000,
       maxBuffer: 4 * 1024 * 1024,
-      cwd: "/workspace"
+      cwd: "/workspace",
+      shouldAbort
     });
     return truncate(output || "(Kode berhasil dijalankan, tidak ada output)");
   } catch (err) {
+    if (err.aborted) {
+      return "🛑 Eksekusi kode dibatalkan karena tugas dihentikan pengguna (/stop).";
+    }
     if (err.killed) {
       return (
         "⏱️ Eksekusi kode dihentikan karena melebihi timeout 90 detik.\n" +

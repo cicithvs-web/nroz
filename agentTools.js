@@ -51,6 +51,7 @@ const computer = require("./tools/computer");
 const todo = require("./tools/todo");
 const ctx = require("./bot/context");
 const { runPreToolUseHooks, runPostToolUseHooks } = require("./lib/toolHooks");
+const { redactSecrets } = require("./lib/secretRedactor");
 
 /**
  * Tool: delegate_task (Resumable Subagent + Model Routing + Git Worktree Isolation)
@@ -253,12 +254,13 @@ async function executeTool(name, args, context = {}) {
 
     if (mcpManager.hasMcpTool(name)) {
       const mcpOut = await mcpManager.callMcpTool(name, vettedArgs, context);
-      return await runPostToolUseHooks({
+      const hookedMcp = await runPostToolUseHooks({
         toolName: name,
         args: vettedArgs,
         result: mcpOut,
         context: hookCtx
       });
+      return redactSecrets(hookedMcp);
     }
 
     const handler = TOOL_HANDLERS[name];
@@ -274,14 +276,15 @@ async function executeTool(name, args, context = {}) {
 
     const result = await handler(safeArgs);
     const strResult = typeof result === "string" ? result : String(result);
-    return await runPostToolUseHooks({
+    const postOut = await runPostToolUseHooks({
       toolName: name,
       args: vettedArgs,
       result: strResult,
       context: hookCtx
     });
+    return redactSecrets(postOut);
   } catch (err) {
-    return `❌ Error tak terduga saat menjalankan tool '${name}': ${err.message}`;
+    return redactSecrets(`❌ Error tak terduga saat menjalankan tool '${name}': ${err.message}`);
   }
 }
 

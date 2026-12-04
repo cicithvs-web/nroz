@@ -26,6 +26,7 @@ const {
   activateBrowserTab,
   closeBrowserTab,
   findElementByTextViaCDP,
+  getSomElementById,
   getDesktopStatus
 } = require("../desktopManager.js");
 const { analyzeScreenshotWithVision } = require("../mcpManager.js");
@@ -84,11 +85,23 @@ async function captureAndInspect({
     }
   }
 
+  const somList = Array.isArray(shot.somElements) ? shot.somElements : [];
+  const somSection =
+    somList.length > 0
+      ? `\n🎯 Elemen Interaktif Set-of-Mark (${somList.length} elemen — klik presisi pakai element_id):\n` +
+        somList
+          .slice(0, 45)
+          .map((e) => `  [${e.id}] <${e.kind}> ${e.label ? `"${e.label}"` : "(tanpa label)"} @(${e.cx}, ${e.cy})`)
+          .join("\n")
+      : "";
+
   let visionNote = "";
   if (analyzeVisual) {
     const focusPrompt =
       (visualFocus ? `${visualFocus}. ` : "") +
-      "Perhatikan angka penggaris koordinat (X di atas: 100..1200, Y di kiri: 100..700) dan sebutkan koordinat (x, y) tombol/input penting yang terlihat di layar.";
+      (somList.length > 0
+        ? "Perhatikan label kotak bernomor merah/oranye [1], [2], ... (Set-of-Mark) serta penggaris koordinat (X: 100..1200, Y: 100..700). Sebutkan nomor [element_id] untuk tombol/input penting di layar."
+        : "Perhatikan angka penggaris koordinat (X di atas: 100..1200, Y di kiri: 100..700) dan sebutkan koordinat (x, y) tombol/input penting yang terlihat di layar.");
     const report = await analyzeScreenshotWithVision(shot.gridBase64, "image/png", context, {
       analyze_visual: true,
       visual_focus: focusPrompt
@@ -101,6 +114,7 @@ async function captureAndInspect({
   return (
     `📍 Posisi kursor saat ini: (${shot.mouseX}, ${shot.mouseY}) pada layar ${SCREEN_WIDTH}x${SCREEN_HEIGHT}.` +
     activeTabInfo +
+    somSection +
     visionNote
   );
 }
@@ -266,17 +280,27 @@ async function toolComputerUse(args = {}) {
       return `✅ Berhasil menemukan & mengklik elemen <${found.tag}> "${found.matchedText}" di koordinat (${x}, ${y})${extraDesc}.\n${info}`;
     }
 
-    // 8. click / double_click / right_click / move
+    // 8. click / double_click / right_click / move (mendukung Set-of-Mark element_id ATAU koordinat x,y)
     if (["click", "double_click", "right_click", "move"].includes(action)) {
-      const x = clampCoord(args.x, SCREEN_WIDTH);
-      const y = clampCoord(args.y, SCREEN_HEIGHT);
+      let x = clampCoord(args.x, SCREEN_WIDTH);
+      let y = clampCoord(args.y, SCREEN_HEIGHT);
+      let somTag = "";
+      if (args.element_id !== undefined && args.element_id !== null && args.element_id !== "") {
+        const el = getSomElementById(sessionId, args.element_id);
+        if (!el) {
+          return `❌ Elemen Set-of-Mark element_id=${args.element_id} tidak ditemukan atau sudah kedaluwarsa. Panggil action='screenshot' dulu untuk memperbarui daftar elemen [1..N].`;
+        }
+        x = clampCoord(el.cx, SCREEN_WIDTH);
+        y = clampCoord(el.cy, SCREEN_HEIGHT);
+        somTag = ` [SoM #${el.id} <${el.kind}>${el.label ? ` "${el.label}"` : ""}]`;
+      }
       if (x === null || y === null) {
-        return `❌ Parameter koordinat 'x' (0..${SCREEN_WIDTH}) dan 'y' (0..${SCREEN_HEIGHT}) wajib berupa angka untuk action='${action}'.`;
+        return `❌ Berikan 'element_id' (dari daftar Set-of-Mark screenshot terakhir) atau koordinat 'x' (0..${SCREEN_WIDTH}) & 'y' (0..${SCREEN_HEIGHT}) untuk action='${action}'.`;
       }
 
       if (action === "move") {
         runXdotool(["mousemove", String(x), String(y)], sessionId);
-        return `✅ Kursor mouse dipindahkan ke (${x}, ${y}).`;
+        return `✅ Kursor mouse dipindahkan ke (${x}, ${y})${somTag}.`;
       }
 
       if (action === "click") {

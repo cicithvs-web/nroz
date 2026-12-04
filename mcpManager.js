@@ -19,6 +19,57 @@ const CONFIG_PATH = path.join(__dirname, "mcp_servers.json");
 
 // Peta client aktif: serverName -> { client, transport, tools: [], alive: boolean }
 const activeServers = new Map();
+const MCP_TOOL_TIMEOUT_MS = Number(process.env.MCP_TOOL_TIMEOUT_MS) || 90_000;
+
+/**
+ * Menjalankan client.callTool dengan batas waktu dan dukungan pembatalan (/stop)
+ * agar server MCP yang macet (mis. browser hang) tidak membekukan giliran selamanya.
+ */
+async function callToolWithTimeout(client, payload, { timeoutMs = MCP_TOOL_TIMEOUT_MS, shouldAbort = null } = {}) {
+  let timer = null;
+  let abortPoller = null;
+  const guards = [];
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    guards.push(
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          const err = new Error(`Panggilan MCP '${payload.name}' melebihi batas waktu ${Math.round(timeoutMs / 1000)} detik`);
+          err.code = "MCP_TIMEOUT";
+          reject(err);
+        }, timeoutMs);
+      })
+    );
+  }
+
+  if (typeof shouldAbort === "function") {
+    guards.push(
+      new Promise((_, reject) => {
+        const check = () => {
+          if (shouldAbort()) {
+            const err = new Error(`Panggilan MCP '${payload.name}' dibatalkan oleh pengguna (/stop)`);
+            err.code = "MCP_ABORTED";
+            reject(err);
+            return true;
+          }
+          return false;
+        };
+        if (!check()) {
+          abortPoller = setInterval(check, 250);
+        }
+      })
+    );
+  }
+
+  try {
+    return guards.length > 0
+      ? await Promise.race([client.callTool(payload), ...guards])
+      : await client.callTool(payload);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (abortPoller) clearInterval(abortPoller);
+  }
+}
 
 // Konfigurasi tiap server, disimpan untuk reconnect: serverName -> serverCfg
 const serverConfigs = new Map();
@@ -336,16 +387,26 @@ async function callMcpTool(name, args = {}, context = {}) {
       forceSessionReconnect = Boolean(switched);
     }
 
-    // Kalau proses MCP mati (crash/OOM) atau sesi sandbox berpindah, sambung ulang ke target CDP sesi aktif.
+    // Kalau proses MCP mati (crash/OOM), hang (timeout), atau sesi sandbox berpindah, sambung ulang bersih.
     let result;
+    const callOpts = { timeoutMs: MCP_TOOL_TIMEOUT_MS, shouldAbort: context?.shouldAbort || null };
     try {
       const client = await getLiveClient(serverName, { forceReconnect: forceSessionReconnect });
-      result = await client.callTool({ name: originalName, arguments: callArgs });
+      result = await callToolWithTimeout(client, { name: originalName, arguments: callArgs }, callOpts);
     } catch (err) {
+      if (err?.code === "MCP_ABORTED") {
+        return `🛑 Panggilan tool MCP '${name}' dibatalkan karena tugas dihentikan pengguna (/stop).`;
+      }
+      if (err?.code === "MCP_TIMEOUT") {
+        // Paksa restart server MCP yang macet di latar belakang supaya panggilan berikutnya sehat
+        console.warn(`[MCP] '${name}' timeout — merestart server '${serverName}'...`);
+        getLiveClient(serverName, { forceReconnect: true }).catch(() => {});
+        return `⏱️ ${err.message}. Server MCP '${serverName}' sedang di-restart otomatis — coba ulangi sekali lagi jika perlu.`;
+      }
       if (!isConnectionError(err) && serverName !== "browser") throw err;
       console.warn(`[MCP] Panggilan '${name}' gagal (${err.message}); mencoba sambung ulang.`);
       const client = await getLiveClient(serverName, { forceReconnect: true });
-      result = await client.callTool({ name: originalName, arguments: callArgs });
+      result = await callToolWithTimeout(client, { name: originalName, arguments: callArgs }, callOpts);
     }
 
     const parts = result.content || [];
@@ -465,5 +526,6 @@ module.exports = {
   callMcpTool,
   analyzeScreenshotWithVision,
   closeAllMcp,
+  callToolWithTimeout,
   getMcpStatus
 };

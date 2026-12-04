@@ -160,6 +160,20 @@ function checkFileSyntax(resolvedPath, content) {
 // ============================================================
 
 const fileStateRegistry = new Map(); // `${sessionId}::${resolvedPath}` -> { mtimeMs, size, sha256 }
+const MAX_FILE_STATE_ENTRIES = 500;
+
+/** Deteksi cepat file biner (null byte atau rasio karakter kontrol tinggi pada 8 KB pertama). */
+function isBinaryBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+  const sampleLen = Math.min(buf.length, 8192);
+  let suspicious = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = buf[i];
+    if (b === 0) return true;
+    if (b < 7 || (b > 14 && b < 32)) suspicious++;
+  }
+  return suspicious / sampleLen > 0.3;
+}
 
 function sha256Text(text) {
   return crypto.createHash("sha256").update(String(text || ""), "utf-8").digest("hex");
@@ -175,11 +189,18 @@ function noteFileKnown(sessionId, resolvedPath, contentStr = null) {
     const st = fs.statSync(resolvedPath);
     if (!st.isFile()) return;
     const text = contentStr !== null ? String(contentStr) : st.size <= 5 * 1024 * 1024 ? fs.readFileSync(resolvedPath, "utf-8") : "";
-    fileStateRegistry.set(`${sid}::${resolvedPath}`, {
+    const key = `${sid}::${resolvedPath}`;
+    if (fileStateRegistry.has(key)) fileStateRegistry.delete(key);
+    fileStateRegistry.set(key, {
       mtimeMs: st.mtimeMs,
       size: st.size,
       sha256: sha256Text(text)
     });
+    while (fileStateRegistry.size > MAX_FILE_STATE_ENTRIES) {
+      const oldest = fileStateRegistry.keys().next().value;
+      if (!oldest) break;
+      fileStateRegistry.delete(oldest);
+    }
   } catch (_) {}
 }
 
@@ -224,6 +245,40 @@ function checkBlindOrStaleWrite(sessionId, resolvedPath, overwrite = false) {
     } catch (_) {}
   }
 
+  return null;
+}
+
+/**
+ * Mengecek apakah file yang PERNAH dibaca di sesi ini telah berubah di disk oleh proses lain
+ * (mis. run_command, linter, atau subagent lain). Tidak memblokir file yang belum pernah dibaca.
+ */
+function checkStaleIfKnown(sessionId, resolvedPath) {
+  if (!fs.existsSync(resolvedPath)) return null;
+  const sid = String(sessionId || "default");
+  const key = `${sid}::${resolvedPath}`;
+  const known = fileStateRegistry.get(key);
+  if (!known) return null;
+
+  let st;
+  try {
+    st = fs.statSync(resolvedPath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+
+  if (st.size !== known.size || Math.abs(st.mtimeMs - known.mtimeMs) > 5) {
+    try {
+      const diskSha = sha256Text(fs.readFileSync(resolvedPath, "utf-8"));
+      if (diskSha !== known.sha256) {
+        const shown = toSandboxPath(resolvedPath, sid);
+        return (
+          `⛔ [Proteksi File Stale]: File '${shown}' telah berubah di disk sejak terakhir kali kamu membacanya.\n` +
+          `Tips: Panggil 'file_read' ulang pada '${shown}' untuk memeriksa isi terbarunya sebelum mengedit.`
+        );
+      }
+    } catch (_) {}
+  }
   return null;
 }
 
@@ -476,7 +531,7 @@ function stripLineNumbers(s) {
   return lines.map((l) => l.replace(/^\s*\d+\s*\|\s?/, "")).join("\n");
 }
 
-function applySingleEdit(content, target, replacement) {
+function applySingleEdit(content, target, replacement, { replaceAll = false } = {}) {
   let effectiveTarget = target;
   let effectiveReplacement = replacement;
   let mode = "exact";
@@ -496,9 +551,11 @@ function applySingleEdit(content, target, replacement) {
     const crlfTarget = effectiveTarget.replace(/\n/g, "\r\n");
     if (content.includes(lfTarget)) {
       effectiveTarget = lfTarget;
+      effectiveReplacement = effectiveReplacement.replace(/\r\n/g, "\n");
       mode = "line-ending";
     } else if (content.includes(crlfTarget)) {
       effectiveTarget = crlfTarget;
+      effectiveReplacement = effectiveReplacement.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n");
       mode = "line-ending";
     } else {
       const qRes = tryQuoteNormalize(content, effectiveTarget);
@@ -522,7 +579,12 @@ function applySingleEdit(content, target, replacement) {
   }
 
   const occurrences = content.split(effectiveTarget).length - 1;
-  const newContent = content.replaceAll(effectiveTarget, effectiveReplacement);
+  if (occurrences > 1 && !replaceAll) {
+    return { ok: false, reason: "ambiguous", count: occurrences };
+  }
+  const newContent = replaceAll
+    ? content.replaceAll(effectiveTarget, effectiveReplacement)
+    : content.replace(effectiveTarget, () => effectiveReplacement);
   const diffLines = effectiveReplacement.split("\n").length - effectiveTarget.split("\n").length;
   return {
     ok: true,
@@ -568,7 +630,18 @@ async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId
       return `⚠️ File terlalu besar (${(stat.size / 1024 / 1024).toFixed(2)} MB). Maksimum 5 MB.`;
     }
 
-    const content = fs.readFileSync(resolved, "utf-8");
+    const rawBuf = fs.readFileSync(resolved);
+    if (isBinaryBuffer(rawBuf)) {
+      const ext = path.extname(resolved).toLowerCase();
+      const hint = /\.(png|jpe?g|webp|gif|bmp)$/i.test(ext)
+        ? "Gunakan tool 'vision_analyze' untuk memeriksa gambar ini."
+        : /\.(pdf|docx|xlsx|pptx)$/i.test(ext)
+        ? "Gunakan tool 'extract_document' untuk mengekstrak isi dokumen ini."
+        : "Gunakan tool 'run_command' (mis. file/hexdump/python) jika perlu menginspeksi file biner.";
+      return `⛔ File '${toSandboxPath(resolved, sessionId)}' adalah file biner (${stat.size} bytes), bukan teks UTF-8. ${hint}`;
+    }
+
+    const content = rawBuf.toString("utf-8");
     noteFileKnown(sessionId, resolved, content);
 
     const rawLines = content.replace(/\r\n/g, "\n").split("\n");
@@ -669,7 +742,7 @@ async function toolFileWrite({ path: filePath, content, overwrite = false, sessi
 /**
  * Tool: file_edit
  */
-async function toolFileEdit({ path: filePath, target, replacement, edits, sessionId }) {
+async function toolFileEdit({ path: filePath, target, replacement, replace_all = false, edits, sessionId }) {
   if (!filePath || typeof filePath !== "string") {
     return "❌ Parameter 'path' wajib berupa string.";
   }
@@ -679,7 +752,7 @@ async function toolFileEdit({ path: filePath, target, replacement, edits, sessio
     if (typeof replacement !== "string") {
       return "❌ Parameter 'replacement' wajib berupa string (gunakan string kosong \"\" jika ingin menghapus target).";
     }
-    editList.push({ target, replacement });
+    editList.push({ target, replacement, replaceAll: Boolean(replace_all) });
   }
   if (Array.isArray(edits)) {
     for (let i = 0; i < edits.length; i++) {
@@ -687,7 +760,11 @@ async function toolFileEdit({ path: filePath, target, replacement, edits, sessio
       if (!item || typeof item.target !== "string" || item.target.length === 0 || typeof item.replacement !== "string") {
         return `❌ Item edits[${i}] tidak valid: wajib memiliki 'target' (string tidak kosong) dan 'replacement' (string).`;
       }
-      editList.push({ target: item.target, replacement: item.replacement });
+      editList.push({
+        target: item.target,
+        replacement: item.replacement,
+        replaceAll: Boolean(item.replace_all ?? replace_all)
+      });
     }
   }
 
@@ -707,6 +784,9 @@ async function toolFileEdit({ path: filePath, target, replacement, edits, sessio
     return `❌ File '${filePath}' tidak ditemukan. Gunakan tool 'file_write' atau 'apply_patch' (Add File) jika ingin membuat file baru.`;
   }
 
+  const staleErr = checkStaleIfKnown(sessionId, resolved);
+  if (staleErr) return staleErr;
+
   try {
     const originalContent = fs.readFileSync(resolved, "utf-8");
     let workingContent = originalContent;
@@ -716,14 +796,14 @@ async function toolFileEdit({ path: filePath, target, replacement, edits, sessio
     let usedQuote = false;
 
     for (let i = 0; i < editList.length; i++) {
-      const { target: t, replacement: r } = editList[i];
-      const res = applySingleEdit(workingContent, t, r);
+      const { target: t, replacement: r, replaceAll: rAll } = editList[i];
+      const res = applySingleEdit(workingContent, t, r, { replaceAll: rAll });
       if (!res.ok) {
         const label = editList.length > 1 ? ` pada edits[${i}]` : "";
         if (res.reason === "ambiguous") {
           return (
-            `❌ Target teks${label} ditemukan di ${res.count} lokasi dengan indentasi berbeda dalam '${filePath}'.\n` +
-            `Tips: Sertakan 2-3 baris konteks di atas/bawahnya agar lokasi yang dimaksud unik.`
+            `❌ Target teks${label} ambigu: ditemukan di ${res.count} lokasi dalam '${filePath}'.\n` +
+            `Tips: Sertakan 2-3 baris konteks di atas/bawahnya agar lokasi yang dimaksud unik, atau set 'replace_all: true' jika memang ingin mengganti semua kecocokan.`
           );
         }
 
@@ -882,6 +962,10 @@ async function toolApplyPatch({ patch: patchText, sessionId }) {
       }
 
       // op.type === "update"
+      if (!overlay.has(srcPath)) {
+        const staleErr = checkStaleIfKnown(sid, srcPath);
+        if (staleErr) return `❌ Patch dibatalkan (0 file berubah):\n${staleErr}`;
+      }
       const cur = getOverlayState(srcPath);
       if (!cur.exists) {
         return (

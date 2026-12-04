@@ -318,6 +318,10 @@ const TOOL_DEFINITIONS = [
             type: "string",
             description: "Teks pengganti baru (kosongkan \"\" jika ingin menghapus blok target; opsional jika memakai 'edits')",
           },
+          replace_all: {
+            type: "boolean",
+            description: "Opsional (default false). Set true HANYA jika ingin mengganti semua kemunculan target yang identik di dalam file.",
+          },
           edits: {
             type: "array",
             description: "Daftar beberapa blok pengeditan berurutan dalam satu file: [{ target, replacement }]. Perhatian: semua target diperiksa berurutan; jika salah satu gagal, seluruh pengeditan dalam panggilan ini dibatalkan.",
@@ -1428,6 +1432,10 @@ const TOOL_DEFINITIONS = [
           tab: {
             type: "string",
             description: "Nomor urut tab (1, 2, ...) atau kata kunci judul/URL untuk 'switch_tab' / 'close_tab'.",
+          },
+          element_id: {
+            type: "integer",
+            description: "Nomor elemen Set-of-Mark [1..N] dari screenshot terakhir untuk klik/hover super presisi tanpa menebak koordinat (diprioritaskan di atas x/y bila diisi).",
           },
           x: {
             type: "number",
