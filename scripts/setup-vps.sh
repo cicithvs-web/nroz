@@ -117,6 +117,7 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   check "ffmpeg" "command -v ffmpeg"
   check "ffprobe" "command -v ffprobe"
   check "yt-dlp" "command -v yt-dlp"
+  check "ripgrep (rg untuk code_search cepat)" "command -v rg" "bash scripts/setup-vps.sh"
   check "cloudflared (web preview & link unduhan)" "command -v cloudflared" "bash scripts/setup-vps.sh"
   check "Virtual Desktop GUI (Xvfb, x11vnc, noVNC, xdotool, xclip)" "command -v Xvfb && command -v x11vnc && command -v websockify && command -v xdotool && command -v scrot && command -v xclip && [ -f /usr/share/novnc/index.html ]" "bash scripts/setup-vps.sh"
   check "python3 + venv" "python3 -m venv --help"
@@ -156,9 +157,9 @@ if [ "$INSTALL_NODE" -eq 1 ]; then
 fi
 
 # ---------------------------------------------------------------- paket dasar
-say "Memasang ffmpeg, ffprobe, yt-dlp, python3-venv, python3-pip"
+say "Memasang ffmpeg, ffprobe, yt-dlp, python3-venv, python3-pip, ripgrep"
 apt_ensure_update
-apt-get install -y -qq ffmpeg python3-venv python3-pip rsync
+apt-get install -y -qq ffmpeg python3-venv python3-pip rsync ripgrep
 command -v yt-dlp >/dev/null || apt-get install -t trixie-backports -y -qq yt-dlp || apt-get install -y -qq yt-dlp || pip3 install --break-system-packages yt-dlp
 pip3 install --break-system-packages -q curl-cffi 2>/dev/null || true
 
