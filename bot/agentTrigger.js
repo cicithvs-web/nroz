@@ -14,6 +14,7 @@ const { executeAICompletionAndReply } = require("./agentLoop");
 const { turnQueue, QueueFullError } = require("./turnQueue");
 const { startTyping, stopTyping, sendMessageSafe } = require("./send");
 const ctx = require("./context");
+const { isWhatsAppChatId, resolveBotForChatId, createTransportForChatId } = require("../whatsapp");
 
 /** Batas antrean tugas terpicu per sesi mengikuti antrean giliran biasa. */
 const MAX_PENDING = Number(process.env.TURN_QUEUE_MAX) || 5;
@@ -51,20 +52,39 @@ async function runAgentTask({ sessionId, chatId, threadId = null, sourceLabel, p
     return { started: false, reason: "chat dijeda (/resume untuk mengaktifkan kembali)" };
   }
 
+  const isWa = isWhatsAppChatId(chatIdStr);
+
   if (notify) {
-    await sendMessageSafe(
-      chatIdStr,
+    const startText =
       `🤖 *Tugas Agent Terpicu* (${sourceLabel})\n\n${String(prompt || "").trim().slice(0, 800)}` +
-        `\n\n_Aku mulai kerjakan sekarang — hasilnya akan dilaporkan di chat ini._`,
-      threadId ? { message_thread_id: threadId } : {}
-    ).catch((err) => console.warn(`[AgentTrigger] Gagal kirim notif mulai: ${err.message}`));
+      `\n\n_Aku mulai kerjakan sekarang — hasilnya akan dilaporkan di chat ini._`;
+    if (isWa) {
+      const waBot = resolveBotForChatId(chatIdStr, sid);
+      if (waBot) {
+        await waBot.sendMessage(chatIdStr, startText).catch((err) =>
+          console.warn(`[AgentTrigger] Gagal kirim notif mulai WA: ${err.message}`)
+        );
+      }
+    } else {
+      await sendMessageSafe(
+        chatIdStr,
+        startText,
+        threadId ? { message_thread_id: threadId } : {}
+      ).catch((err) => console.warn(`[AgentTrigger] Gagal kirim notif mulai: ${err.message}`));
+    }
   }
 
   try {
     await turnQueue.run(sid, async () => {
       let typing;
+      let waTransport = null;
       try {
-        typing = startTyping(chatIdStr, threadId);
+        if (isWa) {
+          waTransport = createTransportForChatId(chatIdStr, sid);
+          if (!waTransport) throw new Error("Sesi WhatsApp tujuan sedang tidak terhubung");
+        } else {
+          typing = startTyping(chatIdStr, threadId);
+        }
 
         const history = await getHistoryForAI(sid, getTurnHistoryBudget());
         await saveMemory(sid, "user", triggerText);
@@ -73,21 +93,30 @@ async function runAgentTask({ sessionId, chatId, threadId = null, sourceLabel, p
         const messages = buildMessagesWithSystem([...history, { role: "user", content: triggerText }], sid);
 
         await executeAICompletionAndReply({
-          msg: syntheticMsg(chatIdStr, threadId),
+          msg: isWa
+            ? { chat: { id: chatIdStr, type: "private" }, from: { id: 777000, is_bot: true, first_name: "Nroz Scheduler" } }
+            : syntheticMsg(chatIdStr, threadId),
           sessionId: sid,
           messages,
           userPromptForFiles: triggerText,
-          typing
+          typing,
+          transport: waTransport
         });
       } catch (err) {
         console.error(`[AgentTrigger] Gagal menjalankan tugas "${sourceLabel}":`, err.message);
-        await sendMessageSafe(
-          chatIdStr,
-          `⚠️ Tugas terpicu (${sourceLabel}) gagal dijalankan: ${err.message}`,
-          threadId ? { message_thread_id: threadId } : {}
-        ).catch(() => {});
+        const errText = `⚠️ Tugas terpicu (${sourceLabel}) gagal dijalankan: ${err.message}`;
+        if (waTransport) {
+          await waTransport.replyText(errText).catch(() => {});
+        } else if (!isWa) {
+          await sendMessageSafe(
+            chatIdStr,
+            errText,
+            threadId ? { message_thread_id: threadId } : {}
+          ).catch(() => {});
+        }
       } finally {
-        stopTyping(typing);
+        if (waTransport) waTransport.stopTyping();
+        else stopTyping(typing);
       }
     });
     return { started: true };

@@ -71,11 +71,12 @@ async function captureAndInspect({
           .join("\n")
       : "";
 
-  if (sendToChat && context.chatId && ctx.bot) {
+  const activeBot = context.bot || ctx.bot;
+  if (sendToChat && context.chatId && activeBot && typeof activeBot.sendPhoto === "function") {
     try {
       const sendOpts = { caption: (caption || "🖥️ Tampilan Layar Komputer Virtual (1280x720)").slice(0, 1000) };
       if (context.threadId) sendOpts.message_thread_id = context.threadId;
-      await ctx.bot.sendPhoto(context.chatId, shot.rawBuffer, sendOpts, {
+      await activeBot.sendPhoto(context.chatId, shot.rawBuffer, sendOpts, {
         filename: "virtual_desktop.png",
         contentType: "image/png"
       });

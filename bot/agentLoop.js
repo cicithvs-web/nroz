@@ -207,9 +207,20 @@ function extractDeltaText(val) {
   return String(val);
 }
 
-async function executeAICompletionAndReply({ msg, sessionId, messages, userPromptForFiles, typing }) {
+async function executeAICompletionAndReply({ msg, sessionId, messages, userPromptForFiles, typing, transport = null }) {
   const chatId = msg.chat.id;
-  const isPrivate = msg.chat?.type === "private" && Number(chatId) > 0;
+  const isPrivate = !transport && msg.chat?.type === "private" && Number(chatId) > 0;
+  const activeBot = transport?.bot || ctx.bot;
+  const stopTypingFn = transport?.stopTyping ? () => transport.stopTyping() : () => stopTyping(typing);
+  const replyTextFn = transport?.replyText
+    ? (text) => transport.replyText(text)
+    : (text) => replyText(msg, text);
+  const sendFinalFn = transport?.sendFinalAnswer
+    ? (ans, meta) => transport.sendFinalAnswer(ans, meta)
+    : (ans, meta) => sendRichLongMessage(chatId, ans, getSendOptions(msg), meta);
+  const deliverFilesFn = transport?.deliverFiles
+    ? (raw, prompt, mediaSent) => transport.deliverFiles(raw, prompt, mediaSent)
+    : (raw, prompt, mediaSent) => handleGeneratedFiles(chatId, msg, raw, prompt, mediaSent);
   const client = getClient();
   let model = getConfig().model;
   const turnStartMs = Date.now();
@@ -371,10 +382,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       if (turnState.cancelled) {
         turnState.finishing = true;
         console.log(`[Tool Loop] Dihentikan oleh user di sesi ${sessionId}`);
-        stopTyping(typing);
+        stopTypingFn();
         checkpoint("stopped");
-        await replyText(
-          msg,
+        await replyTextFn(
           "🛑 Pekerjaan mandiri AI berhasil dihentikan atas permintaanmu." +
             (steps.length ? `\n\n${steps.length} langkah yang sudah dikerjakan tercatat; ketik *lanjutkan* untuk meneruskan.` : "")
         );
@@ -514,29 +524,29 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       // Jika user menekan Stop saat teks sedang mengalir, simpan & kirim jawaban parsialnya dengan rapi!
       if (turnState.cancelled) {
         turnState.finishing = true;
-        stopTyping(typing);
+        stopTypingFn();
         if (turnState.persistedPromises.length > 0) {
           await Promise.allSettled(turnState.persistedPromises);
         }
         if (assistantContent.trim() || assistantReasoning.trim()) {
           const elapsedSec = ((Date.now() - turnStartMs) / 1000).toFixed(1);
           const partialText = assistantContent.trim() || "_Generasi dihentikan saat proses berpikir._";
-          const sentPartial = await sendRichLongMessage(chatId, partialText, getSendOptions(msg), {
+          const sentPartial = await sendFinalFn(partialText, {
             reasoning: assistantReasoning,
             steps,
             footer: `Dihentikan pengguna • ${model} • ${elapsedSec}s`,
             showThinking: SHOW_THINKING_ON,
             showSteps: SHOW_STEPS_ON
           });
-          await saveMemory(sessionId, "assistant", partialText, sentPartial?.message_id, { transcript: buildTranscript() });
-          appendRawLog(sessionId, "assistant", partialText, { messageId: sentPartial?.message_id });
+          const partialMemId = transport ? null : sentPartial?.message_id;
+          await saveMemory(sessionId, "assistant", partialText, partialMemId, { transcript: buildTranscript() });
+          appendRawLog(sessionId, "assistant", partialText, { messageId: partialMemId });
           saveTurnTrace(sessionId, { status: "stopped", userRequest: userPromptForFiles, steps, finalNote: partialText, turnId });
           invalidateMemorySnapshot(sessionId);
           return;
         }
         checkpoint("stopped");
-        await replyText(
-          msg,
+        await replyTextFn(
           "🛑 Pekerjaan mandiri AI berhasil dihentikan atas permintaanmu." +
             (steps.length ? `\n\n${steps.length} langkah yang sudah dikerjakan tercatat; ketik *lanjutkan* untuk meneruskan.` : "")
         );
@@ -569,10 +579,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           toolCalls = choice.message?.tool_calls || [];
         } catch (fallbackErr) {
           console.error("[AI Fallback] Gagal total:", fallbackErr.message);
-          stopTyping(typing);
+          stopTypingFn();
           checkpoint("error");
-          await replyText(
-            msg,
+          await replyTextFn(
             "Terjadi kesalahan saat menghubungi AI." +
               (steps.length ? `\n\n${steps.length} langkah yang sudah dikerjakan tercatat; ketik *lanjutkan* untuk meneruskan.` : "")
           );
@@ -621,7 +630,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         messageId: msg.message_id,
         client,
         model,
-        bot: ctx.bot,
+        bot: activeBot,
         shouldAbort: () => Boolean(turnState.cancelled),
         onMediaSent: (type) => {
           if (type === "photo") turnMediaSent.photos++;
@@ -768,7 +777,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     }
 
     turnState.finishing = true;
-    stopTyping(typing);
+    stopTypingFn();
     if (finalAnswerReceived) {
       saveTurnTrace(sessionId, {
         status: "done",
@@ -816,7 +825,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         ? ""
         : `${model}${steps.length ? ` • ${steps.length} tool` : ""} • ${elapsedSec}s`;
 
-    const sent = await sendRichLongMessage(chatId, answer, getSendOptions(msg), {
+    const sent = await sendFinalFn(answer, {
       reasoning: finalReasoning,
       steps,
       footer: footerText,
@@ -829,9 +838,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     }
 
     const transcript = buildTranscript();
-    if (sent && sent.message_id) {
-      await saveMemory(sessionId, "assistant", answer, sent.message_id, { transcript });
-      appendRawLog(sessionId, "assistant", answer, { messageId: sent.message_id });
+    const memoryMsgId = transport ? null : sent?.message_id;
+    if (memoryMsgId) {
+      await saveMemory(sessionId, "assistant", answer, memoryMsgId, { transcript });
+      appendRawLog(sessionId, "assistant", answer, { messageId: memoryMsgId });
     } else {
       await saveMemory(sessionId, "assistant", answer, null, { transcript });
       appendRawLog(sessionId, "assistant", answer);
@@ -843,7 +853,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     );
 
     // 4. Otomatis buat & kirim file atau ZIP jika diminta
-    await handleGeneratedFiles(chatId, msg, rawAnswer, userPromptForFiles, turnMediaSent);
+    await deliverFilesFn(rawAnswer, userPromptForFiles, turnMediaSent);
 
     // 5. Padatkan riwayat ke Summary di background jika obrolan sudah banyak
     triggerBackgroundCompaction(sessionId);

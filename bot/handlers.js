@@ -31,6 +31,7 @@ const { takePendingAskAnswer, takePendingAskMedia, pendingAskCount } = require("
 const { ingestFileBuffer, ingestChatMessage } = require("./knowledge");
 const { defaultMediaBatcher, allocateUniqueUploadName } = require("../lib/mediaBatcher");
 const { toolReactMessage } = require("../tools/telegramActions");
+const { handlePendingWhatsAppInput } = require("../whatsapp");
 
 /**
  * Menyimpan file kiriman user ke workspace dari HOST. Sandbox bisa menaruh symlink
@@ -85,6 +86,11 @@ function registerHandlers(bot) {
     // tidak punya .text, dan tanpa penjagaan ini kiriman media akan "menjawab" pertanyaan
     // yang sedang menunggu dengan string kosong.
     if (msg.text && takePendingAskAnswer(sessionId, msg.text)) {
+      return;
+    }
+
+    // Input nomor telepon untuk alur Pairing Code `/whatsapp`
+    if (msg.text && (await handlePendingWhatsAppInput(msg))) {
       return;
     }
 

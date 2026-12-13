@@ -45,13 +45,15 @@ async function toolAskUser({
   sessionId,
   chatId,
   threadId,
+  bot,
   onMediaSent
 }) {
+  const activeBot = bot || ctx.bot;
   if (!question || typeof question !== "string" || !question.trim()) {
     return "❌ Parameter 'question' wajib berupa string pertanyaan.";
   }
-  if (!chatId || !ctx.bot) {
-    return "❌ ask_user tidak punya chat tujuan (dipanggil di luar konteks chat Telegram).";
+  if (!chatId || !activeBot) {
+    return "❌ ask_user tidak punya chat tujuan (dipanggil di luar konteks chat aktif).";
   }
 
   let cleanOptions = [];
@@ -77,8 +79,8 @@ async function toolAskUser({
   if (include_desktop) {
     try {
       const shot = await captureDesktopScreenshot({ withGrid: false, sessionId: activeSid });
-      if (ctx.bot.sendPhoto) {
-        await ctx.bot.sendPhoto(
+      if (activeBot.sendPhoto) {
+        await activeBot.sendPhoto(
           chatIdStr,
           shot.rawBuffer,
           {
@@ -127,7 +129,7 @@ async function toolAskUser({
 
   let sent;
   try {
-    sent = await ctx.bot.sendMessage(
+    sent = await activeBot.sendMessage(
       chatIdStr,
       `${header}\n\n${q}${desktopLine}${hint}`,
       {
@@ -139,7 +141,7 @@ async function toolAskUser({
   } catch (err) {
     // Markdown bisa ditolak karena karakter aneh di pertanyaan — coba tanpa format.
     try {
-      sent = await ctx.bot.sendMessage(
+      sent = await activeBot.sendMessage(
         chatIdStr,
         `${header}\n\n${q}${desktopLine}${hint}`,
         {
@@ -158,6 +160,7 @@ async function toolAskUser({
       sessionId: String(sessionId || chatIdStr),
       chatId: chatIdStr,
       threadId: threadId || null,
+      bot: activeBot,
       question: q,
       options: cleanOptions,
       includeDesktop: Boolean(include_desktop),
@@ -196,9 +199,10 @@ function removeEntry(entry) {
 
 /** Edit pesan pertanyaan: tambahkan baris status dan hapus tombolnya. */
 async function markQuestionClosed(entry, suffix, fallbackNote) {
-  if (!entry.messageId || !ctx.bot) return;
+  const targetBot = entry.bot || ctx.bot;
+  if (!entry.messageId || !targetBot || typeof targetBot.editMessageText !== "function") return;
   try {
-    await ctx.bot.editMessageText(`${entry.question}${suffix}`, {
+    await targetBot.editMessageText(`${entry.question}${suffix}`, {
       chat_id: entry.chatId,
       message_id: entry.messageId,
       ...(entry.threadId ? { message_thread_id: entry.threadId } : {}),

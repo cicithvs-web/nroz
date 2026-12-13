@@ -36,8 +36,8 @@ function resolveToHost(rawPath, sessionId) {
   return primary.path;
 }
 
-async function sendTaggedFiles(kind, regex, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent) {
-  const bot = ctx.bot;
+async function sendTaggedFiles(kind, regex, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent, botOverride = null) {
+  const bot = botOverride || ctx.bot;
   for (const match of rawAnswer.matchAll(regex)) {
     const targetPath = resolveToHost(match[1].trim(), sessionId);
     if (!targetPath) continue;
@@ -103,9 +103,9 @@ const AUDIO_EXTS = new Set([".mp3", ".m4a", ".ogg", ".oga", ".opus", ".wav", ".f
  * Mendukung direktif `MEDIA:/workspace/...` + `[[audio_as_voice]]` / `[[as_document]]`
  * persis seperti `gateway/run.py` & `plugins/platforms/telegram/` pada Hermes Agent.
  */
-async function sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts, turnMediaSent) {
+async function sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts, turnMediaSent, botOverride = null) {
   if (!rawAnswer || !/MEDIA:/i.test(rawAnswer)) return;
-  const bot = ctx.bot;
+  const bot = botOverride || ctx.bot;
   const asVoice = /\[\[audio_as_voice\]\]/i.test(rawAnswer);
   const forceDoc = /\[\[as_document\]\]/i.test(rawAnswer);
   const seen = new Set();
@@ -151,19 +151,19 @@ async function sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts,
   }
 }
 
-async function handleGeneratedFiles(chatId, msg, rawAnswer, userPrompt, turnMediaSent = { photos: 0, files: 0 }) {
-  const bot = ctx.bot;
+async function handleGeneratedFiles(chatId, msg, rawAnswer, userPrompt, turnMediaSent = { photos: 0, files: 0 }, opts = {}) {
+  const bot = opts.bot || ctx.bot;
   try {
     const sendOpts = {};
     if (msg.message_thread_id) sendOpts.message_thread_id = msg.message_thread_id;
-    const sessionId = getSessionId(msg);
+    const sessionId = opts.sessionId || getSessionId(msg);
     const userWs = getChatWorkspace(sessionId);
 
     // 1. Tag kiriman file fisik dari workspace (mendukung format Nroz `<<<SEND*>>>` maupun format Hermes `MEDIA:/workspace/...`)
-    await sendTaggedFiles("file", /<<<SENDFILE:\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
-    await sendTaggedFiles("photo", /<<<(?:SENDPHOTO|SENDIMAGE):\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
-    await sendTaggedFiles("video", /<<<SENDVIDEO:\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
-    await sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts, turnMediaSent);
+    await sendTaggedFiles("file", /<<<SENDFILE:\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent, bot);
+    await sendTaggedFiles("photo", /<<<(?:SENDPHOTO|SENDIMAGE):\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent, bot);
+    await sendTaggedFiles("video", /<<<SENDVIDEO:\s*([^\n>]+)>>>/gi, rawAnswer, sessionId, chatId, sendOpts, turnMediaSent, bot);
+    await sendHermesMediaDirectives(rawAnswer, sessionId, chatId, sendOpts, turnMediaSent, bot);
 
     // 2. Fallback: user minta gambar tapi belum ada foto yang terkirim di giliran ini
     if (turnMediaSent.photos === 0) {

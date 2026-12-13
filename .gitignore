@@ -11,6 +11,7 @@ webhook_data.json
 # Workspace and temporary runtime data
 workspace/
 sandbox-data/
+whatsapp-data/
 artifacts/
 backups/
 remotion-engine/renders/

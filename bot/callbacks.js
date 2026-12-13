@@ -10,6 +10,7 @@ const { buildTasksMessage } = require("./commands");
 const { getSessionId } = require("./access");
 const { handleAskCallback } = require("../tools/ask");
 const { handleTerminalCallback } = require("./terminalStream");
+const { handleWhatsAppCallback } = require("../whatsapp");
 
 /** Sesi tempat tombol ditekan; aturan sama dengan getSessionId untuk pesan biasa. */
 function sessionIdFromQuery(query) {
@@ -132,6 +133,7 @@ function registerCallbacks(bot) {
     try {
       if (query.data.startsWith("task_cancel:")) return await handleTaskCancel(query);
       if (query.data.startsWith("ask:")) return await handleAskCallback(query);
+      if (query.data.startsWith("wa:")) return await handleWhatsAppCallback(query);
       if (query.data.startsWith("term_stop:") || query.data.startsWith("term_log:")) return await handleTerminalCallback(query);
       if (query.data.startsWith("acc_app_") || query.data.startsWith("acc_rej_")) return await handleAccessCallback(query);
       await bot.answerCallbackQuery(query.id);

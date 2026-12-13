@@ -74,6 +74,7 @@ const PUBLIC_COMMANDS = [
   { command: "skills", description: "Katalog keahlian AI" },
   { command: "learn", description: "Simpan solusi terakhir sebagai keahlian baru" },
   { command: "clean", description: "Hapus semua file di workspace kamu" },
+  { command: "whatsapp", description: "📱 Hubungkan & kelola WhatsApp AI Agent (QR / Pairing)" },
   { command: "pause", description: "Jeda respons bot di chat ini" },
   { command: "resume", description: "Aktifkan kembali respons bot" }
 ];
@@ -1164,6 +1165,10 @@ Kembalikan ke pengaturan awal dari .env`;
         : "ℹ️ Tidak ada link publik Live Desktop yang sedang terbuka."
     );
   });
+
+  // --- PERINTAH: KONEKTOR WHATSAPP (QR / PAIRING / KELOLA CHAT WA) ---
+  const { registerWhatsAppCommands } = require("../whatsapp");
+  registerWhatsAppCommands(bot);
 }
 
 module.exports = { registerCommands, registerBotCommands, buildTasksMessage, PUBLIC_COMMANDS, OWNER_COMMANDS };

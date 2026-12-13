@@ -264,6 +264,12 @@ function isPermanentSendError(err) {
 }
 
 async function sendWithFallback(chatId, text, opts) {
+  if (typeof chatId === "string" && chatId.startsWith("wa:")) {
+    const { resolveBotForChatId } = require("./whatsapp");
+    const waBot = resolveBotForChatId(chatId);
+    if (!waBot) throw new Error("Sesi WhatsApp tujuan sedang tidak terhubung");
+    return await waBot.sendMessage(chatId, text, opts);
+  }
   try {
     return await botInstance.sendMessage(chatId, text, { parse_mode: "Markdown", ...opts });
   } catch (err) {

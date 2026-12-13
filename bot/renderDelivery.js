@@ -13,12 +13,18 @@ const { TELEGRAM_SEND_MAX_MB } = require("./config");
 const { renderProgressBar, humanizeSeconds } = require("./text");
 const { onRenderComplete, onRenderProgress, resumePersistedJobs, STAGE_LABEL } = require("../remotionManager.js");
 const { createShareLink } = require("../videoShareManager.js");
+const { isWhatsAppChatId, resolveBotForChatId } = require("../whatsapp");
+
+function getTargetBot(chatId, sessionId = null) {
+  if (isWhatsAppChatId(chatId)) return resolveBotForChatId(chatId, sessionId);
+  return ctx.bot;
+}
 
 const renderProgressState = new Map(); // jobId -> { messageId, stage, lastEdit }
 const PROGRESS_EDIT_MS = 20_000;
 
 async function updateRenderProgress(job, progress) {
-  if (!job.chatId || process.env.RENDER_PROGRESS_MESSAGE === "off") return;
+  if (!job.chatId || isWhatsAppChatId(job.chatId) || process.env.RENDER_PROGRESS_MESSAGE === "off") return;
 
   const st = renderProgressState.get(job.id) || {};
   const stageChanged = st.stage !== progress.stage;
@@ -73,11 +79,13 @@ async function clearRenderProgress(job) {
 // Video yang lebih besar dari batas upload bot dikirim sebagai link unduhan (Cloudflare Tunnel),
 // karena kompres paksa sampai muat 50 MB akan menghancurkan kualitasnya.
 async function deliverRenderResult(job) {
+  const targetBot = getTargetBot(job.chatId, job.sessionId);
+  if (!targetBot) return;
   const res = job.result || {};
   const sendOpts = job.threadId ? { message_thread_id: job.threadId } : {};
 
   if (!res.success || !res.videoPath || !fs.existsSync(res.videoPath)) {
-    await ctx.bot.sendMessage(
+    await targetBot.sendMessage(
       job.chatId,
       `❌ Render video (job #${job.id}) gagal:\n${String(res.error || "penyebab tidak diketahui").slice(0, 800)}`,
       sendOpts
@@ -89,7 +97,7 @@ async function deliverRenderResult(job) {
   const kirimSebagaiLink = async () => {
     const share = await createShareLink(res.videoPath, { chatId: job.chatId });
     const kadarKedaluwarsa = new Date(share.expiresAt).toLocaleString("id-ID", { timeZone: "Asia/Jakarta" });
-    await ctx.bot.sendMessage(
+    await targetBot.sendMessage(
       job.chatId,
       `🎬 Video selesai dirender (job #${job.id}) — tapi ukurannya ${share.sizeMb} MB, di atas batas upload bot 50 MB, jadi diambil lewat link.\n\n` +
         `🔗 ${share.url}\n\n` +
@@ -109,7 +117,7 @@ async function deliverRenderResult(job) {
       await kirimSebagaiLink();
     } catch (err) {
       console.error(`[Remotion Queue] Gagal membuat link unduhan job #${job.id}:`, err.message);
-      await ctx.bot.sendMessage(
+      await targetBot.sendMessage(
         job.chatId,
         `🎬 Video job #${job.id} sudah jadi (${sizeMb.toFixed(1)} MB) tapi link unduhannya gagal dibuat: ${err.message}\n` +
           `File tersimpan di workspace sebagai ${path.basename(res.videoPath)}.`,
@@ -120,7 +128,7 @@ async function deliverRenderResult(job) {
   }
 
   try {
-    await ctx.bot.sendVideo(
+    await targetBot.sendVideo(
       job.chatId,
       res.videoPath,
       {
@@ -177,9 +185,11 @@ function registerRenderDelivery() {
 
   for (const job of resumePersistedJobs()) {
     if (!job.chatId) continue;
+    const targetBot = getTargetBot(job.chatId, job.sessionId);
+    if (!targetBot) continue;
     const sendOpts = job.threadId ? { message_thread_id: job.threadId } : {};
     const title = String(job.options?.title || "video").slice(0, 40);
-    ctx.bot
+    targetBot
       .sendMessage(
         job.chatId,
         `♻️ Bot sempat restart saat render #${job.id} (${title}) ${job.wasRendering ? "sedang berjalan" : "masih antre"}. ` +

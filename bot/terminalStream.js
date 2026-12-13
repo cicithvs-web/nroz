@@ -107,6 +107,7 @@ function isDraftStreaming(chatId) {
 function startTerminalStream(jobId, { sessionId, chatId, threadId, logPath, exitPath, command }) {
   if ((process.env.TERMINAL_STREAM || "on").toLowerCase() === "off") return null;
   if (!jobId || !chatId || !logPath) return null;
+  if (String(chatId).startsWith("wa:")) return null;
 
   const key = chatKey(chatId, threadId);
   const draftMode = Number(chatId) > 0 && !chatDraft.has(String(chatId));

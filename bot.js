@@ -35,6 +35,7 @@ const { startSandboxIdleReaper } = require("./sandboxManager.js");
 const { hasActiveBackgroundJobs } = require("./tools/shell.js");
 const { hasActivePtySessions, killAllPtySessions } = require("./tools/processSession.js");
 const { listActivePreviews } = require("./webPreviewManager.js");
+const { initWhatsApp, shutdownWhatsApp } = require("./whatsapp");
 
 // Error yang lolos dari handler async tidak boleh mematikan bot (Node >= 15 keluar
 // pada unhandled rejection). Dicatat lengkap supaya penyebabnya tetap terlihat.
@@ -140,6 +141,7 @@ registerCallbacks(bot);
 registerHandlers(bot);
 registerRenderDelivery();
 registerBotCommands(bot);
+initWhatsApp(bot);
 
 bot.on("polling_error", (error) => {
   console.log(`[Polling Error]: ${error.message}`);
@@ -156,6 +158,7 @@ async function shutdown() {
   try {
     killAllPtySessions();
   } catch (_) {}
+  await shutdownWhatsApp().catch(() => {});
   await closeAllMcp().catch(() => {});
   await closeDb().catch(() => {});
   process.exit(0);
