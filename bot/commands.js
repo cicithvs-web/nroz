@@ -17,7 +17,7 @@ const {
   isOwner
 } = require("./config");
 const { getTurnHistoryBudget } = require("./contextBudget");
-const { HERMES_VERSION, hermesUserAgent, resolveHermesApiMode } = require("../lib/hermesClient");
+const { DSH_VERSION, dshUserAgent, resolveDshApiMode } = require("../lib/dshClient");
 const { replyText, startTyping, stopTyping } = require("./send");
 const { turnQueue } = require("./turnQueue");
 const { runQueued } = require("./queuedTurn");
@@ -85,8 +85,8 @@ const OWNER_COMMANDS = [
   { command: "setmodel", description: "👑 Ganti model AI" },
   { command: "setfallback", description: "👑 Set daftar model cadangan (bisa >1 model)" },
   { command: "setbaseurl", description: "👑 Ganti Base URL API" },
-  { command: "setapimode", description: "👑 Ganti mode protokol Hermes (auto/chat/anthropic/codex)" },
-  { command: "setreasoning", description: "👑 Set level reasoning Hermes (auto/none/low/medium/high/max)" },
+  { command: "setapimode", description: "👑 Ganti mode protokol wire DSH (auto/chat/anthropic/codex)" },
+  { command: "setreasoning", description: "👑 Set level reasoning DSH (auto/none/low/medium/high/max)" },
   { command: "setapikey", description: "👑 Ganti API key" },
   { command: "resetconfig", description: "👑 Kembalikan pengaturan ke .env" },
   { command: "approve", description: "👑 Setujui akses user" },
@@ -633,7 +633,7 @@ function registerCommands(bot) {
     }
 
     const currentConfig = getConfig();
-    const resolvedMode = resolveHermesApiMode(currentConfig);
+    const resolvedMode = resolveDshApiMode(currentConfig);
     const modeLabel =
       (currentConfig.apiMode || "auto") === "auto"
         ? `\`auto\` → \`${resolvedMode}\``
@@ -642,9 +642,9 @@ function registerCommands(bot) {
       currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
         ? currentConfig.fallbackModels.map((m, idx) => `${idx + 1}. \`${m}\``).join(" → ")
         : "`(belum diatur)`";
-    const text = `⚙️ *Pengaturan Nroz AI Bot (Hermes Wire Format)*
+    const text = `⚙️ *Pengaturan Nroz AI Bot (DeepSeek Harness Wire v${DSH_VERSION})*
 
-• *Client Identity:* \`${hermesUserAgent("HermesAgent")}\` _(tanpa SDK fingerprint)_
+• *Client Identity:* \`${dshUserAgent()}\` _(tanpa SDK fingerprint)_
 • *API Wire Mode:* ${modeLabel}
 • *Reasoning Effort:* \`${currentConfig.reasoningEffort || "auto"}\`
 • *Model Utama:* \`${currentConfig.model || "(belum diatur)"}\`
@@ -782,7 +782,7 @@ Kembalikan ke pengaturan awal dari .env`;
     await replyText(msg, `✅ *Base URL berhasil diubah!*\n\nBase URL aktif sekarang:\n\`${newUrl}\``);
   });
 
-  // --- PERINTAH OWNER: UBAH API WIRE MODE ALA HERMES ---
+  // --- PERINTAH OWNER: UBAH API WIRE MODE (DEEPSEEK HARNESS MULTI-WIRE) ---
   bot.onText(/^\/setapimode(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
     if (msg.from && msg.from.is_bot) return;
     if (!isOwner(msg)) {
@@ -794,6 +794,8 @@ Kembalikan ke pengaturan awal dari .env`;
       chat: "chat_completions",
       openai: "chat_completions",
       anthropic: "anthropic_messages",
+      deepseek: "anthropic_messages",
+      dsh: "anthropic_messages",
       messages: "anthropic_messages",
       codex: "codex_responses",
       responses: "codex_responses"
@@ -802,10 +804,10 @@ Kembalikan ke pengaturan awal dari .env`;
     if (!resolvedInput || !VALID_API_MODES.has(resolvedInput)) {
       return replyText(
         msg,
-        "Format salah. Pilih salah satu mode kawat Hermes Agent:\n" +
+        "Format salah. Pilih salah satu mode kawat DeepSeek Harness:\n" +
           "• `/setapimode auto` _(deteksi otomatis dari URL/model)_\n" +
           "• `/setapimode chat_completions` _(`/chat/completions`)_\n" +
-          "• `/setapimode anthropic_messages` _(`/v1/messages`)_\n" +
+          "• `/setapimode anthropic_messages` _(`/v1/messages` — DeepSeek & Anthropic Messages)_\n" +
           "• `/setapimode codex_responses` _(`/responses`)_"
       );
     }
@@ -817,14 +819,14 @@ Kembalikan ke pengaturan awal dari .env`;
       console.warn("[Config] Gagal simpan apiMode ke PostgreSQL:", err.message);
     }
 
-    const activeWire = resolveHermesApiMode(updated);
+    const activeWire = resolveDshApiMode(updated);
     await replyText(
       msg,
-      `✅ *API Wire Mode Hermes diperbarui!*\n\n• Pengaturan: \`${updated.apiMode}\`\n• Protokol aktif saat ini: \`${activeWire}\``
+      `✅ *API Wire Mode DeepSeek Harness diperbarui!*\n\n• Pengaturan: \`${updated.apiMode}\`\n• Protokol aktif saat ini: \`${activeWire}\``
     );
   });
 
-  // --- PERINTAH OWNER: UBAH REASONING EFFORT ALA HERMES ---
+  // --- PERINTAH OWNER: UBAH REASONING EFFORT ---
   bot.onText(/^\/setreasoning(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
     if (msg.from && msg.from.is_bot) return;
     if (!isOwner(msg)) {
@@ -836,7 +838,7 @@ Kembalikan ke pengaturan awal dari .env`;
     if (!mapped || !VALID_REASONING_EFFORTS.has(mapped)) {
       return replyText(
         msg,
-        "Format salah. Pilih level reasoning Hermes Agent:\n" +
+        "Format salah. Pilih level reasoning:\n" +
           "`/setreasoning <auto|none|minimal|low|medium|high|xhigh|max>`"
       );
     }
@@ -848,7 +850,7 @@ Kembalikan ke pengaturan awal dari .env`;
       console.warn("[Config] Gagal simpan reasoningEffort ke PostgreSQL:", err.message);
     }
 
-    await replyText(msg, `✅ *Reasoning Effort Hermes diperbarui!*\n\nLevel aktif: \`${updated.reasoningEffort}\``);
+    await replyText(msg, `✅ *Reasoning Effort diperbarui!*\n\nLevel aktif: \`${updated.reasoningEffort}\``);
   });
 
   // --- PERINTAH OWNER: UBAH API KEY ---

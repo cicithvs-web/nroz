@@ -406,6 +406,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       let isStreamSuccess = false;
       let assistantContent = "";
       let assistantReasoning = "";
+      let assistantReasoningSignature = "";
       let assistantReasoningDetails = null;
       let toolCalls = [];
 
@@ -418,6 +419,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         const candidateModel = streamChain[mIdx];
         assistantContent = "";
         assistantReasoning = "";
+        assistantReasoningSignature = "";
         assistantReasoningDetails = null;
         toolCalls = [];
 
@@ -462,6 +464,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
             const cDelta = extractDeltaText(delta.content);
 
             if (rDelta) assistantReasoning += rDelta;
+            if (typeof delta.reasoning_signature === "string" && delta.reasoning_signature) {
+              assistantReasoningSignature += delta.reasoning_signature;
+            }
             if (cDelta) assistantContent += cDelta;
             if (Array.isArray(delta.reasoning_details) && delta.reasoning_details.length > 0) {
               assistantReasoningDetails = [...(assistantReasoningDetails || []), ...delta.reasoning_details];
@@ -575,6 +580,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           const choice = fallbackRes.choices[0];
           assistantContent = choice.message?.content || "";
           assistantReasoning = extractDeltaText(choice.message?.reasoning_content || choice.message?.reasoning);
+          assistantReasoningSignature = typeof choice.message?.reasoning_signature === "string" ? choice.message.reasoning_signature : "";
           assistantReasoningDetails = choice.message?.reasoning_details || null;
           toolCalls = choice.message?.tool_calls || [];
         } catch (fallbackErr) {
@@ -598,6 +604,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
               role: "assistant",
               content: assistantContent,
               ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+              ...(assistantReasoningSignature ? { reasoning_signature: assistantReasoningSignature } : {}),
               ...(assistantReasoningDetails ? { reasoning_details: assistantReasoningDetails } : {})
             });
           }
@@ -613,12 +620,13 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
       if (assistantContent.trim()) lastAssistantNote = assistantContent.trim();
 
-      // Pertahankan reasoning_content & reasoning_details ala Hermes (`build_assistant_message`)
+      // Pertahankan reasoning_content, reasoning_signature, & reasoning_details untuk replay thinking
       const assistantMsg = {
         role: "assistant",
         content: assistantContent || null,
         tool_calls: toolCalls,
         ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+        ...(assistantReasoningSignature ? { reasoning_signature: assistantReasoningSignature } : {}),
         ...(assistantReasoningDetails ? { reasoning_details: assistantReasoningDetails } : {})
       };
       currentMessages.push(assistantMsg);

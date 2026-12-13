@@ -16,7 +16,7 @@ const path = require("path");
 const fs = require("fs");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
-const { createHermesClient } = require("./lib/hermesClient");
+const { createDshClient } = require("./lib/dshClient");
 const { createChatCompletionWithRetry, getClient, getConfig } = require("./bot/config");
 const { resolveInWorkspace, isInside } = require("./lib/pathGuard");
 const { createDoomLoopTracker } = require("./lib/doomLoopGuard");
@@ -826,7 +826,7 @@ function getDefaultClientAndModel() {
     }
   } catch (_) {}
 
-  const client = createHermesClient({ apiKey, baseURL: baseUrl, apiMode, reasoningEffort });
+  const client = createDshClient({ apiKey, baseURL: baseUrl, apiMode, reasoningEffort });
   return { client, model };
 }
 
@@ -1007,7 +1007,12 @@ async function runSubagent({
           maxAttempts: 3,
           baseDelayMs: 1500,
           label: `Subagent:${cleanRole}`,
-          reqOpts: { sessionId: subSessionScope, signal: subAbort.signal }
+          reqOpts: {
+            sessionId: subSessionScope,
+            sessionType: "subagent",
+            parentSessionId: String(sessionId),
+            signal: subAbort.signal
+          }
         }
       );
       if (res && res._usedModel) {
@@ -1034,6 +1039,8 @@ async function runSubagent({
     const message = choice?.message;
     const assistantContent = message?.content || "";
     const assistantReasoning = message?.reasoning_content || message?.reasoning || "";
+    const assistantReasoningSignature =
+      typeof message?.reasoning_signature === "string" ? message.reasoning_signature : "";
     const toolCalls = message?.tool_calls || [];
 
     if (!toolCalls || toolCalls.length === 0) {
@@ -1041,7 +1048,8 @@ async function runSubagent({
       currentMessages.push({
         role: "assistant",
         content: finalReport,
-        ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {})
+        ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+        ...(assistantReasoningSignature ? { reasoning_signature: assistantReasoningSignature } : {})
       });
       console.log(`[Subagent: ${cleanRole} (${agentId})] ✅ Tugas selesai pada langkah ${round}!`);
       break;
@@ -1052,6 +1060,7 @@ async function runSubagent({
       content: assistantContent || null,
       tool_calls: toolCalls,
       ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
+      ...(assistantReasoningSignature ? { reasoning_signature: assistantReasoningSignature } : {}),
       ...(message?.reasoning_details ? { reasoning_details: message.reasoning_details } : {})
     });
 
@@ -1171,6 +1180,8 @@ async function runSubagent({
       client: activeClient,
       model: activeModel,
       sessionId: subSessionScope,
+      sessionType: "subagent",
+      parentSessionId: String(sessionId),
       thresholdChars: contextTracker.thresholdChars(),
       originalToolOutputs,
       turnStartIdx: 2
@@ -1198,7 +1209,16 @@ async function runSubagent({
           messages: currentMessages,
           stream: false
         },
-        { maxAttempts: 2, baseDelayMs: 1000, label: `SubagentSummary:${cleanRole}`, reqOpts: { sessionId: subSessionScope } }
+        {
+          maxAttempts: 2,
+          baseDelayMs: 1000,
+          label: `SubagentSummary:${cleanRole}`,
+          reqOpts: {
+            sessionId: subSessionScope,
+            sessionType: "subagent",
+            parentSessionId: String(sessionId)
+          }
+        }
       );
 
       finalReport =

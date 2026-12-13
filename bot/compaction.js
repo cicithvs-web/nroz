@@ -63,7 +63,7 @@ ${summary}`;
   const res = await createChatCompletionWithRetry(
     getClient(),
     { model: getConfig().model, messages: [{ role: "user", content: prompt }], temperature: 0.2, stream: false },
-    { maxAttempts: 2, baseDelayMs: 1500, label: "Compaction Condense", reqOpts: { sessionId: chatKey } }
+    { maxAttempts: 2, baseDelayMs: 1500, label: "Compaction Condense", reqOpts: { sessionId: chatKey, purpose: "compaction" } }
   );
   return String(res?.choices?.[0]?.message?.content || "").trim();
 }
@@ -110,7 +110,7 @@ ${buildDecisionExtractionPrompt(listActiveDecisions(chatId))}`;
         temperature: 0.3,
         stream: false
       },
-      { maxAttempts: 2, baseDelayMs: 1500, label: "Compaction", reqOpts: { sessionId: key } }
+      { maxAttempts: 2, baseDelayMs: 1500, label: "Compaction", reqOpts: { sessionId: key, purpose: "compaction" } }
     );
 
     const { summary, decisions } = parseCompactionOutput(res.choices[0]?.message?.content);

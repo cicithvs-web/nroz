@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 
 const budget = require("../bot/contextBudget");
-const { anthropicUsageToOpenAI, streamAnthropicToOpenAISse } = require("../lib/hermesClient");
+const { anthropicUsageToOpenAI, streamAnthropicToOpenAISse } = require("../lib/dshClient");
 const {
   serializeTurnTranscript,
   parseTranscript,

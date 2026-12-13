@@ -1,7 +1,7 @@
 /**
- * bot/config.js — Pengaturan model/Base URL/API key/API Mode dan client Hermes Agent aktif.
+ * bot/config.js — Pengaturan model/Base URL/API key/API Mode dan client DeepSeek Harness aktif.
  *
- * Seluruh panggilan keluar menggunakan `lib/hermesClient.js` (format kawat Hermes Agent,
+ * Seluruh panggilan keluar menggunakan `lib/dshClient.js` (format kawat DeepSeek Harness,
  * tanpa fingerprint OpenAI Node.js SDK `OpenAI/JS` maupun `X-Stainless-*`).
  *
  * Urutan prioritas: .env < config.json lokal < tabel bot_config di PostgreSQL.
@@ -9,7 +9,7 @@
 
 const fs = require("fs");
 const path = require("path");
-const { createHermesClient, resolveHermesApiMode } = require("../lib/hermesClient");
+const { createDshClient, resolveDshApiMode } = require("../lib/dshClient");
 const { getBotConfig } = require("../dbHelper.js");
 const { ROOT_DIR } = require("../lib/paths");
 
@@ -85,7 +85,7 @@ try {
 }
 
 function buildActiveClient() {
-  return createHermesClient({
+  return createDshClient({
     apiKey: currentConfig.apiKey,
     baseURL: currentConfig.baseUrl,
     apiMode: currentConfig.apiMode,
@@ -129,13 +129,13 @@ async function syncConfigFromDb() {
       const fbInfo = currentConfig.fallbackModels?.length
         ? `, Fallback: ${currentConfig.fallbackModels.join(" -> ")}`
         : "";
-      const effMode = resolveHermesApiMode(currentConfig);
+      const effMode = resolveDshApiMode(currentConfig);
       console.log(
-        `[Config] Pengaturan sinkron dari PostgreSQL (Model: ${currentConfig.model}, Wire: Hermes/${effMode}${fbInfo})`
+        `[Config] Pengaturan sinkron dari PostgreSQL (Model: ${currentConfig.model}, Wire: DeepSeekHarness/${effMode}${fbInfo})`
       );
     } else {
-      const effMode = resolveHermesApiMode(currentConfig);
-      console.log(`[Config] Menggunakan pengaturan default (Model: ${currentConfig.model}, Wire: Hermes/${effMode})`);
+      const effMode = resolveDshApiMode(currentConfig);
+      console.log(`[Config] Menggunakan pengaturan default (Model: ${currentConfig.model}, Wire: DeepSeekHarness/${effMode})`);
     }
   } catch (err) {
     console.warn("[Config] Gagal sinkronisasi DB saat startup:", err.message);
@@ -150,7 +150,7 @@ function getClient() {
   return client;
 }
 
-/** Mengubah sebagian pengaturan, membuat ulang client Hermes bila perlu, lalu menyimpan lokal. */
+/** Mengubah sebagian pengaturan, membuat ulang client DeepSeek Harness bila perlu, lalu menyimpan lokal. */
 function updateConfig(patch) {
   const normalized = { ...patch };
   if (normalized.fallbackModels !== undefined) {

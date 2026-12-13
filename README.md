@@ -1,19 +1,19 @@
-# 🤖 Nroz AI Agent Telegram Bot (Hermes Wire Edition)
+# 🤖 Nroz AI Agent Telegram Bot (DeepSeek Harness Wire Edition)
 
-Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire Protocol (`lib/hermesClient.js` — identik dengan `NousResearch/hermes-agent` v0.23.4 tanpa fingerprint OpenAI JS SDK)**, **Paritas Mode Bot Telegram Hermes**, **Persistent Docker Sandbox per Sesi**, **Swarm Subagent Paralel**, **Live Virtual Desktop GUI (`noVNC` + `computer_use`)**, **Remotion React Video Creator + Neural Voiceover**, **Voice Note Transcriber (Faster-Whisper)**, **Memori Multi-Lapis (PostgreSQL + `.memory/` + `pgvector` RAG)**, **Instant Web Preview (Cloudflare Tunnel)**, serta **Self-Healing Watchdog & Webhook Masuk**.
+Bot Telegram AI Agent otonom berfitur lengkap dengan **Native DeepSeek Harness Wire Protocol (`lib/dshClient.js` — mengikuti protokol kawat `deepseek-ai/deepseek-harness` tanpa fingerprint OpenAI JS SDK)**, **Streaming Rich Message Telegram**, **Persistent Docker Sandbox per Sesi**, **Swarm Subagent Paralel**, **Live Virtual Desktop GUI (`noVNC` + `computer_use`)**, **Remotion React Video Creator + Neural Voiceover**, **Voice Note Transcriber (Faster-Whisper)**, **Memori Multi-Lapis (PostgreSQL + `.memory/` + `pgvector` RAG)**, **Instant Web Preview (Cloudflare Tunnel)**, serta **Self-Healing Watchdog & Webhook Masuk**.
 
 ---
 
 ## 🌟 Fitur Utama
 
-1. **⚡ Native Hermes Agent Wire Protocol & Multi-Mode Transport (`lib/hermesClient.js`)**:
-   - Menggantikan OpenAI Node.js SDK sepenuhnya dengan transport HTTP/SSE murni bergaya **NousResearch Hermes Agent (`v0.23.4`)** — **0 header `OpenAI/JS` maupun `X-Stainless-*`**.
-   - Mengirim identitas & atribusi kanonik Hermes (`User-Agent: HermesAgent/0.23.4`, `HTTP-Referer: https://hermes-agent.nousresearch.com`, `X-Title: Hermes Agent`) beserta adaptasi otomatis per host (OpenRouter, Clouvia Router, OpenCode `x-opencode-session`, Kimi, Qwen Portal, NVIDIA NIM, dan ChatGPT/Codex JWT).
+1. **⚡ Native DeepSeek Harness Wire Protocol & Multi-Mode Transport (`lib/dshClient.js`)**:
+   - Menggantikan OpenAI Node.js SDK sepenuhnya dengan transport HTTP/SSE murni bergaya **DeepSeek Harness (`dsh`)** — **0 header `OpenAI/JS`, `X-Stainless-*`, maupun identitas Hermes**.
+   - Mengirim identitas & header kanonik DeepSeek Harness (`user-agent: deepseek-harness/0.3.0-rc.1 (+https://github.com/deepseek-ai/deepseek-harness) dsh-profile/headless`, `x-deepseek-harness-user-id`, `x-deepseek-harness-session-id`, `x-deepseek-harness-compact: 1`, `x-deepseek-harness-session-type: subagent`, & `x-deepseek-harness-subagent-parent-session-id`).
    - **3 Mode Kawat Otomatis (`API_MODE=auto` / `/setapimode`)**:
-     - `chat_completions` (`/chat/completions`) — untuk OpenRouter, Clouvia, DeepSeek, Qwen, Kimi, GLM, Groq, Mistral, dll.
-     - `anthropic_messages` (`/v1/messages`) — untuk `api.anthropic.com` dan proxy berakhiran `/anthropic` (lengkap dengan `anthropic-beta` interleaved thinking & fine-grained tool streaming).
+     - `anthropic_messages` (`/v1/messages`) — protokol utama DeepSeek Messages (`https://api.deepseek.com/anthropic`) & Anthropic Messages lengkap dengan `thinking: { type: "enabled" | "disabled" }`, `output_config.effort`, replay blok `thinking` + `signature`, `system` string / `in-history`, `defer_loading`, dan refusal handling.
+     - `chat_completions` (`/chat/completions`) — untuk OpenRouter, Clouvia, Qwen, Kimi, GLM, Groq, Mistral, dll.
      - `codex_responses` (`/responses`) — otomatis aktif untuk seri **GPT-5.x / GPT-6.x** (termasuk `gpt-6.1-sol`, `gpt-5.4`, Codex), xAI, serta *self-healing failover* otomatis bila endpoint menonaktifkan `/chat/completions` (`chat_completions_disabled`).
-   - Sanitasi kawat khas Hermes: tepat **1 pesan `system` statis di indeks 0** (konteks dinamis disuntikkan via `<memory-context>` pada pesan `user` agar *prefix prompt cache* tidak pecah), 4-breakpoint `cache_control` otomatis untuk Claude/Qwen, `prompt_cache_key` `pck_<sha256>`, echo/padding `reasoning_content` untuk DeepSeek/Kimi/MiMo, ID tool 9-karakter untuk Mistral, auto-fallback `stream_options`, dan deteksi *Router Timeout Shim* (`HTTP 200` palsu).
+   - Sanitasi kawat & *self-healing* `routeVerdicts`: tepat **1 pesan `system` statis di indeks 0** (konteks dinamis disuntikkan via `<memory-context>` pada pesan `user` agar *prefix prompt cache* tetap hangat), auto-downgrade `stream_options` / `cache_control` / `output_config` / `reasoning`, `prompt_cache_key` `pck_<sha256>`, echo/padding `reasoning_content`, ID tool 9-karakter untuk Mistral, dan deteksi *Router Timeout Shim* (`HTTP 200` palsu).
 
 2. **💬 Paritas Penuh Hermes Mode Bot Telegram (`bot/send.js`, `bot/agentLoop.js`, `bot/fileDelivery.js`)**:
    - **Native Rich Message & Streaming Draft**: streaming mulus di chat pribadi via `sendRichMessageDraft` lengkap dengan blok proses berpikir `<tg-thinking>` yang bisa dibuka-tutup, indikator langkah tool real-time, dan tombol **Stop** native (Bot API 10.3).
@@ -84,13 +84,14 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native Hermes Agent Wire 
 nroz/
 ├── bot.js                      # Titik masuk utama bot Telegram, inisialisasi DB, scheduler, & webhook
 ├── lib/
-│   ├── hermesClient.js         # Native Hermes Agent HTTP/SSE Transport (Chat, Anthropic, Codex Responses)
+│   ├── dshClient.js            # Native DeepSeek Harness HTTP/SSE Transport (Messages, Chat, Responses)
+│   ├── hermesClient.js         # Shim kompatibilitas tipis -> re-export ke lib/dshClient.js
 │   ├── pathGuard.js            # Pengunci akses file agar tidak keluar dari /workspace/<sessionId>
 │   ├── netGuard.js             # Anti-SSRF untuk http_request, read_url, media_download, & watchdog
 │   ├── mediaBatcher.js         # Penggabung kiriman multi-media/album dari user
 │   └── atomicFile.js           # Penulisan file JSON/teks secara atomik
 ├── bot/
-│   ├── config.js               # Konfigurasi runtime AI, Hermes client, & retry exponential backoff
+│   ├── config.js               # Konfigurasi runtime AI, DSH client, & retry exponential backoff
 │   ├── prompt.js               # System prompt tunggal + injeksi <memory-context> & platform hint Telegram
 │   ├── agentLoop.js            # Loop tool-calling maraton (100 ronde) + streaming sendRichMessageDraft
 │   ├── agentTrigger.js         # Eksekutor otonom untuk tugas terjadwal, watchdog self-heal, & webhook
@@ -121,7 +122,7 @@ nroz/
 ├── mcpManager.js               # Klien Model Context Protocol (MCP) eksternal
 ├── dbHelper.js & schema.sql    # Koneksi & skema tabel PostgreSQL
 ├── scripts/setup-vps.sh        # Skrip instalasi otomatis satu perintah untuk VPS Debian/Ubuntu
-├── test/                       # Suite unit test (`npm test`) termasuk test/hermesClient.test.js
+├── test/                       # Suite unit test (`npm test`) termasuk test/dshClient.test.js
 └── .env.example                # Template lengkap seluruh variabel lingkungan
 ```
 
@@ -160,15 +161,16 @@ pm2 start bot.js --name nroz && pm2 save
 
 ---
 
-## 🔌 Contoh Konfigurasi Provider AI (Hermes Wire)
+## 🔌 Contoh Konfigurasi Provider AI (DeepSeek Harness Wire)
 
-Karena memakai `lib/hermesClient.js`, kamu bisa memakai berbagai jenis gateway hanya dengan mengganti `BASE_URL`, `MODEL`, dan `API_KEY` (lewat `.env` atau perintah chat Telegram):
+Karena memakai `lib/dshClient.js`, kamu bisa memakai berbagai jenis gateway hanya dengan mengganti `BASE_URL`, `MODEL`, dan `API_KEY` (lewat `.env` atau perintah chat Telegram):
 
 | Jenis Provider / Model | `BASE_URL` | Contoh `MODEL` | `API_MODE` | Catatan |
 | :--- | :--- | :--- | :--- | :--- |
-| **OpenAI-Compatible Router** (Clouvia, DeepSeek, LiteLLM) | `https://router.clouvia.id/v1` | `deepseek-v4.1-flash` | `auto` (`chat_completions`) | Mendukung `stream_options` & echo `reasoning_content` otomatis |
+| **DeepSeek Official Messages** | `https://api.deepseek.com/anthropic` | `deepseek-flash` | `auto` (`anthropic_messages`) | Protokol native `dsh-llm-deepseek` (`/v1/messages`, `thinking` + `output_config.effort`, replay signature, `x-deepseek-harness-*`) |
+| **OpenAI-Compatible Router** (Clouvia, LiteLLM) | `https://router.clouvia.id/v1` | `deepseek-v4.1-flash` | `auto` (`chat_completions`) | Mendukung `stream_options` & echo `reasoning_content` otomatis |
 | **Responses API / GPT-5.x & GPT-6.x** (`xingchiapi`, Codex Relay, OpenAI) | `https://api.xingchiapi.com/v1` | `gpt-6.1-sol` | `auto` (`codex_responses`) | Otomatis beralih ke `/v1/responses`; set `KNOWLEDGE_INGEST_CHAT=off` bila relay tidak menyediakan `/embeddings` |
-| **OpenRouter** | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4.6` | `auto` (`chat_completions`) | Otomatis menyertakan header kategori Hermes, sticky `session_id`, & 4-breakpoint `cache_control` |
+| **OpenRouter** | `https://openrouter.ai/api/v1` | `anthropic/claude-sonnet-4.6` | `auto` (`chat_completions`) | Otomatis menyertakan sticky `session_id` & 4-breakpoint `cache_control` |
 | **Anthropic Native / Proxy `/anthropic`** | `https://api.anthropic.com` | `claude-sonnet-4-6` | `auto` (`anthropic_messages`) | Otomatis memakai `/v1/messages` + `anthropic-beta` thinking & tool streaming |
 
 ---
@@ -199,22 +201,24 @@ Seluruh variabel berikut sudah tersedia di `.env.example` (yang opsional sudah m
 | | `RICH_SHOW_THINKING` | `on` | Tampilkan blok berpikir `<tg-thinking>` |
 | | `RICH_SHOW_STEPS` | `on` | Tampilkan daftar langkah eksekusi tool |
 | | `RICH_FOOTER` | `on` | Tampilkan footer model, jumlah tool, & waktu |
-| **Hermes LLM** | `API_KEY` | *(wajib)* | API key utama penyedia LLM |
-| | `BASE_URL` | *(wajib)* | Endpoint dasar API (contoh: `https://api.xingchiapi.com/v1`) |
-| | `MODEL` | *(wajib)* | ID model utama (contoh: `gpt-6.1-sol`) |
+| **DSH LLM** | `API_KEY` | *(wajib)* | API key utama penyedia LLM |
+| | `BASE_URL` | *(wajib)* | Endpoint dasar API (contoh: `https://api.deepseek.com/anthropic`) |
+| | `MODEL` | *(wajib)* | ID model utama (contoh: `deepseek-flash` atau `gpt-6.1-sol`) |
 | | `FALLBACK_MODEL` | `""` | Daftar model cadangan (dipisah spasi/koma) |
 | | `API_MODE` | `auto` | `auto`, `chat_completions`, `anthropic_messages`, `codex_responses` |
 | | `REASONING_EFFORT` | `auto` | `auto`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
-| | `HERMES_PROVIDER` | `""` | Paksa profil provider (`openrouter`, `anthropic`, `openai-codex`, dll.) |
-| | `HERMES_VERSION` | `0.23.4` | Versi pada header `User-Agent: HermesAgent/<versi>` |
-| | `HERMES_USER_AGENT` | `""` | Override penuh string `User-Agent` |
-| | `HERMES_HTTP_REFERER` | `https://hermes-agent.nousresearch.com` | Header atribusi `HTTP-Referer` |
-| | `HERMES_X_TITLE` | `Hermes Agent` | Header atribusi `X-Title` |
-| | `HERMES_PROMPT_CACHING` | `auto` | `auto`, `on`, atau `off` (injeksi `cache_control` Claude/Qwen) |
-| | `HERMES_OPENROUTER_CACHE` | `""` | Set `true` untuk mengaktifkan `X-OpenRouter-Cache` |
-| | `HERMES_OPENROUTER_CACHE_TTL` | `""` | TTL cache OpenRouter dalam detik (`1`–`86400`) |
-| | `HERMES_SESSION_AFFINITY_HEADER` | `""` | Nama header sticky session kustom (mis. LiteLLM) |
-| | `HERMES_EXTRA_HEADERS` | `""` | JSON objek header HTTP tambahan kustom |
+| | `DSH_PROVIDER` | `""` | Paksa profil provider (`deepseek-official`, `deepseek-account`, `anthropic`, `openai-codex`, dll.) |
+| | `DSH_VERSION` | `0.3.0-rc.1` | Versi pada `user-agent: deepseek-harness/<versi> (+...) dsh-profile/<profil>` |
+| | `DSH_PROFILE` | `headless` | Nama profil `dsh-profile/<profil>` pada header `user-agent` |
+| | `DSH_USER_AGENT` | `""` | Override penuh string `user-agent` |
+| | `DSH_HARNESS_HEADERS` | `auto` | `auto`, `always`, atau `off` untuk header `x-deepseek-harness-*` |
+| | `DSH_PLUGIN_PACKAGES` | `auto` | `auto`, `on`, atau `off` untuk ekstensi body `dsh_plugin_packages` |
+| | `DSH_SYSTEM_PROMPT_UPDATE` | `""` | Set `in-history` untuk mengirim update system prompt di tengah messages |
+| | `DSH_PROMPT_CACHING` | `auto` | `auto`, `on`, atau `off` (injeksi `cache_control` Claude/Qwen) |
+| | `DSH_OPENROUTER_CACHE` | `""` | Set `true` untuk mengaktifkan `x-openrouter-cache` |
+| | `DSH_OPENROUTER_CACHE_TTL` | `""` | TTL cache OpenRouter dalam detik (`1`–`86400`) |
+| | `DSH_SESSION_AFFINITY_HEADER` | `""` | Nama header sticky session kustom (mis. LiteLLM) |
+| | `DSH_EXTRA_HEADERS` | `""` | JSON objek header HTTP tambahan kustom |
 | **Database** | `DATABASE_URL` | *(wajib)* | Connection string PostgreSQL |
 | | `POSTGRES_DB` / `POSTGRES_USER` | `nroz` | Nama DB & user untuk `docker-compose.yml` |
 | | `POSTGRES_PASSWORD` | — | Password container PostgreSQL lokal |

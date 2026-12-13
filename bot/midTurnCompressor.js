@@ -188,7 +188,9 @@ async function maybeCompressMidTurnMessages(
     keepRecentGroups = KEEP_RECENT_GROUPS,
     minCompressGroups = MIN_COMPRESS_GROUPS,
     originalToolOutputs = null,
-    turnStartIdx = null
+    turnStartIdx = null,
+    sessionType = "",
+    parentSessionId = ""
   } = {}
 ) {
   if (!Array.isArray(messages) || messages.length < 10) {
@@ -312,7 +314,13 @@ async function maybeCompressMidTurnMessages(
           messages: [{ role: "user", content: prompt }],
           stream: false
         },
-        { sessionId, timeout: 45_000 }
+        {
+          sessionId,
+          purpose: "compaction",
+          ...(sessionType ? { sessionType } : {}),
+          ...(parentSessionId ? { parentSessionId } : {}),
+          timeout: 45_000
+        }
       );
       const llmSummary = String(res?.choices?.[0]?.message?.content || "").trim();
       if (llmSummary.length >= 30) {
