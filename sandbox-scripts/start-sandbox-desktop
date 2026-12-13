@@ -137,7 +137,7 @@ fi
 # 6. Chromium GUI Persistent Profile (CDP 127.0.0.1:9222)
 if [ "$START_BROWSER" -eq 1 ] && ! port_open 127.0.0.1 "$CDP_PORT"; then
   rm -f "${PROFILE_DIR}/SingletonLock" "${PROFILE_DIR}/SingletonCookie" "${PROFILE_DIR}/SingletonSocket"
-  DISPLAY="$DISPLAY_NUM" nohup /usr/local/bin/nroz-chromium \
+  DISPLAY="$DISPLAY_NUM" DBUS_SESSION_BUS_ADDRESS=/dev/null nohup /usr/local/bin/nroz-chromium \
     --no-sandbox \
     --disable-setuid-sandbox \
     --disable-dev-shm-usage \

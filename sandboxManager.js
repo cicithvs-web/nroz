@@ -328,6 +328,9 @@ function dockerRunArgs(safeSessionId, containerName, hostWorkspace, imageToUse) 
   if (fs.existsSync(HOST_PLAYWRIGHT_CACHE)) {
     args.push("-v", `${HOST_PLAYWRIGHT_CACHE}:/opt/host-playwright:ro`);
   }
+  if (fs.existsSync("/opt/hermes-browser")) {
+    args.push("-v", "/opt/hermes-browser:/opt/hermes-browser:ro");
+  }
   if (process.env.DESKTOP_VNC_PASSWORD) {
     args.push("-e", `DESKTOP_VNC_PASSWORD=${process.env.DESKTOP_VNC_PASSWORD.trim()}`);
   }

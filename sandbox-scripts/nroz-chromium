@@ -5,8 +5,10 @@ set -euo pipefail
 
 CHROME_BIN=""
 for candidate in \
-  /opt/ms-playwright/chromium-*/chrome-linux64/chrome \
   /opt/host-playwright/chromium-*/chrome-linux64/chrome \
+  /opt/host-playwright/chromium-*/chrome-linux/chrome \
+  /opt/ms-playwright/chromium-*/chrome-linux64/chrome \
+  /opt/ms-playwright/chromium-*/chrome-linux/chrome \
   /usr/bin/google-chrome-stable \
   /usr/bin/google-chrome \
   /usr/bin/chromium-bin; do
