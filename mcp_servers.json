@@ -2,6 +2,7 @@
   "mcpServers": {
     "browser": {
       "enabled": true,
+      "deferred": true,
       "command": "npx",
       "args": [
         "-y",

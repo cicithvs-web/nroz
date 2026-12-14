@@ -21,6 +21,19 @@ function describeToolCall(name, args = {}) {
       .replace(/(["']?(api[_-]?key|token|secret|password|authorization)["']?)\s*[:=]\s*["']?[^\s,"'}]+/gi, "$1:***");
 
   switch (name) {
+    case "bash": {
+      const cmd = oneLine(maskSecret(args.command), 75, "perintah");
+      const desc = args.description ? `${oneLine(args.description, 45)} — ` : "";
+      return `${desc}menjalankan \`${cmd}\`${args.run_in_background || args.background ? " (background)" : ""}`;
+    }
+    case "job_output":
+      return args.wait
+        ? `menunggu job ${oneLine(args.job_id, 20, "?")} selesai`
+        : `membaca output baru job ${oneLine(args.job_id, 20, "?")}`;
+    case "job_list":
+      return "memeriksa daftar background job aktif";
+    case "job_kill":
+      return `menghentikan background job ${oneLine(args.job_id, 20, "?")}`;
     case "run_command": {
       const cmd = oneLine(maskSecret(args.command), 90, "perintah");
       return `menjalankan \`${cmd}\`${args.background ? " (latar belakang)" : ""}`;
@@ -67,16 +80,24 @@ function describeToolCall(name, args = {}) {
       return `membaca ${oneLine(args.url, 70)}`;
     case "http_request":
       return `${oneLine((args.method || "GET").toUpperCase(), 8)} ${oneLine(args.url, 70)}`;
-    case "file_read":
-      return `membaca ${oneLine(path.basename(args.path || ""), 40)}`;
-    case "file_write":
-      return `menulis ${oneLine(path.basename(args.path || ""), 40)} (${Buffer.byteLength(String(args.content || ""))} byte)`;
+    case "read":
+    case "file_read": {
+      const fp = args.file_path || args.path || "";
+      return `membaca ${oneLine(path.basename(fp) || fp, 40)}`;
+    }
+    case "write":
+    case "file_write": {
+      const fp = args.file_path || args.path || "";
+      return `menulis ${oneLine(path.basename(fp) || fp, 40)} (${Buffer.byteLength(String(args.content || ""))} byte)`;
+    }
+    case "edit":
     case "file_edit": {
-      const count = Array.isArray(args.edits) ? ` (${args.edits.length} blok)` : "";
-      return `mengedit bagian ${oneLine(path.basename(args.path || ""), 40)}${count}`;
+      const fp = args.file_path || args.path || "";
+      const count = Array.isArray(args.edits) ? ` (${args.edits.length} blok)` : args.replace_all ? " (replace_all)" : "";
+      return `mengedit ${oneLine(path.basename(fp) || fp, 40)}${count}`;
     }
     case "apply_patch": {
-      const patchTxt = String(args.patch || "");
+      const patchTxt = String(args.input || args.patch || "");
       const headers = patchTxt.match(/^\*\*\*\s*(?:Update|Add|Delete|Move)\s+File:\s*(.+)$/gm) || [];
       const firstFile = headers[0]
         ? path.basename(headers[0].replace(/^\*\*\*\s*(?:Update|Add|Delete|Move)\s+File:\s*/, "").split("->")[0].trim())
@@ -84,6 +105,7 @@ function describeToolCall(name, args = {}) {
       const extra = headers.length > 1 ? ` (+${headers.length - 1} file lain)` : "";
       return `menerapkan patch V4A pada ${oneLine(firstFile, 35)}${extra}`;
     }
+    case "todo_write":
     case "todo_list": {
       if (args.clear) return "membersihkan daftar tugas";
       if (!Array.isArray(args.todos)) return "membaca daftar rencana tugas";
@@ -99,17 +121,23 @@ function describeToolCall(name, args = {}) {
       return args.action === "list"
         ? "melihat riwayat snapshot undo"
         : `membatalkan perubahan file ${args.path ? oneLine(path.basename(args.path), 30) : "terakhir"}`;
+    case "glob":
+      return `mencari file "${oneLine(args.pattern, 40)}"${args.path ? ` di ${oneLine(path.basename(args.path) || args.path, 25)}` : ""}`;
+    case "grep":
+      return `grep "${oneLine(args.pattern, 45)}"${args.include ? ` (${oneLine(args.include, 18)})` : ""}`;
     case "file_list":
       return `daftar isi ${oneLine(args.path || ".", 40)}`;
     case "code_search":
       return `mencari kode "${oneLine(args.query, 45)}"${args.file_pattern ? ` (${oneLine(args.file_pattern, 15)})` : ""}`;
+    case "lsp":
     case "code_intel": {
-      const act = String(args.action || "symbols").toLowerCase();
-      const sym = oneLine(args.symbol || args.query || "", 35);
-      const tgt = oneLine(path.basename(args.path || "work"), 35);
-      if (act === "definition" || act === "def") return `mencari definisi simbol \`${sym}\``;
-      if (act === "references" || act === "refs") return `melacak referensi simbol \`${sym}\``;
-      if (act === "diagnostics" || act === "typecheck") return `menjalankan typecheck & diagnostik proyek (${tgt})`;
+      const act = String(args.action || args.operation || "symbols").toLowerCase();
+      const sym = oneLine(args.symbol || args.query || (args.line ? `L${args.line}` : ""), 35);
+      const rawTgt = args.path || args.filePath || args.file_path || "work";
+      const tgt = oneLine(path.basename(rawTgt) || rawTgt, 35);
+      if (act.includes("def")) return `mencari definisi simbol \`${sym}\``;
+      if (act.includes("ref") || act.includes("call")) return `melacak referensi simbol \`${sym}\``;
+      if (act.includes("diag") || act === "typecheck") return `menjalankan typecheck & diagnostik proyek (${tgt})`;
       return `memetakan simbol AST (${tgt})`;
     }
     case "system_info":

@@ -22,7 +22,12 @@ const { truncate, toSandboxPath, resolveFilePath, isSensitiveFile } = require(".
 const { parseV4aPatch, applyHunkToContent } = require("../lib/v4aPatch");
 const { writeTextAtomic } = require("../lib/atomicFile");
 
-const DEFAULT_MAX_READ_CHARS = Number(process.env.FILE_READ_MAX_CHARS) || 12_000;
+const DEFAULT_MAX_READ_CHARS = Number(process.env.FILE_READ_MAX_BYTES || process.env.FILE_READ_MAX_CHARS) || 51_200;
+const DSH_READ_DEFAULT_LIMIT = Number(process.env.DSH_READ_LIMIT) || 2000;
+const DSH_READ_MAX_LINE_LENGTH = Number(process.env.DSH_READ_MAX_LINE_LENGTH) || 2000;
+const DSH_GLOB_MAX_RESULTS = Number(process.env.DSH_GLOB_MAX_RESULTS) || 100;
+const DSH_GREP_MAX_MATCHES = Number(process.env.DSH_GREP_MAX_MATCHES) || 250;
+const DSH_GREP_MAX_LINE_CHARS = Number(process.env.DSH_GREP_MAX_LINE_CHARS) || 2000;
 
 // Lazy resolver untuk compiler TypeScript (dipakai instant syntax linter .ts/.tsx/.jsx)
 let cachedTsModule = undefined;
@@ -523,12 +528,34 @@ function fuzzyLineReplace(content, target, replacement) {
   };
 }
 
-function stripLineNumbers(s) {
+function stripLineNumbers(s, expectedSingleLineNum = null) {
   if (!s || typeof s !== "string") return null;
   const lines = s.replace(/\r\n/g, "\n").split("\n");
-  const hasLineNumPattern = lines.some((l) => /^\s*\d+\s*\|\s?/.test(l));
-  if (!hasLineNumPattern) return null;
-  return lines.map((l) => l.replace(/^\s*\d+\s*\|\s?/, "")).join("\n");
+  if (lines.some((l) => /^\s*\d+\s*\|\s?/.test(l))) {
+    return lines.map((l) => l.replace(/^\s*\d+\s*\|\s?/, "")).join("\n");
+  }
+  const nonEmpty = lines.filter((l) => l.trim().length > 0);
+  if (nonEmpty.length === 1 && lines.length === 1) {
+    const m = lines[0].match(/^(\d+): (.*)$/);
+    if (m) {
+      if (expectedSingleLineNum !== null && Number(m[1]) !== expectedSingleLineNum) return null;
+      return m[2];
+    }
+  }
+  if (nonEmpty.length >= 2 && nonEmpty.every((l) => /^\d+:\s?/.test(l))) {
+    const nums = nonEmpty.map((l) => Number((l.match(/^(\d+):/) || [])[1]));
+    let sequential = true;
+    for (let i = 1; i < nums.length; i++) {
+      if (nums[i] !== nums[i - 1] + 1) {
+        sequential = false;
+        break;
+      }
+    }
+    if (sequential) {
+      return lines.map((l) => l.replace(/^\d+:\s?/, "")).join("\n");
+    }
+  }
+  return null;
 }
 
 function applySingleEdit(content, target, replacement, { replaceAll = false } = {}) {
@@ -540,8 +567,9 @@ function applySingleEdit(content, target, replacement, { replaceAll = false } = 
     const strippedTarget = stripLineNumbers(target);
     if (strippedTarget && content.includes(strippedTarget)) {
       effectiveTarget = strippedTarget;
-      const strippedRep = stripLineNumbers(replacement);
-      if (strippedRep) effectiveReplacement = strippedRep;
+      const singleNumMatch = !target.includes("\n") ? target.match(/^(\d+): /) : null;
+      const strippedRep = stripLineNumbers(replacement, singleNumMatch ? Number(singleNumMatch[1]) : null);
+      if (strippedRep !== null) effectiveReplacement = strippedRep;
       mode = "strip-line-numbers";
     }
   }
@@ -599,21 +627,180 @@ function applySingleEdit(content, target, replacement, { replaceAll = false } = 
 // IMPLEMENTASI TOOL FILE & PATCHING
 // ============================================================
 
+function truncateReadLine(line, maxLineLen = DSH_READ_MAX_LINE_LENGTH) {
+  if (typeof line !== "string" || line.length <= maxLineLen) return line;
+  return `${line.slice(0, maxLineLen)}... (line truncated to ${maxLineLen} chars)`;
+}
+
+function writeSpillArtifact(sessionId, label, fullText) {
+  if (!sessionId) return null;
+  try {
+    const hostWs = getSessionWorkspace(sessionId);
+    const bgDir = path.join(hostWs, ".bg");
+    fs.mkdirSync(bgDir, { recursive: true });
+    const safeLabel = String(label || "out").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+    const fileName = `spill_${Date.now()}_${Math.random().toString(36).slice(2, 7)}_${safeLabel}.log`;
+    fs.writeFileSync(path.join(bgDir, fileName), fullText, "utf-8");
+    return `/workspace/.bg/${fileName}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Tool: file_read
- * Mendukung start_line, limit, tail, dan pemotongan cerdas di batas baris utuh (ala Hermes `file_tools.py`).
+ * Tool: read (DeepSeek Harness `dsh-tool-fs` / OpenCode standard envelope)
+ * Format output:
+ * <path>/workspace/...</path>
+ * <type>file</type>
+ * <content>
+ * 1: ...
+ *
+ * (End of file - total N lines)
+ * </content>
  */
-async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId }) {
-  if (!filePath || typeof filePath !== "string") {
+async function toolRead({ file_path, path: altPath, offset, start_line, limit, tail, sessionId }) {
+  const rawPath = file_path ?? altPath;
+  if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) {
+    return "❌ Error: invalid arguments: file_path must be a non-empty string";
+  }
+
+  const guard = resolveFilePath(rawPath, sessionId);
+  if (!guard.ok) return `⛔ ${guard.error}`;
+  const resolved = guard.path;
+  const shown = toSandboxPath(resolved, sessionId);
+
+  if (isSensitiveFile(resolved)) {
+    return `⛔ Akses ditolak: file '${rawPath}' termasuk file sensitif yang diproteksi.`;
+  }
+
+  try {
+    if (!fs.existsSync(resolved)) {
+      return `❌ Error: cannot read "${shown}": not found`;
+    }
+
+    const stat = fs.statSync(resolved);
+    if (stat.isDirectory()) {
+      const dirents = fs
+        .readdirSync(resolved, { withFileTypes: true })
+        .filter((d) => !d.isSymbolicLink() && !isSensitiveFile(path.join(resolved, d.name)))
+        .sort((a, b) => {
+          if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+          return a.name.localeCompare(b.name);
+        });
+      const reqOffset = offset !== undefined ? Math.max(1, Math.floor(Number(offset) || 1)) : 1;
+      const reqLimit = limit !== undefined ? Math.max(1, Math.floor(Number(limit) || 200)) : 200;
+      const slice = dirents.slice(reqOffset - 1, reqOffset - 1 + reqLimit);
+      const formattedEntries = slice.map((d) => (d.isDirectory() ? `${d.name}/` : d.name));
+      const endIdx = reqOffset - 1 + slice.length;
+      const footer =
+        dirents.length === 0
+          ? "(Empty directory)"
+          : endIdx < dirents.length
+            ? `(Showing ${reqOffset}-${endIdx} of ${dirents.length} entries. Use offset=${endIdx + 1} to continue.)`
+            : `(${dirents.length} entries)`;
+      const body = formattedEntries.length > 0 ? `${formattedEntries.join("\n")}\n\n${footer}` : footer;
+      return `<path>${shown}</path>\n<type>directory</type>\n<entries>\n${body}\n</entries>`;
+    }
+
+    if (stat.size > 10 * 1024 * 1024) {
+      return `⚠️ Error: cannot read "${shown}": file too large (${(stat.size / 1024 / 1024).toFixed(2)} MB, max 10 MB).`;
+    }
+
+    const rawBuf = fs.readFileSync(resolved);
+    if (isBinaryBuffer(rawBuf)) {
+      const ext = path.extname(resolved).toLowerCase();
+      const hint = /\.(png|jpe?g|webp|gif|bmp)$/i.test(ext)
+        ? "Gunakan tool 'vision_analyze' (aktifkan via tool_search bila belum aktif) untuk memeriksa gambar ini."
+        : /\.(pdf|docx|xlsx|pptx)$/i.test(ext)
+          ? "Gunakan tool 'extract_document' (aktifkan via tool_search bila belum aktif) untuk mengekstrak isi dokumen ini."
+          : "Gunakan tool 'bash' (mis. file/hexdump/python3) jika perlu menginspeksi file biner.";
+      return `⛔ File '${shown}' adalah file biner (${stat.size} bytes), bukan teks UTF-8. ${hint}`;
+    }
+
+    const content = rawBuf.toString("utf-8");
+    noteFileKnown(sessionId, resolved, content);
+
+    const rawLines = content.length === 0 ? [] : content.replace(/\r\n/g, "\n").split("\n");
+    const totalLines = rawLines.length;
+
+    let resolvedOffset = 1;
+    let resolvedLimit = DSH_READ_DEFAULT_LIMIT;
+    const tailCount = parseInt(tail, 10);
+
+    if (Number.isFinite(tailCount) && tailCount > 0) {
+      resolvedOffset = Math.max(1, totalLines - tailCount + 1);
+      resolvedLimit = tailCount;
+    } else {
+      const reqOffset = offset !== undefined ? Number(offset) : start_line !== undefined ? Number(start_line) : 1;
+      if (!Number.isFinite(reqOffset) || reqOffset < 1) {
+        return "❌ Error: invalid arguments: offset must be a positive 1-based integer";
+      }
+      resolvedOffset = Math.floor(reqOffset);
+      if (limit !== undefined && limit !== null) {
+        const reqLim = Number(limit);
+        if (!Number.isFinite(reqLim) || reqLim < 1) {
+          return "❌ Error: invalid arguments: limit must be a positive integer";
+        }
+        resolvedLimit = Math.min(Math.floor(reqLim), DSH_READ_DEFAULT_LIMIT);
+      }
+    }
+
+    if (resolvedOffset > totalLines && !(totalLines === 0 && resolvedOffset === 1)) {
+      return `❌ Error: offset ${resolvedOffset} is out of range for "${shown}" (${totalLines} lines)`;
+    }
+
+    const endTarget = Math.min(totalLines, resolvedOffset + resolvedLimit - 1);
+    const kept = [];
+    let outputBytes = 0;
+    let truncatedByBytes = false;
+
+    for (let lineNo = resolvedOffset; lineNo <= endTarget; lineNo++) {
+      const text = truncateReadLine(rawLines[lineNo - 1], DSH_READ_MAX_LINE_LENGTH);
+      const formatted = `${lineNo}: ${text}`;
+      const addBytes = Buffer.byteLength(formatted, "utf8") + (kept.length > 0 ? 1 : 0);
+      if (outputBytes + addBytes > DEFAULT_MAX_READ_CHARS) {
+        if (kept.length === 0) {
+          kept.push(`${lineNo}: ${text.slice(0, Math.min(text.length, DSH_READ_MAX_LINE_LENGTH))}`);
+        }
+        truncatedByBytes = true;
+        break;
+      }
+      outputBytes += addBytes;
+      kept.push(formatted);
+    }
+
+    const endLine = kept.length > 0 ? resolvedOffset + kept.length - 1 : Math.max(0, resolvedOffset - 1);
+    let footer;
+    if (truncatedByBytes) {
+      footer = `(Output capped. Showing lines ${resolvedOffset}-${endLine}. Use offset=${endLine + 1} to continue.)`;
+    } else if (endLine < totalLines) {
+      footer = `(Showing lines ${resolvedOffset}-${endLine} of ${totalLines}. Use offset=${endLine + 1} to continue.)`;
+    } else {
+      footer = `(End of file - total ${totalLines} lines)`;
+    }
+
+    const body = kept.length > 0 ? `${kept.join("\n")}\n\n${footer}` : footer;
+    return `<path>${shown}</path>\n<type>file</type>\n<content>\n${body}\n</content>`;
+  } catch (err) {
+    return `❌ Error: cannot read "${shown}": ${err.message}`;
+  }
+}
+
+/**
+ * Tool: file_read (kompatibilitas skema lama dengan kapasitas jendela baca DSH 2000 baris / 50 KB)
+ */
+async function toolFileRead({ path: filePath, file_path, start_line, offset, limit, tail, sessionId }) {
+  const effectivePath = filePath ?? file_path;
+  if (!effectivePath || typeof effectivePath !== "string") {
     return "❌ Parameter 'path' wajib berupa string.";
   }
 
-  const guard = resolveFilePath(filePath, sessionId);
+  const guard = resolveFilePath(effectivePath, sessionId);
   if (!guard.ok) return `⛔ ${guard.error}`;
   const resolved = guard.path;
 
   if (isSensitiveFile(resolved)) {
-    return `⛔ Akses ditolak: file '${filePath}' termasuk file sensitif yang diproteksi.`;
+    return `⛔ Akses ditolak: file '${effectivePath}' termasuk file sensitif yang diproteksi.`;
   }
 
   try {
@@ -623,11 +810,11 @@ async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId
 
     const stat = fs.statSync(resolved);
     if (stat.isDirectory()) {
-      return `❌ Path '${filePath}' adalah direktori, bukan file. Gunakan tool file_list.`;
+      return `❌ Path '${effectivePath}' adalah direktori, bukan file. Gunakan tool glob atau file_list.`;
     }
 
-    if (stat.size > 5 * 1024 * 1024) {
-      return `⚠️ File terlalu besar (${(stat.size / 1024 / 1024).toFixed(2)} MB). Maksimum 5 MB.`;
+    if (stat.size > 10 * 1024 * 1024) {
+      return `⚠️ File terlalu besar (${(stat.size / 1024 / 1024).toFixed(2)} MB). Maksimum 10 MB.`;
     }
 
     const rawBuf = fs.readFileSync(resolved);
@@ -637,7 +824,7 @@ async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId
         ? "Gunakan tool 'vision_analyze' untuk memeriksa gambar ini."
         : /\.(pdf|docx|xlsx|pptx)$/i.test(ext)
         ? "Gunakan tool 'extract_document' untuk mengekstrak isi dokumen ini."
-        : "Gunakan tool 'run_command' (mis. file/hexdump/python) jika perlu menginspeksi file biner.";
+        : "Gunakan tool 'bash' / 'run_command' (mis. file/hexdump/python) jika perlu menginspeksi file biner.";
       return `⛔ File '${toSandboxPath(resolved, sessionId)}' adalah file biner (${stat.size} bytes), bukan teks UTF-8. ${hint}`;
     }
 
@@ -654,26 +841,26 @@ async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId
       start = Math.max(1, totalLines - tailCount + 1);
       end = totalLines;
     } else {
-      start = Math.max(1, parseInt(start_line, 10) || 1);
-      const maxLimit = Math.max(1, parseInt(limit, 10) || (totalLines > 200 ? 150 : totalLines));
+      start = Math.max(1, parseInt(start_line ?? offset, 10) || 1);
+      const maxLimit = Math.max(1, Math.min(parseInt(limit, 10) || DSH_READ_DEFAULT_LIMIT, DSH_READ_DEFAULT_LIMIT));
       end = Math.min(totalLines, start + maxLimit - 1);
     }
 
     const sliceLines = rawLines.slice(start - 1, end);
     const padLen = Math.max(2, String(end).length);
 
-    // Pemotongan tepat di batas baris utuh (char budget) seperti Hermes `_truncate_to_char_budget`
     const keptLines = [];
     let runningChars = 0;
     let charTruncated = false;
 
     for (let idx = 0; idx < sliceLines.length; idx++) {
       const lineNum = String(start + idx).padStart(padLen, " ");
-      const formatted = `${lineNum} | ${sliceLines[idx]}`;
-      const addLen = formatted.length + (keptLines.length > 0 ? 1 : 0);
+      const safeLine = truncateReadLine(sliceLines[idx], DSH_READ_MAX_LINE_LENGTH);
+      const formatted = `${lineNum} | ${safeLine}`;
+      const addLen = Buffer.byteLength(formatted, "utf8") + (keptLines.length > 0 ? 1 : 0);
       if (runningChars + addLen > DEFAULT_MAX_READ_CHARS) {
         if (keptLines.length === 0) {
-          keptLines.push(`${formatted.slice(0, DEFAULT_MAX_READ_CHARS)} … [baris sangat panjang dipotong]`);
+          keptLines.push(`${formatted.slice(0, DSH_READ_MAX_LINE_LENGTH)} … [baris sangat panjang dipotong]`);
         }
         charTruncated = true;
         break;
@@ -692,8 +879,8 @@ async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId
 
     let footerNote = "";
     if (actualEnd < totalLines) {
-      const reason = charTruncated ? `kuota ${DEFAULT_MAX_READ_CHARS} karakter tercapai; ` : "";
-      footerNote = `\n\n... (${reason}${totalLines - actualEnd} baris berikutnya belum ditampilkan; gunakan 'start_line: ${actualEnd + 1}' untuk membaca lanjutannya) ...`;
+      const reason = charTruncated ? `kuota ${DEFAULT_MAX_READ_CHARS} byte tercapai; ` : "";
+      footerNote = `\n\n... (${reason}${totalLines - actualEnd} baris berikutnya belum ditampilkan; gunakan 'offset: ${actualEnd + 1}' untuk membaca lanjutannya) ...`;
     }
 
     return `📄 ${toSandboxPath(resolved, sessionId)} (${stat.size} bytes)${headerNote}:\n\n${keptLines.join("\n")}${footerNote}`;
@@ -703,23 +890,62 @@ async function toolFileRead({ path: filePath, start_line, limit, tail, sessionId
 }
 
 /**
- * Tool: file_write
- * Dilengkapi Read-Before-Overwrite & Staleness Guard ala Hermes Agent.
+ * Tool: write (DeepSeek Harness `dsh-tool-fs` envelope + Read-Before-Overwrite Guard + Undo + Linter)
  */
-async function toolFileWrite({ path: filePath, content, overwrite = false, sessionId }) {
-  if (!filePath || typeof filePath !== "string") {
+async function toolWrite({ file_path, path: altPath, content, overwrite = false, sessionId }) {
+  const rawPath = file_path ?? altPath;
+  if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) {
+    return "❌ Error: invalid arguments: file_path must be a non-empty string";
+  }
+  if (content === undefined || content === null) {
+    return "❌ Error: invalid arguments: content must be provided";
+  }
+
+  const guard = resolveFilePath(rawPath, sessionId);
+  if (!guard.ok) return `⛔ ${guard.error}`;
+  const resolved = guard.path;
+  const shown = toSandboxPath(resolved, sessionId);
+
+  if (isSensitiveFile(resolved)) {
+    return `⛔ Penulisan ditolak: '${rawPath}' termasuk nama file sensitif yang diproteksi.`;
+  }
+
+  const guardErr = checkBlindOrStaleWrite(sessionId, resolved, Boolean(overwrite));
+  if (guardErr) return guardErr;
+
+  try {
+    const existedBefore = fs.existsSync(resolved);
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    recordFileSnapshot(sessionId, resolved, "write");
+    const strContent = String(content);
+    writeTextAtomic(resolved, strContent);
+    noteFileKnown(sessionId, resolved, strContent);
+    const syntaxWarn = checkFileSyntax(resolved, strContent);
+    return `<path>${shown}</path>\n<type>file</type>\n<content>\n${existedBefore ? "Updated file" : "Created file"}\n</content>${syntaxWarn}`;
+  } catch (err) {
+    return `❌ Error: cannot write "${shown}": ${err.message}`;
+  }
+}
+
+/**
+ * Tool: file_write
+ * Dilengkapi Read-Before-Overwrite & Staleness Guard.
+ */
+async function toolFileWrite({ path: filePath, file_path, content, overwrite = false, sessionId }) {
+  const effectivePath = filePath ?? file_path;
+  if (!effectivePath || typeof effectivePath !== "string") {
     return "❌ Parameter 'path' wajib berupa string.";
   }
   if (content === undefined || content === null) {
     return "❌ Parameter 'content' wajib diisi.";
   }
 
-  const guard = resolveFilePath(filePath, sessionId);
+  const guard = resolveFilePath(effectivePath, sessionId);
   if (!guard.ok) return `⛔ ${guard.error}`;
   const resolved = guard.path;
 
   if (isSensitiveFile(resolved)) {
-    return `⛔ Penulisan ditolak: '${filePath}' termasuk nama file sensitif yang diproteksi.`;
+    return `⛔ Penulisan ditolak: '${effectivePath}' termasuk nama file sensitif yang diproteksi.`;
   }
 
   const guardErr = checkBlindOrStaleWrite(sessionId, resolved, Boolean(overwrite));
@@ -740,48 +966,115 @@ async function toolFileWrite({ path: filePath, content, overwrite = false, sessi
 }
 
 /**
+ * Tool: edit (DeepSeek Harness `dsh-tool-fs` `edit` + fuzzy/quote/CRLF/closest-line diagnostics)
+ */
+async function toolEdit({
+  file_path,
+  path: altPath,
+  old_string,
+  new_string,
+  target,
+  replacement,
+  replace_all = false,
+  edits,
+  sessionId
+}) {
+  return runSurgicalEdit({
+    rawPath: file_path ?? altPath,
+    oldString: old_string ?? target,
+    newString: new_string ?? replacement,
+    replaceAll: replace_all,
+    edits,
+    sessionId,
+    dshFormat: true
+  });
+}
+
+/**
  * Tool: file_edit
  */
-async function toolFileEdit({ path: filePath, target, replacement, replace_all = false, edits, sessionId }) {
-  if (!filePath || typeof filePath !== "string") {
-    return "❌ Parameter 'path' wajib berupa string.";
+async function toolFileEdit({
+  path: filePath,
+  file_path,
+  target,
+  replacement,
+  old_string,
+  new_string,
+  replace_all = false,
+  edits,
+  sessionId
+}) {
+  return runSurgicalEdit({
+    rawPath: filePath ?? file_path,
+    oldString: target ?? old_string,
+    newString: replacement ?? new_string,
+    replaceAll: replace_all,
+    edits,
+    sessionId,
+    dshFormat: false
+  });
+}
+
+async function runSurgicalEdit({
+  rawPath,
+  oldString,
+  newString,
+  replaceAll = false,
+  edits,
+  sessionId,
+  dshFormat = false
+}) {
+  if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) {
+    return dshFormat
+      ? "❌ Error: invalid arguments: file_path must be a non-empty string"
+      : "❌ Parameter 'path' wajib berupa string.";
   }
 
   const editList = [];
-  if (typeof target === "string" && target.length > 0) {
-    if (typeof replacement !== "string") {
-      return "❌ Parameter 'replacement' wajib berupa string (gunakan string kosong \"\" jika ingin menghapus target).";
+  if (typeof oldString === "string" && oldString.length > 0) {
+    if (typeof newString !== "string") {
+      return dshFormat
+        ? "❌ Error: invalid arguments: new_string must be a string"
+        : "❌ Parameter 'replacement' wajib berupa string (gunakan string kosong \"\" jika ingin menghapus target).";
     }
-    editList.push({ target, replacement, replaceAll: Boolean(replace_all) });
+    if (dshFormat && oldString === newString && !Array.isArray(edits)) {
+      return "❌ Error: invalid arguments: old_string and new_string must differ";
+    }
+    editList.push({ target: oldString, replacement: newString, replaceAll: Boolean(replaceAll) });
   }
   if (Array.isArray(edits)) {
     for (let i = 0; i < edits.length; i++) {
       const item = edits[i];
-      if (!item || typeof item.target !== "string" || item.target.length === 0 || typeof item.replacement !== "string") {
-        return `❌ Item edits[${i}] tidak valid: wajib memiliki 'target' (string tidak kosong) dan 'replacement' (string).`;
+      const itemOld = item?.old_string ?? item?.target;
+      const itemNew = item?.new_string ?? item?.replacement;
+      if (!item || typeof itemOld !== "string" || itemOld.length === 0 || typeof itemNew !== "string") {
+        return `❌ Item edits[${i}] tidak valid: wajib memiliki 'old_string'/'target' (string tidak kosong) dan 'new_string'/'replacement' (string).`;
       }
       editList.push({
-        target: item.target,
-        replacement: item.replacement,
-        replaceAll: Boolean(item.replace_all ?? replace_all)
+        target: itemOld,
+        replacement: itemNew,
+        replaceAll: Boolean(item.replace_all ?? replaceAll)
       });
     }
   }
 
   if (editList.length === 0) {
-    return "❌ Berikan parameter 'target' & 'replacement' atau array 'edits' ([{target, replacement}]).";
+    return dshFormat
+      ? "❌ Error: invalid arguments: old_string must be a non-empty string"
+      : "❌ Berikan parameter 'target' & 'replacement' atau array 'edits' ([{target, replacement}]).";
   }
 
-  const guard = resolveFilePath(filePath, sessionId);
+  const guard = resolveFilePath(rawPath, sessionId);
   if (!guard.ok) return `⛔ ${guard.error}`;
   const resolved = guard.path;
+  const shown = toSandboxPath(resolved, sessionId);
 
   if (isSensitiveFile(resolved)) {
-    return `⛔ Pengeditan ditolak: '${filePath}' termasuk file sensitif.`;
+    return `⛔ Pengeditan ditolak: '${rawPath}' termasuk file sensitif.`;
   }
 
   if (!fs.existsSync(resolved)) {
-    return `❌ File '${filePath}' tidak ditemukan. Gunakan tool 'file_write' atau 'apply_patch' (Add File) jika ingin membuat file baru.`;
+    return `❌ File '${shown}' tidak ditemukan. Gunakan tool 'write' atau 'apply_patch' (Add File) jika ingin membuat file baru.`;
   }
 
   const staleErr = checkStaleIfKnown(sessionId, resolved);
@@ -802,7 +1095,7 @@ async function toolFileEdit({ path: filePath, target, replacement, replace_all =
         const label = editList.length > 1 ? ` pada edits[${i}]` : "";
         if (res.reason === "ambiguous") {
           return (
-            `❌ Target teks${label} ambigu: ditemukan di ${res.count} lokasi dalam '${filePath}'.\n` +
+            `❌ Target teks${label} ambigu: ditemukan di ${res.count} lokasi dalam '${shown}'.\n` +
             `Tips: Sertakan 2-3 baris konteks di atas/bawahnya agar lokasi yang dimaksud unik, atau set 'replace_all: true' jika memang ingin mengganti semua kecocokan.`
           );
         }
@@ -817,9 +1110,9 @@ async function toolFileEdit({ path: filePath, target, replacement, replace_all =
           hintMsg =
             `\n🔍 ${reasonTitle}${label} ditemukan di sekitar baris ${hint.startLine}-${hint.endLine}:\n` +
             `${hint.snippet}\n` +
-            `Tips: Salin persis blok kode di atas untuk parameter 'target', lalu jalankan ulang file_edit.`;
+            `Tips: Salin persis blok kode di atas untuk '${dshFormat ? "old_string" : "target"}', lalu jalankan ulang.`;
         } else {
-          hintMsg = `\nTips: Gunakan tool 'file_read' terlebih dahulu untuk memeriksa isi file yang sebenarnya.`;
+          hintMsg = `\nTips: Gunakan tool '${dshFormat ? "read" : "file_read"}' terlebih dahulu untuk memeriksa isi file yang sebenarnya.`;
         }
 
         const multiNote =
@@ -827,7 +1120,7 @@ async function toolFileEdit({ path: filePath, target, replacement, replace_all =
             ? `\n⚠️ Seluruh perubahan (${editList.length} edits) DIBATALKAN; isi file di disk TIDAK BERUBAH.`
             : "";
 
-        return `❌ Target teks${label} tidak ditemukan dalam file '${filePath}'.${multiNote}\n${hintMsg}`;
+        return `❌ Target teks${label} tidak ditemukan dalam file '${shown}'.${multiNote}\n${hintMsg}`;
       }
       workingContent = res.content;
       totalOccurrences += res.occurrences;
@@ -836,7 +1129,7 @@ async function toolFileEdit({ path: filePath, target, replacement, replace_all =
       if (res.mode === "quote-tolerant") usedQuote = true;
     }
 
-    recordFileSnapshot(sessionId, resolved, "file_edit");
+    recordFileSnapshot(sessionId, resolved, dshFormat ? "edit" : "file_edit");
     writeTextAtomic(resolved, workingContent);
     noteFileKnown(sessionId, resolved, workingContent);
 
@@ -847,9 +1140,16 @@ async function toolFileEdit({ path: filePath, target, replacement, replace_all =
     const modeStr = modeNotes.length > 0 ? ` [${modeNotes.join(", ")}]` : "";
     const syntaxWarn = checkFileSyntax(resolved, workingContent);
 
+    if (dshFormat) {
+      const baseMsg = replaceAll
+        ? `The file ${shown} has been updated. All occurrences were successfully replaced.`
+        : `The file ${shown} has been updated successfully.`;
+      return `${baseMsg}${modeStr}${syntaxWarn}`;
+    }
+
     return (
-      `✅ Berhasil mengedit file '${filePath}' (${totalOccurrences} bagian diganti, ${diffStr} baris)${modeStr}.\n` +
-      `Dari sandbox terlihat sebagai: ${toSandboxPath(resolved, sessionId)}${syntaxWarn}`
+      `✅ Berhasil mengedit file '${rawPath}' (${totalOccurrences} bagian diganti, ${diffStr} baris)${modeStr}.\n` +
+      `Dari sandbox terlihat sebagai: ${shown}${syntaxWarn}`
     );
   } catch (err) {
     return `❌ Gagal mengedit file: ${err.message}`;
@@ -857,12 +1157,14 @@ async function toolFileEdit({ path: filePath, target, replacement, replace_all =
 }
 
 /**
- * Tool: apply_patch (V4A Multi-File Patch ala Hermes Agent / Codex)
+ * Tool: apply_patch (V4A Multi-File Patch ala DeepSeek Harness / Codex)
+ * Menerima argumen `input` (standar dsh/Codex) maupun `patch` (kompatibilitas lama).
  * Menjalankan dry-run overlay di memori terlebih dahulu; jika semua operasi valid, baru ditulis atomik ke disk.
  */
-async function toolApplyPatch({ patch: patchText, sessionId }) {
+async function toolApplyPatch({ input, patch: patchArg, sessionId }) {
+  const patchText = input ?? patchArg;
   if (!patchText || typeof patchText !== "string") {
-    return "❌ Parameter 'patch' wajib berupa string dalam format V4A (*** Begin Patch ... *** End Patch).";
+    return "❌ Parameter 'input' (atau 'patch') wajib berupa string dalam format V4A (*** Begin Patch ... *** End Patch).";
   }
 
   const { operations, error } = parseV4aPatch(patchText);
@@ -923,7 +1225,7 @@ async function toolApplyPatch({ patch: patchText, sessionId }) {
         const newContent = (op.hunks[0]?.lines || []).map((l) => l.content).join("\n");
         overlay.set(srcPath, { exists: true, content: newContent });
         trackTouch(srcPath);
-        summaryLines.push(`• [ADD] ${toSandboxPath(srcPath, sid)} (${newContent.split("\n").length} baris)`);
+        summaryLines.push(`A ${toSandboxPath(srcPath, sid)} (${newContent.split("\n").length} baris)`);
         continue;
       }
 
@@ -934,7 +1236,7 @@ async function toolApplyPatch({ patch: patchText, sessionId }) {
         }
         overlay.set(srcPath, { exists: false, content: "" });
         trackTouch(srcPath);
-        summaryLines.push(`• [DELETE] ${toSandboxPath(srcPath, sid)}`);
+        summaryLines.push(`D ${toSandboxPath(srcPath, sid)}`);
         continue;
       }
 
@@ -957,7 +1259,7 @@ async function toolApplyPatch({ patch: patchText, sessionId }) {
           trackTouch(srcPath);
           trackTouch(dstPath);
         }
-        summaryLines.push(`• [MOVE] ${toSandboxPath(srcPath, sid)} -> ${toSandboxPath(dstPath, sid)}`);
+        summaryLines.push(`M ${toSandboxPath(dstPath, sid)} (moved from ${toSandboxPath(srcPath, sid)})`);
         continue;
       }
 
@@ -1006,7 +1308,7 @@ async function toolApplyPatch({ patch: patchText, sessionId }) {
           trackTouch(srcPath);
           trackTouch(dstPath);
           summaryLines.push(
-            `• [UPDATE+MOVE] ${toSandboxPath(srcPath, sid)} -> ${toSandboxPath(dstPath, sid)} (${op.hunks.length} hunk)`
+            `M ${toSandboxPath(dstPath, sid)} (moved from ${toSandboxPath(srcPath, sid)}, ${op.hunks.length} hunk)`
           );
           continue;
         }
@@ -1016,7 +1318,7 @@ async function toolApplyPatch({ patch: patchText, sessionId }) {
       trackTouch(srcPath);
       const diffLabel = fileDiff >= 0 ? `+${fileDiff}` : `${fileDiff}`;
       summaryLines.push(
-        `• [UPDATE] ${toSandboxPath(srcPath, sid)} (${op.hunks.length} hunk, ${diffLabel} baris${fuzzyUsed ? ", fuzzy-indent" : ""})`
+        `M ${toSandboxPath(srcPath, sid)} (${op.hunks.length} hunk, ${diffLabel} baris${fuzzyUsed ? ", fuzzy-indent" : ""})`
       );
     }
 
@@ -1562,6 +1864,349 @@ async function runAsyncNodeSearch({
 }
 
 /**
+ * Mengubah pola glob sederhana menjadi RegExp untuk fallback Node.js ketika `rg` tidak tersedia.
+ */
+function globPatternToRegExp(rawPattern) {
+  let pat = String(rawPattern || "*").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!pat) pat = "*";
+  const matchAnyDepthBasename = !pat.includes("/");
+  // Ekspansi brace sederhana `{ts,tsx,js}` -> `(ts|tsx|js)`
+  let reStr = "";
+  for (let i = 0; i < pat.length; i++) {
+    const c = pat[i];
+    if (c === "*") {
+      if (pat[i + 1] === "*") {
+        if (pat[i + 2] === "/") {
+          reStr += "(?:.+/)?";
+          i += 2;
+        } else {
+          reStr += ".*";
+          i += 1;
+        }
+      } else {
+        reStr += "[^/]*";
+      }
+    } else if (c === "?") {
+      reStr += "[^/]";
+    } else if (c === "{") {
+      const close = pat.indexOf("}", i);
+      if (close > i) {
+        const alts = pat
+          .slice(i + 1, close)
+          .split(",")
+          .map((s) => s.replace(/[.+^$()|[\]\\]/g, "\\$&"));
+        reStr += `(?:${alts.join("|")})`;
+        i = close;
+      } else {
+        reStr += "\\{";
+      }
+    } else if (/[.+^$()|[\]\\]/.test(c)) {
+      reStr += `\\${c}`;
+    } else {
+      reStr += c;
+    }
+  }
+  const regex = new RegExp(`^${reStr}$`, "i");
+  return (relPosixPath) => {
+    if (matchAnyDepthBasename) {
+      return regex.test(path.posix.basename(relPosixPath));
+    }
+    return regex.test(relPosixPath);
+  };
+}
+
+function runRipgrepFilesGlob({ rootPath, pattern }) {
+  return new Promise((resolve) => {
+    const cleanPat = String(pattern || "*").trim().replace(/\\/g, "/").replace(/^\.\//, "") || "*";
+    const rgGlob = cleanPat.includes("/") ? cleanPat : `**/${cleanPat}`;
+    const args = ["--files", "--hidden", "--no-follow", "--no-ignore-parent"];
+
+    const rootBase = path.basename(rootPath);
+    for (const dirName of IGNORED_SEARCH_DIRS) {
+      if (dirName === rootBase) continue;
+      args.push("--glob", `!**/${dirName}/**`);
+    }
+    args.push("--glob", "!**/.env", "--glob", "!**/.env.*", "--glob", "!**/*.pem", "--glob", "!**/*.key");
+    args.push("--iglob", rgGlob, ".");
+
+    let child;
+    try {
+      child = spawn("rg", args, { cwd: rootPath, stdio: ["ignore", "pipe", "pipe"] });
+    } catch {
+      return resolve({ supported: false });
+    }
+
+    const relFiles = [];
+    let remainder = "";
+    let stderrBuf = "";
+    let spawnErr = false;
+
+    const timer = setTimeout(() => {
+      try { child.kill("SIGKILL"); } catch (_) {}
+    }, RG_TIMEOUT_MS);
+
+    child.stdout.on("data", (chunk) => {
+      remainder += chunk.toString("utf-8");
+      let nl;
+      while ((nl = remainder.indexOf("\n")) !== -1) {
+        const rel = remainder.slice(0, nl).replace(/\r$/, "").replace(/^\.\//, "");
+        remainder = remainder.slice(nl + 1);
+        if (rel) relFiles.push(rel);
+      }
+    });
+
+    child.stderr.on("data", (chunk) => {
+      if (stderrBuf.length < 2048) stderrBuf += chunk.toString("utf-8");
+    });
+
+    child.on("error", () => {
+      spawnErr = true;
+      clearTimeout(timer);
+      resolve({ supported: false });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      if (spawnErr) return;
+      if (remainder.trim()) {
+        relFiles.push(remainder.trim().replace(/^\.\//, ""));
+      }
+      if (code === 2 && relFiles.length === 0) {
+        return resolve({ supported: false, invalidPattern: true, stderr: stderrBuf });
+      }
+      resolve({ supported: true, relFiles });
+    });
+  });
+}
+
+async function runNodeFilesGlob({ rootPath, pattern }) {
+  const matcher = globPatternToRegExp(pattern);
+  const relFiles = [];
+  const walk = async (dir, relPrefix) => {
+    let entries;
+    try {
+      entries = await fsp.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORED_SEARCH_DIRS.has(entry.name)) continue;
+        await walk(full, rel);
+      } else if (entry.isFile()) {
+        if (isSensitiveFile(full)) continue;
+        if (matcher(rel)) relFiles.push(rel);
+      }
+    }
+  };
+  await walk(rootPath, "");
+  return relFiles;
+}
+
+/**
+ * Tool: glob (DeepSeek Harness `dsh-tool-fs-search` `glob` parity)
+ * Menemukan file berdasarkan pola glob (pola tanpa `/` cocok di kedalaman mana pun),
+ * diurutkan dari `mtime` terbaru, dengan spill file bila hasil > 100.
+ */
+async function toolGlob({ pattern, path: searchPath, sessionId, _forceJsEngine = false }) {
+  if (!pattern || typeof pattern !== "string" || !pattern.trim()) {
+    return "❌ Error: invalid arguments: pattern must be a non-empty string";
+  }
+
+  const guard = resolveFilePath(searchPath || "/workspace", sessionId);
+  if (!guard.ok) return `⛔ ${guard.error}`;
+  const rootPath = guard.path;
+  const shownRoot = toSandboxPath(rootPath, sessionId);
+
+  if (!fs.existsSync(rootPath)) {
+    return `❌ Error: search path "${shownRoot}" not found`;
+  }
+  if (!fs.statSync(rootPath).isDirectory()) {
+    return `❌ Error: search path "${shownRoot}" is not a directory`;
+  }
+
+  let relFiles = null;
+  if (!_forceJsEngine) {
+    const rgRes = await runRipgrepFilesGlob({ rootPath, pattern });
+    if (rgRes.supported) {
+      relFiles = rgRes.relFiles;
+    }
+  }
+  if (!relFiles) {
+    relFiles = await runNodeFilesGlob({ rootPath, pattern });
+  }
+
+  // Saring file sensitif & kumpulkan mtimeMs untuk diurutkan terbaru -> terlama (`dsh-tool-fs-search`)
+  const decorated = [];
+  for (const rel of relFiles) {
+    const full = path.join(rootPath, rel);
+    if (isSensitiveFile(full)) continue;
+    let mtimeMs = 0;
+    try {
+      const st = await fsp.lstat(full);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      mtimeMs = st.mtimeMs;
+    } catch {
+      continue;
+    }
+    decorated.push({
+      displayPath: toSandboxPath(full, sessionId),
+      mtimeMs
+    });
+  }
+
+  decorated.sort((a, b) => b.mtimeMs - a.mtimeMs || a.displayPath.localeCompare(b.displayPath));
+
+  if (decorated.length === 0) {
+    return `No files matched pattern "${pattern}" in ${shownRoot}.`;
+  }
+
+  const allPaths = decorated.map((d) => d.displayPath);
+  if (allPaths.length <= DSH_GLOB_MAX_RESULTS) {
+    return `${allPaths.join("\n")}\n\n(Found ${allPaths.length} file${allPaths.length === 1 ? "" : "s"}, sorted by most recently modified.)`;
+  }
+
+  const shownSlice = allPaths.slice(0, DSH_GLOB_MAX_RESULTS);
+  const spillPath = writeSpillArtifact(sessionId, "glob", allPaths.join("\n"));
+  const spillNote = spillPath
+    ? `Full list (${allPaths.length} files) saved to ${spillPath} — use read or grep on that path if needed.`
+    : `Narrow 'pattern' or specify 'path' to inspect specific subdirectories.`;
+
+  return `${shownSlice.join("\n")}\n\n(Showing ${DSH_GLOB_MAX_RESULTS} of ${allPaths.length} matching files, newest first. ${spillNote})`;
+}
+
+/**
+ * Tool: grep (DeepSeek Harness `dsh-tool-fs-search` `grep` parity)
+ * Pencarian regex/teks berbasis `ripgrep --json` yang dikelompokkan per file (`Line N: <preview>`)
+ * lengkap dengan auto-fallback `--fixed-strings` dan spill artifact saat melewati kuota.
+ */
+async function toolGrep({
+  pattern,
+  query,
+  path: searchPath,
+  include,
+  file_pattern,
+  case_sensitive = false,
+  max_matches,
+  sessionId,
+  _forceJsEngine = false
+}) {
+  const rawPattern = pattern ?? query;
+  if (!rawPattern || typeof rawPattern !== "string" || !rawPattern.trim()) {
+    return "❌ Error: invalid arguments: pattern must be a non-empty string";
+  }
+
+  const includeGlob = include !== undefined ? include : file_pattern;
+  if (typeof includeGlob === "string" && includeGlob.length > 0) {
+    const trimmedInc = includeGlob.trim();
+    if (!trimmedInc || trimmedInc.startsWith("!")) {
+      return "❌ Error: invalid arguments: include must be a positive non-empty glob pattern";
+    }
+  }
+
+  const guard = resolveFilePath(searchPath || "/workspace", sessionId);
+  if (!guard.ok) return `⛔ ${guard.error}`;
+  const rootPath = guard.path;
+  const shownRoot = toSandboxPath(rootPath, sessionId);
+
+  if (!fs.existsSync(rootPath)) {
+    return `❌ Error: search path "${shownRoot}" not found`;
+  }
+
+  const inlineCap = Math.min(Math.max(Number(max_matches) || DSH_GREP_MAX_MATCHES, 1), 500);
+  // Ambil hingga 1000 match agar spill file tetap menyimpan daftar lebih lengkap saat melebihi inlineCap
+  const collectLimit = Math.max(inlineCap, 1000);
+  const useRipgrep = !_forceJsEngine && !JS_LOOKAROUND_RE.test(rawPattern);
+  let searchOut = null;
+
+  if (useRipgrep) {
+    let rgRes = await runRipgrepJsonSearch({
+      rootPath,
+      query: rawPattern,
+      filePattern: includeGlob,
+      caseSensitive: Boolean(case_sensitive),
+      fixedStrings: false,
+      limit: collectLimit,
+      mode: "content",
+      sessionId
+    });
+    if (!rgRes.supported && rgRes.regexError) {
+      rgRes = await runRipgrepJsonSearch({
+        rootPath,
+        query: rawPattern,
+        filePattern: includeGlob,
+        caseSensitive: Boolean(case_sensitive),
+        fixedStrings: true,
+        limit: collectLimit,
+        mode: "content",
+        sessionId
+      });
+    }
+    if (rgRes.supported) searchOut = rgRes;
+  }
+
+  if (!searchOut) {
+    searchOut = await runAsyncNodeSearch({
+      rootPath,
+      query: rawPattern,
+      filePattern: includeGlob,
+      caseSensitive: Boolean(case_sensitive),
+      limit: collectLimit,
+      mode: "content",
+      sessionId
+    });
+  }
+
+  const { rawMatches, fileCounts, totalHitCount } = searchOut;
+  if (!rawMatches || rawMatches.length === 0) {
+    return `No matches found for "${rawPattern}" in ${shownRoot}.`;
+  }
+
+  const formatGrouped = (hitList) => {
+    const groups = new Map();
+    for (const h of hitList) {
+      if (!groups.has(h.displayPath)) groups.set(h.displayPath, []);
+      const preview =
+        h.lineText.length > DSH_GREP_MAX_LINE_CHARS
+          ? `${h.lineText.slice(0, DSH_GREP_MAX_LINE_CHARS)}... (line truncated)`
+          : h.lineText;
+      groups.get(h.displayPath).push(`  Line ${h.lineNumber}: ${preview}`);
+    }
+    const blocks = [];
+    for (const [disp, lines] of groups.entries()) {
+      blocks.push(`${disp}:\n${lines.join("\n")}`);
+    }
+    return { text: blocks.join("\n\n"), fileCount: groups.size };
+  };
+
+  const inlineHits = rawMatches.slice(0, inlineCap);
+  const renderedInline = formatGrouped(inlineHits);
+
+  if (rawMatches.length <= inlineCap && totalHitCount <= inlineCap) {
+    return (
+      `Found ${inlineHits.length} match${inlineHits.length === 1 ? "" : "es"} across ${renderedInline.fileCount} file${renderedInline.fileCount === 1 ? "" : "s"}:\n\n` +
+      renderedInline.text
+    );
+  }
+
+  const fullFormatted = formatGrouped(rawMatches).text;
+  const spillPath = writeSpillArtifact(sessionId, "grep", fullFormatted);
+  const totalKnown = Math.max(totalHitCount, rawMatches.length);
+  const spillHint = spillPath
+    ? `Additional results saved to ${spillPath} — use read with offset/limit on that file if needed.`
+    : `Narrow 'pattern', 'path', or 'include' for more specific results.`;
+
+  return (
+    `Found ${totalKnown}+ matches across ${Math.max(fileCounts.size, renderedInline.fileCount)} files (showing first ${inlineHits.length}):\n\n` +
+    `${renderedInline.text}\n\n` +
+    `(Results capped at ${inlineCap} matches. ${spillHint})`
+  );
+}
+
+/**
  * Tool: code_search (P2 Upgrade: Async Native `ripgrep` Engine + Non-Blocking JS Fallback)
  * Mendukung context_lines (±N baris sekitar) dan output_mode ('content' | 'files_only' | 'count').
  */
@@ -1808,6 +2453,11 @@ async function toolSendFile({ file_path, caption, sessionId, chatId, threadId, b
 }
 
 module.exports = {
+  toolRead,
+  toolWrite,
+  toolEdit,
+  toolGlob,
+  toolGrep,
   toolFileRead,
   toolFileWrite,
   toolFileEdit,

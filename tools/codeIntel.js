@@ -17,6 +17,7 @@ const path = require("path");
 const { execFile, spawn } = require("child_process");
 const { truncate, toSandboxPath, resolveFilePath, isSensitiveFile } = require("./common");
 const { getTypeScriptCompiler } = require("./files");
+const { isSandboxRunning, getSafeContainerName } = require("../sandboxManager.js");
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -523,26 +524,55 @@ async function findSymbolOccurrences(rootPath, symbol, maxMatches = 120) {
 const TS_PROGRAM_DIAG_RUNNER = `
 const fs = require("fs");
 const path = require("path");
-const ts = require(process.argv[1]);
+const explicitTs = process.argv[1];
 const targetPath = process.argv[2];
 const checkJs = process.argv[3] === "1";
+const isDir = fs.statSync(targetPath).isDirectory();
+const baseDir = isDir ? targetPath : path.dirname(targetPath);
+const stopDir = process.argv[4] || baseDir;
 
-function findConfig(startDir, stopDir) {
+function loadTypeScript(startDir, limitDir, fallbackPath) {
+  let cur = startDir;
+  while (true) {
+    const localCandidate = path.join(cur, "node_modules", "typescript");
+    if (fs.existsSync(localCandidate)) {
+      try { return require(localCandidate); } catch (_) {}
+    }
+    if (cur === limitDir || path.dirname(cur) === cur) break;
+    cur = path.dirname(cur);
+  }
+  const candidates = [
+    fallbackPath,
+    "/opt/shared/npm/lib/node_modules/typescript",
+    "/opt/shared/lib/node_modules/typescript",
+    "/usr/local/lib/node_modules/typescript",
+    "/usr/lib/node_modules/typescript",
+    "typescript"
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try { return require(c); } catch (_) {}
+  }
+  return null;
+}
+
+const ts = loadTypeScript(baseDir, stopDir, explicitTs);
+if (!ts) {
+  process.exit(2);
+}
+
+function findConfig(startDir, limitDir) {
   let cur = startDir;
   while (true) {
     for (const name of ["tsconfig.json", "jsconfig.json"]) {
       const p = path.join(cur, name);
       if (fs.existsSync(p)) return p;
     }
-    if (cur === stopDir || path.dirname(cur) === cur) break;
+    if (cur === limitDir || path.dirname(cur) === cur) break;
     cur = path.dirname(cur);
   }
   return null;
 }
 
-const isDir = fs.statSync(targetPath).isDirectory();
-const baseDir = isDir ? targetPath : path.dirname(targetPath);
-const stopDir = process.argv[4] || baseDir;
 const configFile = findConfig(baseDir, stopDir);
 
 let fileNames = [];
@@ -714,17 +744,113 @@ function resolveTsModulePath() {
   }
 }
 
+function normalizeCodeIntelAction(args = {}) {
+  const raw = String(args.action || args.operation || "symbols").trim().toLowerCase();
+  if (
+    raw === "symbols" ||
+    raw === "outline" ||
+    raw === "documentsymbol" ||
+    raw === "document_symbol" ||
+    raw === "workspacesymbol" ||
+    raw === "workspace_symbol"
+  ) {
+    return "symbols";
+  }
+  if (
+    raw === "definition" ||
+    raw === "def" ||
+    raw === "gotodefinition" ||
+    raw === "go_to_definition" ||
+    raw === "gotoimplementation" ||
+    raw === "go_to_implementation"
+  ) {
+    return "definition";
+  }
+  if (
+    raw === "references" ||
+    raw === "refs" ||
+    raw === "findreferences" ||
+    raw === "find_references" ||
+    raw === "incomingcalls" ||
+    raw === "outgoingcalls"
+  ) {
+    return "references";
+  }
+  if (raw === "hover") {
+    return args.symbol || args.query || args.line ? "definition" : "symbols";
+  }
+  if (raw === "diagnostics" || raw === "typecheck" || raw === "check") {
+    return "diagnostics";
+  }
+  return raw;
+}
+
+function inferProjectSearchRoot(filePath, wsRoot) {
+  try {
+    if (fs.statSync(filePath).isDirectory()) return filePath;
+  } catch (_) {
+    return filePath;
+  }
+  const markers = ["tsconfig.json", "jsconfig.json", "package.json", "pyproject.toml", "setup.py", "go.mod", "Cargo.toml", ".git"];
+  let cur = path.dirname(filePath);
+  const stop = wsRoot || cur;
+  while (true) {
+    for (const m of markers) {
+      if (fs.existsSync(path.join(cur, m))) return cur;
+    }
+    if (cur === stop || path.dirname(cur) === cur) break;
+    cur = path.dirname(cur);
+  }
+  if (wsRoot) {
+    const workRoot = path.join(wsRoot, "work");
+    if (filePath.startsWith(workRoot + path.sep)) return workRoot;
+    return wsRoot;
+  }
+  return path.dirname(filePath);
+}
+
+function extractSymbolAtPosition(filePath, line, character) {
+  try {
+    if (!fs.statSync(filePath).isFile() || isSensitiveFile(filePath)) return "";
+    const lineNum = Number(line);
+    if (!Number.isFinite(lineNum) || lineNum < 1) return "";
+    const content = fs.readFileSync(filePath, "utf-8");
+    const lines = content.split(/\r?\n/);
+    if (lineNum > lines.length) return "";
+    const textLine = lines[lineNum - 1] || "";
+    const col0 = Math.max(0, (Number(character) || 1) - 1);
+    const re = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+    let match;
+    let nearest = "";
+    let nearestDist = Infinity;
+    while ((match = re.exec(textLine)) !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      if (col0 >= start && col0 <= end) return match[0];
+      const dist = Math.min(Math.abs(col0 - start), Math.abs(col0 - end));
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearest = match[0];
+      }
+    }
+    return nearest;
+  } catch (_) {
+    return "";
+  }
+}
+
 // ============================================================
-// MAIN TOOL ENTRY: code_intel
+// MAIN TOOL ENTRY: code_intel / lsp
 // ============================================================
 
 async function toolCodeIntel(args = {}) {
-  const action = String(args.action || "symbols").trim().toLowerCase();
+  const action = normalizeCodeIntelAction(args);
   const sessionId = String(args.sessionId || "default");
   const wsGuard = resolveFilePath("/workspace", sessionId);
   const wsRoot = wsGuard.ok ? wsGuard.path : null;
 
-  const targetGuard = resolveFilePath(args.path || "/workspace/work", sessionId);
+  const rawTarget = args.path || args.filePath || args.file_path || "/workspace/work";
+  const targetGuard = resolveFilePath(rawTarget, sessionId);
   if (!targetGuard.ok) return `⛔ ${targetGuard.error}`;
   const targetPath = targetGuard.path;
 
@@ -786,10 +912,15 @@ async function toolCodeIntel(args = {}) {
 
   // --- 2) DEFINITION (Go-to-Definition berbasis AST) ---
   if (action === "definition" || action === "def") {
-    const symbol = String(args.symbol || args.query || "").trim();
-    if (!symbol) return "❌ Parameter 'symbol' (nama fungsi/class/tipe/variabel) wajib diisi untuk action='definition'.";
+    const symbol = String(
+      args.symbol || args.query || extractSymbolAtPosition(targetPath, args.line, args.character) || ""
+    ).trim();
+    if (!symbol) {
+      return "❌ Parameter 'symbol' (atau koordinat 'line' & 'character' pada file) wajib diisi untuk action='definition'.";
+    }
 
-    const hits = await findSymbolOccurrences(targetPath, symbol, 100);
+    const searchRoot = inferProjectSearchRoot(targetPath, wsRoot);
+    const hits = await findSymbolOccurrences(searchRoot, symbol, 100);
     const uniqueFiles = [...new Set(hits.map((h) => h.fullPath))].slice(0, 40);
     const defs = [];
 
@@ -835,11 +966,16 @@ async function toolCodeIntel(args = {}) {
 
   // --- 3) REFERENCES (Find All References terklasifikasi) ---
   if (action === "references" || action === "refs") {
-    const symbol = String(args.symbol || args.query || "").trim();
-    if (!symbol) return "❌ Parameter 'symbol' wajib diisi untuk action='references'.";
+    const symbol = String(
+      args.symbol || args.query || extractSymbolAtPosition(targetPath, args.line, args.character) || ""
+    ).trim();
+    if (!symbol) {
+      return "❌ Parameter 'symbol' (atau koordinat 'line' & 'character' pada file) wajib diisi untuk action='references'.";
+    }
     const maxRes = Math.min(Math.max(Number(args.max_results) || 40, 1), 100);
 
-    const hits = await findSymbolOccurrences(targetPath, symbol, maxRes);
+    const searchRoot = inferProjectSearchRoot(targetPath, wsRoot);
+    const hits = await findSymbolOccurrences(searchRoot, symbol, maxRes);
     if (hits.length === 0) {
       return `🔍 Tidak ditemukan referensi kata-utuh untuk simbol \`${symbol}\` di \`${toSandboxPath(targetPath, sessionId)}\`.`;
     }
@@ -882,60 +1018,115 @@ async function toolCodeIntel(args = {}) {
     );
   }
 
-  // --- 4) DIAGNOSTICS (Cross-File Typecheck TS/JS + Python AST/Import) ---
+  // --- 4) DIAGNOSTICS (Cross-File Typecheck TS/JS + Python AST/Import, Sandbox-Synced!) ---
   if (action === "diagnostics" || action === "typecheck" || action === "check") {
     const checkJs = Boolean(args.check_js);
     const reports = [];
+    const useSandbox = !args._forceHostExec && isSandboxRunning(sessionId);
+    const containerName = useSandbox ? getSafeContainerName(sessionId) : null;
+    const sandboxTargetPath = toSandboxPath(targetPath, sessionId);
+    const envBadge = useSandbox ? " [sandbox]" : "";
 
     // a) TypeScript / JavaScript Program Diagnostics
-    const tsPath = resolveTsModulePath();
-    if (tsPath) {
-      const tsRes = await execFileAsync(
-        process.execPath,
-        ["-e", TS_PROGRAM_DIAG_RUNNER, tsPath, targetPath, checkJs ? "1" : "0", wsRoot || targetPath],
+    let tsStdout = "";
+    if (useSandbox && containerName) {
+      const sbTsRes = await execFileAsync(
+        "docker",
+        [
+          "exec",
+          "-i",
+          "-w",
+          "/workspace",
+          "-e",
+          "NODE_PATH=/opt/shared/npm/lib/node_modules:/usr/local/lib/node_modules",
+          containerName,
+          "node",
+          "-e",
+          TS_PROGRAM_DIAG_RUNNER,
+          "",
+          sandboxTargetPath,
+          checkJs ? "1" : "0",
+          "/workspace"
+        ],
         { timeout: 25_000 }
       );
-      if (tsRes.stdout.trim()) {
-        try {
-          const parsed = JSON.parse(tsRes.stdout.trim().split("\n").pop());
-          if (parsed.filesChecked > 0) {
-            const cfgLabel = parsed.configFile ? toSandboxPath(parsed.configFile, sessionId) : "auto-compiler-options";
-            if (parsed.diagnostics.length === 0) {
-              reports.push(
-                `✅ **TypeScript / JS Diagnostics (${parsed.filesChecked} file, config: \`${cfgLabel}\`):** Lulus bersih — 0 error tipe/kompilasi!`
-              );
-            } else {
-              const errLines = parsed.diagnostics.slice(0, 25).map((d) => {
-                const loc = d.file ? `${toSandboxPath(d.file, sessionId)}:${d.line || 1}:${d.col || 1}` : "global";
-                return `  • [${loc}] TS${d.code}: ${d.message}`;
-              });
-              const more =
-                parsed.totalErrors > 25 ? `\n  ... (+${parsed.totalErrors - 25} diagnostik lainnya)` : "";
-              reports.push(
-                `⚠️ **TypeScript / JS Diagnostics (${parsed.totalErrors} temuan pada ${parsed.filesChecked} file, config: \`${cfgLabel}\`):**\n` +
-                  errLines.join("\n") +
-                  more
-              );
-            }
-          }
-        } catch (_) {}
+      if (sbTsRes.stdout.trim()) tsStdout = sbTsRes.stdout;
+    }
+    if (!tsStdout) {
+      const tsPath = resolveTsModulePath();
+      if (tsPath) {
+        const tsRes = await execFileAsync(
+          process.execPath,
+          ["-e", TS_PROGRAM_DIAG_RUNNER, tsPath, targetPath, checkJs ? "1" : "0", wsRoot || targetPath],
+          { timeout: 25_000 }
+        );
+        if (tsRes.stdout.trim()) tsStdout = tsRes.stdout;
       }
     }
-
-    // b) Python Project Diagnostics (AST + Relative Import Verifier + opsional pyright bila tersedia)
-    const pyRes = await execFileAsync("python3", ["-c", PYTHON_PROJECT_DIAG_SCRIPT, targetPath], { timeout: 15_000 });
-    if (pyRes.stdout.trim()) {
+    if (tsStdout.trim()) {
       try {
-        const pyParsed = JSON.parse(pyRes.stdout.trim().split("\n").pop());
+        const parsed = JSON.parse(tsStdout.trim().split("\n").pop());
+        if (parsed.filesChecked > 0) {
+          const cfgLabel = parsed.configFile ? toSandboxPath(parsed.configFile, sessionId) : "auto-compiler-options";
+          if (parsed.diagnostics.length === 0) {
+            reports.push(
+              `✅ **TypeScript / JS Diagnostics${envBadge} (${parsed.filesChecked} file, config: \`${cfgLabel}\`):** Lulus bersih — 0 error tipe/kompilasi!`
+            );
+          } else {
+            const errLines = parsed.diagnostics.slice(0, 25).map((d) => {
+              const loc = d.file ? `${toSandboxPath(d.file, sessionId)}:${d.line || 1}:${d.col || 1}` : "global";
+              return `  • [${loc}] TS${d.code}: ${d.message}`;
+            });
+            const more =
+              parsed.totalErrors > 25 ? `\n  ... (+${parsed.totalErrors - 25} diagnostik lainnya)` : "";
+            reports.push(
+              `⚠️ **TypeScript / JS Diagnostics${envBadge} (${parsed.totalErrors} temuan pada ${parsed.filesChecked} file, config: \`${cfgLabel}\`):**\n` +
+                errLines.join("\n") +
+                more
+            );
+          }
+        }
+      } catch (_) {}
+    }
+
+    // b) Python Project Diagnostics (AST + Relative Import Verifier, Sandbox-Synced bila container hidup)
+    let pyStdout = "";
+    if (useSandbox && containerName) {
+      const sbPyRes = await execFileAsync(
+        "docker",
+        [
+          "exec",
+          "-i",
+          "-w",
+          "/workspace",
+          "-e",
+          "PYTHONPATH=/opt/shared/pyuser/lib/python3.12/site-packages",
+          containerName,
+          "python3",
+          "-c",
+          PYTHON_PROJECT_DIAG_SCRIPT,
+          sandboxTargetPath
+        ],
+        { timeout: 15_000 }
+      );
+      if (sbPyRes.stdout.trim()) pyStdout = sbPyRes.stdout;
+    }
+    if (!pyStdout) {
+      const pyRes = await execFileAsync("python3", ["-c", PYTHON_PROJECT_DIAG_SCRIPT, targetPath], { timeout: 15_000 });
+      if (pyRes.stdout.trim()) pyStdout = pyRes.stdout;
+    }
+    if (pyStdout.trim()) {
+      try {
+        const pyParsed = JSON.parse(pyStdout.trim().split("\n").pop());
         if (pyParsed.filesChecked > 0) {
           if (pyParsed.issues.length === 0) {
-            reports.push(`✅ **Python AST & Import Check (${pyParsed.filesChecked} file):** Lulus bersih — 0 masalah!`);
+            reports.push(`✅ **Python AST & Import Check${envBadge} (${pyParsed.filesChecked} file):** Lulus bersih — 0 masalah!`);
           } else {
             const pyLines = pyParsed.issues.map(
               (iss) => `  • [${toSandboxPath(iss.file, sessionId)}:${iss.line}] ${iss.code}: ${iss.message}`
             );
             reports.push(
-              `⚠️ **Python AST & Import Check (${pyParsed.issues.length} temuan pada ${pyParsed.filesChecked} file):**\n` +
+              `⚠️ **Python AST & Import Check${envBadge} (${pyParsed.issues.length} temuan pada ${pyParsed.filesChecked} file):**\n` +
                 pyLines.join("\n")
             );
           }

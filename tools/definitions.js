@@ -1,65 +1,276 @@
 /**
  * tools/definitions.js — Skema tool (format OpenAI function-calling) yang ditawarkan ke model.
+ *
+ * Arsitektur 2-Lapis ala DeepSeek Harness (`dsh`) + Claude Code Deferred Tools:
+ *   1. `CORE_TOOL_DEFINITIONS` (~27 tool inti coding & eksekusi): selalu aktif di setiap giliran
+ *      (`read`, `write`, `edit`, `apply_patch`, `glob`, `grep`, `code_intel`, `workspace_undo`,
+ *       `bash`, `job_output`, `job_list`, `job_kill`, `process_session`, `execute_code_rpc`,
+ *       `todo_list`, `delegate_task`, `delegate_parallel_tasks`, `manage_worktree`,
+ *       `web_search`, `read_url`, `http_request`, `ask_user`, `send_file`, `send_photo`,
+ *       `memory`, `read_skill`, `tool_search`).
+ *   2. `DEFERRED_TOOL_DEFINITIONS` (tool spesialis berat seperti Remotion Video, TTS, Watchdog,
+ *      Vision/Dokumen Office, Computer Use GUI, RAG, Skills Hub): dimuat secara on-demand per sesi
+ *      saat terdeteksi kata kunci relevan pada pesan user ATAU saat diaktifkan via `tool_search`,
+ *      sehingga menghemat ribuan token skema di setiap langkah coding & mempertajam akurasi tool call!
  */
 
-const TOOL_DEFINITIONS = [
-  // --- a) run_command ---
+const CORE_TOOL_DEFINITIONS = [
+  // ============================================================
+  // 1. FILE & SEARCH TOOLS (DeepSeek Harness `dsh-tool-fs` & `dsh-tool-fs-search`)
+  // ============================================================
   {
     type: "function",
     function: {
-      name: "run_command",
+      name: "read",
       description:
-        "Menjalankan perintah shell di dalam Persistent Docker Sandbox v3 (Ubuntu 24.04 Golden Image + Unified Browser noVNC + /opt/shared). " +
-        "SUDAH TERPASANG LANGSUNG (JANGAN apt/pip install ulang!): Python 3.12, Node.js 22 (npm, pnpm, yarn, tsx, typescript, serve, playwright-core), " +
-        "Chromium GUI + 'browser-cli' + 'xdg-open' (100% menyatu satu localhost & CDP 127.0.0.1:9222 dengan layar Live Desktop noVNC!), " +
-        "ffmpeg, ffprobe, sox, imagemagick, webp, librsvg2-bin, graphviz, poppler-utils, mupdf-tools (mutool), qpdf, ghostscript, pandoc, " +
-        "tesseract-ocr (eng+ind), sqlite3, psql, redis-cli, ripgrep (rg), fd, jq, Blender 4.2, serta library Python lengkap " +
-        "(numpy, scipy, pandas, matplotlib, seaborn, plotly, pillow, opencv-python, qrcode, yt-dlp, pypdf, pdfplumber, reportlab, fpdf2, weasyprint, " +
-        "python-docx, openpyxl, xlsxwriter, python-pptx, requests, httpx, beautifulsoup4, fastapi, uvicorn, flask). " +
-        "SINKRONISASI LOGIN WEB <-> CLI: sesi web yang sudah login di noVNC dapat langsung diambil auth key/token/cookie-nya dari terminal dengan 'browser-cli auth [domain]', 'browser-cli cookies [domain] --format header|netscape', 'browser-cli storage', atau callback OAuth 'http://localhost:<port>/callback'; file unduhan browser masuk ke '/workspace/Downloads'. " +
-        "Paket tambahan yang kamu install lewat pip / npm -g / apt-get otomatis tersimpan bersama di /opt/shared lintas sesi. " +
-        "Starter template siap salin tersedia di /opt/templates/ (fastapi-starter, node-ts-api, web-tailwind-starter, python-data-report). " +
-        "PATH: folder kerja kamu di-mount sebagai /workspace. " +
-        "PERINTAH LAMA: set 'background': true (tanpa sleep!), lalu tunggu dengan 'wait_command_output'. " +
-        "PERINGATAN: DILARANG menggunakan tool ini untuk merender video animasi atau membuat klip TTS per segmen; gunakan 'render_remotion_video'.",
+        "Membaca isi file atau direktori di /workspace dalam envelope XML terstruktur (<path>, <type>, <content>) dengan nomor baris 1-based ('1: ...'). " +
+        "Mendukung pagination lewat 'offset' (baris awal 1-based) dan 'limit' (default 2000 baris, kuota 50 KB, pemotongan aman 2000 karakter/baris). " +
+        "WAJIB panggil 'read' pada file sebelum mengeditnya dengan 'edit' atau 'apply_patch'. Path di luar /workspace & file sensitif (.env, private key) diblokir.",
       parameters: {
         type: "object",
         properties: {
-          command: {
+          file_path: {
             type: "string",
-            description: "Perintah shell yang akan dijalankan di dalam sandbox, misal 'ls -la' atau 'apt-get install -y ffmpeg'",
+            description: "Path file atau direktori di /workspace (contoh: '/workspace/work/src/index.ts' atau 'work/app.py').",
           },
-          cwd: {
-            type: "string",
-            description: "Direktori kerja opsional di dalam container (default: /workspace)",
+          offset: {
+            type: "integer",
+            description: "Nomor baris awal pembacaan (1-based, default: 1).",
           },
-          background: {
-            type: "boolean",
-            description:
-              "true = jalankan tanpa menunggu selesai (untuk render/encode/batch TTS/download panjang). " +
-              "Hasil dibaca nanti lewat check_command_output. Jangan pakai 'sleep' untuk menunggu.",
+          limit: {
+            type: "integer",
+            description: "Jumlah baris maksimal yang dibaca (default: 2000).",
           },
         },
-        required: ["command"],
+        required: ["file_path"],
       },
     },
   },
 
-  // --- a2) check_command_output ---
   {
     type: "function",
     function: {
-      name: "check_command_output",
+      name: "write",
       description:
-        "Membaca status dan output perintah yang dijalankan dengan run_command {\"background\": true}. " +
-        "Kosongkan job_id untuk melihat daftar semua job background. " +
-        "Jangan polling berulang-ulang — untuk MENUNGGU job selesai gunakan wait_command_output.",
+        "Membuat file baru di /workspace, atau menulis ulang penuh file yang sudah pernah dibaca ('read') pada sesi ini. " +
+        "Dilengkapi Blind/Stale Overwrite Guard, snapshot otomatis untuk 'workspace_undo', dan pemeriksa sintaks instan (.js/.ts/.tsx/.jsx/.py/.sh/.json). " +
+        "Untuk mengubah sebagian isi file yang sudah ada, JANGAN gunakan 'write' — gunakan 'edit' atau 'apply_patch'.",
       parameters: {
         type: "object",
         properties: {
-          job_id: {
+          file_path: {
             type: "string",
-            description: "ID job dari hasil run_command background, misal 'bg1'. Kosong untuk list semua job.",
+            description: "Path file tujuan di /workspace.",
+          },
+          content: {
+            type: "string",
+            description: "Konten lengkap yang akan ditulis ke file.",
+          },
+          overwrite: {
+            type: "boolean",
+            description: "Opsional. Set true hanya bila sengaja ingin menimpa total seluruh isi file lama dari nol.",
+          },
+        },
+        required: ["file_path", "content"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "edit",
+      description:
+        "Melakukan pengeditan bedah presisi (exact string replacement) pada satu file yang sudah ada di /workspace. " +
+        "Salin 'old_string' persis dari hasil 'read' (tanpa prefix nomor baris '12: '). " +
+        "'old_string' harus unik di dalam file kecuali 'replace_all' diset true. " +
+        "Dilengkapi toleransi indentasi/quote cerdas, proteksi file basi (stale-file guard), snapshot otomatis untuk 'workspace_undo', serta pemeriksa sintaks instan.",
+      parameters: {
+        type: "object",
+        properties: {
+          file_path: {
+            type: "string",
+            description: "Path file yang akan diedit di /workspace.",
+          },
+          old_string: {
+            type: "string",
+            description: "Teks asli yang ingin diganti (harus cocok dengan isi file saat ini).",
+          },
+          new_string: {
+            type: "string",
+            description: "Teks pengganti baru (harus berbeda dari old_string; isi \"\" bila ingin menghapus old_string).",
+          },
+          replace_all: {
+            type: "boolean",
+            description: "Opsional (default: false). Set true untuk mengganti seluruh kemunculan old_string di dalam file.",
+          },
+        },
+        required: ["file_path", "old_string", "new_string"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "apply_patch",
+      description:
+        "Menerapkan patch multi-file format V4A secara atomik (membuat, mengedit banyak hunk/file, menghapus, atau memindahkan/rename file dalam SATU panggilan). " +
+        "Jika 1 hunk gagal pada dry-run, 0 file berubah di disk. Otomatis menyimpan snapshot 'workspace_undo' & mengecek sintaks.\n" +
+        "Format wajib:\n" +
+        "*** Begin Patch\n" +
+        "*** Update File: work/server.js\n" +
+        "@@ optional hint @@\n" +
+        " baris konteks\n" +
+        "-baris lama\n" +
+        "+baris baru\n" +
+        "*** Add File: work/helper.ts\n" +
+        "+export const x = 1;\n" +
+        "*** Delete File: work/old.js\n" +
+        "*** End Patch",
+      parameters: {
+        type: "object",
+        properties: {
+          input: {
+            type: "string",
+            description: "Teks patch lengkap dalam format V4A (*** Begin Patch ... *** End Patch).",
+          },
+        },
+        required: ["input"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "glob",
+      description:
+        "Pencarian cepat path file menggunakan pola glob berbasis ripgrep, otomatis diurutkan berdasarkan waktu modifikasi terbaru (mtime descending / newest first). " +
+        "Pola tanpa '/' (misal '*.ts') otomatis mencocokkan nama file di kedalaman direktori mana pun; pola dengan '/' (misal 'src/**/*.tsx') cocok relatif terhadap 'path'. " +
+        "Gunakan 'glob' alih-alih perintah shell 'find' atau 'ls'.",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: {
+            type: "string",
+            description: "Pola glob file yang dicari (contoh: '*.ts', 'src/**/*.tsx', '*auth*').",
+          },
+          path: {
+            type: "string",
+            description: "Direktori dasar pencarian di /workspace (default: '/workspace').",
+          },
+        },
+        required: ["pattern"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "grep",
+      description:
+        "Pencarian cepat konten kode berbasis regex/teks lintas file menggunakan ripgrep, dikelompokkan rapi per file dengan 'Line N: <cuplikan>'. " +
+        "Otomatis melewati node_modules, .git, symlink keluar, dan file sensitif (.env). Gunakan 'grep' alih-alih menjalankan grep/rg lewat shell.",
+      parameters: {
+        type: "object",
+        properties: {
+          pattern: {
+            type: "string",
+            description: "Pola regex atau teks yang dicari di dalam isi file (contoh: 'createBillingEngine' atau 'app\\.(get|post)').",
+          },
+          path: {
+            type: "string",
+            description: "Direktori atau file target pencarian di /workspace (default: '/workspace').",
+          },
+          include: {
+            type: "string",
+            description: "Opsional. Filter glob jenis file (contoh: '*.ts', '*.{js,jsx}', '*.py').",
+          },
+          case_sensitive: {
+            type: "boolean",
+            description: "Opsional. Set true untuk pencarian peka huruf besar/kecil (default: false / smart).",
+          },
+        },
+        required: ["pattern"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "code_intel",
+      description:
+        "Code Intelligence Semantik & LSP Lintas-File (sinkron dengan container Docker sandbox aktif!): " +
+        "1) 'symbols' — outline AST class/method/function/interface/export beserta baris pada 1 file ATAU peta simbol seluruh folder proyek; " +
+        "2) 'definition' — lompat langsung ke deklarasi AST simbol lintas file (via 'symbol' atau koordinat 'line'+'character'); " +
+        "3) 'references' — lacak semua referensi simbol terklasifikasi (DEFINITION, IMPORT/EXPORT, USAGE); " +
+        "4) 'diagnostics' — jalankan typecheck & pemeriksaan import LINTAS FILE (TypeScript/JS Program + Python AST/import) untuk memverifikasi kode bebas error tipe!",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["symbols", "definition", "references", "diagnostics"],
+            description: "Jenis operasi code intelligence.",
+          },
+          path: {
+            type: "string",
+            description: "Path file atau direktori target di /workspace (default: '/workspace/work').",
+          },
+          symbol: {
+            type: "string",
+            description: "Nama simbol (fungsi/class/interface/variabel) untuk 'definition' atau 'references'.",
+          },
+          line: {
+            type: "integer",
+            description: "Opsional (1-based). Baris kursor pada file bila mencari 'definition'/'references' tanpa menulis nama 'symbol'.",
+          },
+          character: {
+            type: "integer",
+            description: "Opsional (1-based). Kolom kursor pada baris 'line'.",
+          },
+          check_js: {
+            type: "boolean",
+            description: "Opsional untuk 'diagnostics': paksa typecheck juga pada file .js/.jsx.",
+          },
+          max_files: {
+            type: "number",
+            description: "Opsional untuk 'symbols' pada folder (default: 25, maks: 60).",
+          },
+          max_results: {
+            type: "number",
+            description: "Opsional untuk 'references' (default: 40, maks: 100).",
+          },
+        },
+        required: ["action"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "workspace_undo",
+      description:
+        "Membatalkan (undo/rollback) perubahan file terakhir dari 'write', 'edit', atau 'apply_patch' berdasarkan snapshot otomatis, atau melihat daftar riwayat snapshot (action: 'list').",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["undo", "list"],
+            description: "'undo' (default) untuk rollback perubahan terakhir, atau 'list' untuk melihat riwayat snapshot.",
+          },
+          path: {
+            type: "string",
+            description: "Opsional. Path file spesifik yang ingin di-undo.",
+          },
+          steps: {
+            type: "number",
+            description: "Jumlah langkah perubahan terakhir yang dibatalkan (default: 1, maks: 10).",
           },
         },
         required: [],
@@ -67,27 +278,68 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- a3) wait_command_output ---
+  // ============================================================
+  // 2. SHELL, BACKGROUND JOBS, PTY & BATCH RPC (`dsh-tool-bash` & `dsh-tool-jobs`)
+  // ============================================================
   {
     type: "function",
     function: {
-      name: "wait_command_output",
+      name: "bash",
       description:
-        "MENUNGGU job background selesai (blokir sampai kelar atau timeout) lalu mengembalikan status akhir " +
-        "beserta output terakhirnya. SATU panggilan ini menggantikan poling check_command_output berulang — " +
-        "jauh lebih hemat langkah dan token. Selagi menunggu, user melihat live tail terminalnya di chat. " +
-        "Gunakan untuk instalasi paket, build, download, atau proses apa pun yang hasilnya langsung dibutuhkan " +
-        "langkah berikutnya. Kalau timeout tercapai, panggil lagi dengan timeout lebih panjang.",
+        "Menjalankan perintah shell Bash di dalam Persistent Docker Sandbox v3 (/workspace, Python 3.12, Node.js 22, git, rg, jq, sqlite3, ffmpeg, imagemagick, pandoc, Blender 4.2, Chromium GUI + 'browser-cli' satu CDP 127.0.0.1:9222, paket bersama /opt/shared, starter /opt/templates). " +
+        "Mengembalikan stdout, blok '[stderr]' terpisah, dan '[exit code: N]'. " +
+        "AUTO-PROMOTE ON TIMEOUT: perintah foreground yang melewati 'timeoutMs' TIDAK dibunuh, melainkan otomatis dipromosikan ke background job ('bgN') agar build/test/install panjang tidak pernah rusak terpotong — pantau/tunggu kelanjutannya dengan 'job_output'. " +
+        "Gunakan 'read'/'edit'/'glob'/'grep' untuk operasi file & pencarian kode, bukan cat/sed/find/grep di bash.",
+      parameters: {
+        type: "object",
+        properties: {
+          command: {
+            type: "string",
+            description: "Perintah Bash yang akan dijalankan di dalam sandbox.",
+          },
+          description: {
+            type: "string",
+            description: "Ringkasan singkat 3-8 kata tujuan perintah ini (ditampilkan ke status live user).",
+          },
+          workdir: {
+            type: "string",
+            description: "Direktori kerja di dalam container (default: '/workspace'). Utamakan 'workdir' daripada 'cd ... &&'.",
+          },
+          timeoutMs: {
+            type: "number",
+            description: "Batas tunggu foreground dalam milidetik sebelum dipromosikan ke background job (default: 120000, maks: 600000).",
+          },
+          run_in_background: {
+            type: "boolean",
+            description: "Set true untuk langsung menjalankan proses di latar belakang (server dev, build panjang, daemon) dan segera mendapat job_id 'bgN'.",
+          },
+        },
+        required: ["command"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "job_output",
+      description:
+        "Membaca output stdout & [stderr] BARU (incremental consuming cursor — hanya menampilkan byte baru sejak pembacaan terakhir) dari background job 'bgN'. " +
+        "Set 'wait': true untuk menunggu sampai job selesai dalam SATU panggilan hemat token tanpa polling berulang.",
       parameters: {
         type: "object",
         properties: {
           job_id: {
             type: "string",
-            description: "ID job dari hasil run_command background, misal 'bg3'.",
+            description: "ID background job (contoh: 'bg1').",
           },
-          timeout_seconds: {
+          wait: {
+            type: "boolean",
+            description: "true = tunggu blokir sampai job selesai (atau timeoutMs tercapai) lalu kembalikan output baru + exit code akhir.",
+          },
+          timeoutMs: {
             type: "number",
-            description: "Batas menunggu dalam detik (default 600, maks 600).",
+            description: "Batas waktu tunggu dalam milidetik saat wait=true (default: 120000, maks: 600000).",
           },
         },
         required: ["job_id"],
@@ -95,20 +347,568 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- b) run_code ---
+  {
+    type: "function",
+    function: {
+      name: "job_list",
+      description: "Menampilkan daftar seluruh background job ('bgN') beserta status running/exited di sesi ini.",
+      parameters: {
+        type: "object",
+        properties: {},
+        required: [],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "job_kill",
+      description: "Menghentikan paksa (kill) background job 'bgN' beserta child process-nya di dalam container sandbox.",
+      parameters: {
+        type: "object",
+        properties: {
+          job_id: {
+            type: "string",
+            description: "ID background job yang akan dihentikan (contoh: 'bg1').",
+          },
+        },
+        required: ["job_id"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "process_session",
+      description:
+        "Mengendalikan Sesi Terminal Interaktif (PTY asli) di sandbox Docker. Gunakan khusus untuk CLI interaktif yang meminta konfirmasi [y/N], wizard setup, input stdin/OTP, atau REPL.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["start", "write", "poll", "list", "kill"],
+            description: "'start': buka PTY baru; 'write': kirim teks/tombol ke stdin; 'poll': baca layar; 'list': daftar PTY; 'kill': tutup PTY.",
+          },
+          command: {
+            type: "string",
+            description: "Perintah shell untuk action='start'.",
+          },
+          cwd: {
+            type: "string",
+            description: "Direktori kerja untuk action='start' (default: '/workspace').",
+          },
+          pty_id: {
+            type: "string",
+            description: "ID sesi PTY (misal 'pty1') untuk 'write', 'poll', atau 'kill'.",
+          },
+          input: {
+            type: "string",
+            description: "Teks yang dikirim ke stdin pada action='write'.",
+          },
+          key: {
+            type: "string",
+            enum: ["ctrl+c", "ctrl+d", "enter", "tab", "escape", "up", "down", "left", "right"],
+            description: "Opsional pada action='write': kirim tombol kontrol khusus.",
+          },
+          press_enter: {
+            type: "boolean",
+            description: "Jika true (default) pada action='write', akhiri input dengan Enter.",
+          },
+          yield_ms: {
+            type: "number",
+            description: "Waktu tunggu output dalam milidetik (default: 1500, maks: 30000).",
+          },
+        },
+        required: ["action"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "execute_code_rpc",
+      description:
+        "Programmatic Tool Calling: menjalankan 1 skrip JavaScript (async) atau Python di sandbox yang dapat memanggil banyak tool Nroz secara loop/paralel lewat objek global `tools` (misal `await Promise.all(files.map(f => tools.read({ file_path: f })))`) lalu mengembalikan rangkuman akhir dalam SATU langkah!",
+      parameters: {
+        type: "object",
+        properties: {
+          language: {
+            type: "string",
+            enum: ["javascript", "python"],
+            description: "Bahasa skrip orkestrasi.",
+          },
+          code: {
+            type: "string",
+            description: "Kode yang memanggil `tools.<nama_tool>({...})` lalu mencetak rangkuman ke stdout.",
+          },
+          max_tool_calls: {
+            type: "number",
+            description: "Batas panggilan tool dalam skrip (default: 30, maks: 60).",
+          },
+          timeout_seconds: {
+            type: "number",
+            description: "Batas waktu eksekusi skrip dalam detik (default: 120, maks: 300).",
+          },
+        },
+        required: ["language", "code"],
+      },
+    },
+  },
+
+  // ============================================================
+  // 3. PLANNING, SUBAGENTS & GIT WORKTREE SWARM
+  // ============================================================
+  {
+    type: "function",
+    function: {
+      name: "todo_list",
+      description:
+        "Mengelola checklist rencana kerja terstruktur ('pending', 'in_progress', 'completed', 'cancelled') untuk tugas coding/proyek multi-langkah. Ditampilkan live ke user dan bertahan lintas kompresi konteks.",
+      parameters: {
+        type: "object",
+        properties: {
+          todos: {
+            type: "array",
+            description: "Daftar item tugas. Kosongkan jika hanya ingin membaca daftar saat ini.",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string", description: "ID singkat unik item (misal '1', 'auth', 'test')" },
+                content: { type: "string", description: "Deskripsi langkah tugas" },
+                status: {
+                  type: "string",
+                  enum: ["pending", "in_progress", "completed", "cancelled"],
+                  description: "Status item saat ini",
+                },
+                parent: { type: "string", description: "Opsional. ID item induk." },
+              },
+              required: ["id", "content", "status"],
+            },
+          },
+          merge: {
+            type: "boolean",
+            description: "true = update sebagian item menurut 'id'; false (default) = ganti seluruh daftar.",
+          },
+          clear: {
+            type: "boolean",
+            description: "Set true untuk mengosongkan daftar tugas.",
+          },
+        },
+        required: [],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "delegate_task",
+      description:
+        "Mendelegasikan sub-tugas kompleks/riset panjang ke Subagent Mandiri dengan jendela konteks terisolasi (dilengkapi akses read, write, edit, apply_patch, glob, grep, bash, code_intel, dsb). " +
+        "Mendukung 'resume_id' untuk melanjutkan subagent sebelumnya dan 'use_worktree': true untuk isolasi Git Worktree.",
+      parameters: {
+        type: "object",
+        properties: {
+          role: {
+            type: "string",
+            description: "Peran subagent ('coder', 'researcher', 'tester', atau peran kustom).",
+          },
+          role_description: {
+            type: "string",
+            description: "Opsional. Spesialisasi tambahan peran ini.",
+          },
+          task: {
+            type: "string",
+            description: "Instruksi tugas spesifik dan mandiri.",
+          },
+          resume_id: {
+            type: "string",
+            description: "Opsional. ID subagent sebelumnya (misal 'sub_a1b2c3') untuk melanjutkan konteksnya.",
+          },
+          model_override: {
+            type: "string",
+            description: "Opsional. ID model khusus untuk subagent ini.",
+          },
+          use_worktree: {
+            type: "boolean",
+            description: "Opsional. Jika true, buat Git Worktree terisolasi di '/workspace/.worktrees/<id>'.",
+          },
+          worktree_repo: {
+            type: "string",
+            description: "Opsional. Path repo Git sumber (default: '/workspace/work').",
+          },
+          max_rounds: {
+            type: "number",
+            description: "Batas langkah subagent (default: 50, maks: 300, atau 0 untuk unlimited).",
+          },
+        },
+        required: ["task"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "delegate_parallel_tasks",
+      description:
+        "Menjalankan 2 hingga 4 Subagent Mandiri SECARA PARALEL BERSAMAAN. Aktifkan 'use_worktree': true bila >=2 subagent coder mengedit repo yang sama agar bebas konflik file.",
+      parameters: {
+        type: "object",
+        properties: {
+          use_worktree: {
+            type: "boolean",
+            description: "Jika true, setiap subagent mendapat Git Worktree terisolasi masing-masing.",
+          },
+          worktree_repo: {
+            type: "string",
+            description: "Opsional. Path repo utama untuk worktree (default: '/workspace/work').",
+          },
+          tasks: {
+            type: "array",
+            description: "Daftar 2–4 tugas subagent paralel.",
+            items: {
+              type: "object",
+              properties: {
+                role: { type: "string", description: "Peran subagent." },
+                role_description: { type: "string", description: "Opsional. Deskripsi spesialisasi." },
+                task: { type: "string", description: "Instruksi tugas spesifik." },
+                resume_id: { type: "string", description: "Opsional. ID subagent yang dilanjutkan." },
+                model: { type: "string", description: "Opsional. Model khusus item ini." },
+                use_worktree: { type: "boolean", description: "Opsional. Override worktree item ini." },
+                max_rounds: { type: "number", description: "Batas langkah (default: 50)." },
+              },
+              required: ["role", "task"],
+            },
+          },
+        },
+        required: ["tasks"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "manage_worktree",
+      description:
+        "Mengelola siklus hidup Git Worktree subagent di '/workspace/.worktrees/<agent_id>': 'list', 'diff', 'merge' (auto-commit + gabung ke repo utama + bersihkan branch), atau 'cleanup'.",
+      parameters: {
+        type: "object",
+        properties: {
+          action: {
+            type: "string",
+            enum: ["list", "diff", "merge", "cleanup"],
+            description: "Operasi worktree.",
+          },
+          agent_id: {
+            type: "string",
+            description: "ID subagent pemilik worktree (misal 'sub_a1b2c3', atau 'all' untuk cleanup).",
+          },
+          auto_commit: {
+            type: "boolean",
+            description: "Khusus 'merge' (default: true): auto-commit file kerja sebelum merge.",
+          },
+          commit_message: {
+            type: "string",
+            description: "Opsional. Pesan commit khusus saat merge.",
+          },
+          cleanup: {
+            type: "boolean",
+            description: "Khusus 'merge' (default: true): hapus worktree setelah merge sukses.",
+          },
+          force: {
+            type: "boolean",
+            description: "Khusus 'cleanup' (default: false): paksa hapus worktree yang belum di-merge.",
+          },
+        },
+        required: ["action"],
+      },
+    },
+  },
+
+  // ============================================================
+  // 4. WEB, INTERACTION, FILE DELIVERY, MEMORY & TOOL DISCOVERY
+  // ============================================================
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description: "Mencari informasi terbaru, dokumentasi, atau referensi di internet menggunakan DuckDuckGo.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Kata kunci pencarian.",
+          },
+        },
+        required: ["query"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "read_url",
+      description:
+        "Mengekstrak halaman web menjadi Markdown bersih terstruktur (mempertahankan heading, blok kode, tautan, & tabel) lengkap dengan SPA rescue dan Spillover Guard.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: {
+            type: "string",
+            description: "URL lengkap yang akan dibaca.",
+          },
+          extract_goal: {
+            type: "string",
+            description: "Opsional. Topik spesifik yang dicari pada halaman panjang.",
+          },
+          max_chars: {
+            type: "number",
+            description: "Batas karakter output langsung sebelum dialihkan ke file Spillover (default: 8000, maks: 25000).",
+          },
+        },
+        required: ["url"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "http_request",
+      description: "Membuat HTTP request langsung ke endpoint API REST eksternal (GET, POST, PUT, DELETE).",
+      parameters: {
+        type: "object",
+        properties: {
+          method: {
+            type: "string",
+            enum: ["GET", "POST", "PUT", "DELETE"],
+            description: "Metode HTTP.",
+          },
+          url: {
+            type: "string",
+            description: "URL endpoint tujuan.",
+          },
+          headers: {
+            type: "object",
+            description: "Header HTTP opsional (key-value).",
+          },
+          body: {
+            type: "string",
+            description: "Body request opsional (untuk POST/PUT).",
+          },
+        },
+        required: ["method", "url"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "ask_user",
+      description:
+        "Bertanya atau meminta input ke user di tengah tugas TANPA mematikan loop sesi AI (pause & lanjut otomatis setelah user menjawab). " +
+        "WAJIB dipakai saat membutuhkan klarifikasi desain penting, konfirmasi aksi berisiko, atau meminta OTP / 2FA / login manual di layar (set 'include_desktop': true).",
+      parameters: {
+        type: "object",
+        properties: {
+          question: {
+            type: "string",
+            description: "Pertanyaan jelas untuk user.",
+          },
+          options: {
+            type: "array",
+            items: { type: "string" },
+            description: "Opsional. 2–8 pilihan tombol cepat (maks 64 karakter/opsi). Kosongkan jika meminta teks bebas/OTP/file.",
+          },
+          include_desktop: {
+            type: "boolean",
+            description: "Set true bila berkaitan dengan browser/layar komputer (otomatis kirim screenshot + tombol Live Desktop noVNC).",
+          },
+          timeout_minutes: {
+            type: "number",
+            description: "Batas tunggu jawaban dalam menit (default: 10, maks: 60).",
+          },
+        },
+        required: ["question"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "send_photo",
+      description:
+        "Mengirimkan file gambar/grafik/diagram (.png, .jpg, .jpeg, .webp) dari /workspace langsung ke chat user.",
+      parameters: {
+        type: "object",
+        properties: {
+          file_path: {
+            type: "string",
+            description: "Path gambar di /workspace (contoh: '/workspace/artifacts/chart.png').",
+          },
+          caption: {
+            type: "string",
+            description: "Caption singkat opsional.",
+          },
+        },
+        required: ["file_path"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "send_file",
+      description:
+        "Mengirimkan file fisik (PDF, ZIP, kode, JSON, CSV, DOCX, MP4, dll) dari /workspace langsung ke chat user sebagai lampiran.",
+      parameters: {
+        type: "object",
+        properties: {
+          file_path: {
+            type: "string",
+            description: "Path file di /workspace (contoh: '/workspace/artifacts/project.zip').",
+          },
+          caption: {
+            type: "string",
+            description: "Keterangan dokumen opsional.",
+          },
+        },
+        required: ["file_path"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "memory",
+      description:
+        "Mengelola memori terkurasi sesi ini di /workspace/.memory/: target='notes' (catatan teknis sesi), 'decisions' (keputusan/pilihan user bernomor #ID), atau 'context' (status & file aktif proyek). Mendukung action='add', 'patch', 'remove', 'read', atau batch 'operations'.",
+      parameters: {
+        type: "object",
+        properties: {
+          target: {
+            type: "string",
+            enum: ["notes", "decisions", "context"],
+            description: "Target file memori sesi (default: 'notes').",
+          },
+          action: {
+            type: "string",
+            enum: ["add", "patch", "remove", "read"],
+            description: "Operasi memori.",
+          },
+          content: {
+            type: "string",
+            description: "Isi teks baru ('add') atau pengganti ('patch').",
+          },
+          old_text: {
+            type: "string",
+            description: "Substring lama yang diubah ('patch') atau dihapus ('remove').",
+          },
+          category: {
+            type: "string",
+            description: "Opsional untuk target='decisions': kategori keputusan.",
+          },
+          id: {
+            type: "number",
+            description: "Opsional untuk target='decisions': nomor #ID keputusan.",
+          },
+          supersedes: {
+            type: "number",
+            description: "Opsional untuk target='decisions' action='add': nomor #ID keputusan lama yang digantikan.",
+          },
+          operations: {
+            type: "array",
+            description: "Opsional: jalankan beberapa operasi memori berurutan.",
+            items: {
+              type: "object",
+              properties: {
+                target: { type: "string", enum: ["notes", "decisions", "context"] },
+                action: { type: "string", enum: ["add", "patch", "remove", "read"] },
+                content: { type: "string" },
+                old_text: { type: "string" },
+                category: { type: "string" },
+                id: { type: "number" },
+              },
+              required: ["action"],
+            },
+          },
+        },
+        required: [],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "read_skill",
+      description:
+        "Membaca panduan SOP teknis mendalam dari katalog skill (contoh: 'remotion_video', 'image_generation', 'threejs_3d', 'blender_3d', 'subagent_orchestration', 'web_preview').",
+      parameters: {
+        type: "object",
+        properties: {
+          skill_name: {
+            type: "string",
+            description: "Nama skill yang ingin dibaca dari katalog.",
+          },
+        },
+        required: ["skill_name"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "tool_search",
+      description:
+        "Mencari & MENGAKTIFKAN tool spesialis maupun tool MCP yang ditunda (deferred) untuk sesi ini berdasarkan kata kunci kemampuan " +
+        "(contoh query: 'remotion video', 'browser playwright', 'computer_use desktop', 'vision pdf extract', 'tts voice react', 'reminder watchdog schedule', 'media_download', 'web_preview', 'knowledge rag', 'skills_hub').",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Kata kunci kemampuan atau nama tool yang ingin dicari & diaktifkan.",
+          },
+          activate: {
+            type: "boolean",
+            description: "Jika true (default), otomatis aktifkan skema tool deferred yang cocok untuk sesi ini.",
+          },
+          limit: {
+            type: "number",
+            description: "Jumlah hasil maksimal (default: 10, maks: 25).",
+          },
+        },
+        required: [],
+      },
+    },
+  },
+];
+
+// ============================================================
+// DEFERRED SPECIALIST TOOLS (Auto-activated via prompt keywords or `tool_search`)
+// ============================================================
+
+const DEFERRED_TOOL_DEFINITIONS = [
   {
     type: "function",
     function: {
       name: "run_code",
       description:
-        "Menjalankan potongan kode dan mengembalikan output-nya. " +
-        "Mendukung JavaScript (Node.js), Python 3, dan Bash. " +
-        "Timeout 90 detik; kode yang lebih panjang jalankan lewat run_command dengan file + background:true. " +
-        "Kode dieksekusi di dalam sandbox Docker, jadi folder kerja hanya terlihat sebagai /workspace. " +
-        "BLENDER 3D: sandbox memiliki Blender headless — untuk gambar 3D photorealistic, tulis script Python bpy dan jalankan via run_command: 'blender -b -P /workspace/script.py'. Baca skill 'blender_3d' untuk panduan. " +
-        "PERINGATAN: DILARANG menggunakan tool ini untuk membuat/merender video animasi (ffmpeg/moviepy/manim/opencv) " +
-        "atau membuat klip TTS/audio per segmen. Untuk video bernarasi, gunakan SATU panggilan 'render_remotion_video' " +
-        "dengan tts_text (naskah utuh) atau tts_lines (banyak suara).",
+        "Menjalankan snippet cepat JavaScript (Node.js), Python 3, atau Bash di dalam sandbox Docker (timeout 90 detik). Untuk eksekusi proyek/build normal gunakan tool 'bash'.",
       parameters: {
         type: "object",
         properties: {
@@ -127,65 +927,12 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- c) web_search ---
-  {
-    type: "function",
-    function: {
-      name: "web_search",
-      description:
-        "Mencari informasi di internet menggunakan DuckDuckGo. " +
-        "Mengembalikan 5 hasil teratas berupa judul dan cuplikan teks. " +
-        "Gunakan untuk mencari informasi terbaru, dokumentasi, atau referensi.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Kata kunci pencarian",
-          },
-        },
-        required: ["query"],
-      },
-    },
-  },
-
-  // --- d) read_url (Smart Markdown Extractor + SPA Rescue) ---
-  {
-    type: "function",
-    function: {
-      name: "read_url",
-      description:
-        "Mengekstrak halaman web menjadi Markdown bersih terstruktur (mempertahankan heading, blok kode, tautan, & tabel Markdown!) " +
-        "lengkap dengan auto-rescue bila web memakai SPA/anti-bot serta Spillover Guard untuk artikel panjang.",
-      parameters: {
-        type: "object",
-        properties: {
-          url: {
-            type: "string",
-            description: "URL lengkap yang akan dibaca, misal 'https://docs.example.com/auth'",
-          },
-          extract_goal: {
-            type: "string",
-            description: "Opsional. Topik/bagian spesifik yang dicari (misal 'contoh endpoint login') untuk memfokuskan ekstraksi pada dokumen panjang.",
-          },
-          max_chars: {
-            type: "number",
-            description: "Batas karakter output langsung sebelum dialihkan ke file Spillover (default 8000, maks 25000).",
-          },
-        },
-        required: ["url"],
-      },
-    },
-  },
-
-  // --- e) system_info ---
   {
     type: "function",
     function: {
       name: "system_info",
       description:
-        "Mengambil informasi sistem VPS: hostname, OS, uptime, CPU, memori, dan disk. " +
-        "Tidak memerlukan parameter.",
+        "Mengambil informasi sistem VPS: hostname, OS, uptime, CPU, memori, dan disk.",
       parameters: {
         type: "object",
         properties: {},
@@ -194,392 +941,12 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- f) file_read ---
-  {
-    type: "function",
-    function: {
-      name: "file_read",
-      description:
-        "Membaca isi file di workspace (/workspace/...) lengkap dengan nomor baris visual untuk acuan presisi file_edit / apply_patch. " +
-        "Mendukung pagination via 'start_line' & 'limit', serta mode 'tail' untuk membaca N baris paling akhir (berguna untuk file log). " +
-        "Otomatis memotong tepat di batas baris utuh jika melebihi kuota karakter. Path di luar /workspace ditolak, file sensitif (.env, private key) diblokir.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Path absolut (/workspace/...) atau relatif ke file yang akan dibaca",
-          },
-          start_line: {
-            type: "integer",
-            description: "Nomor baris awal pembacaan (1-based, default 1)",
-          },
-          limit: {
-            type: "integer",
-            description: "Jumlah baris maksimal yang dibaca (default 150 baris)",
-          },
-          tail: {
-            type: "integer",
-            description: "Opsional. Jika diisi (misal 50), membaca N baris terakhir dari ujung bawah file (mengabaikan start_line).",
-          },
-        },
-        required: ["path"],
-      },
-    },
-  },
-
-  // --- g) file_write ---
-  {
-    type: "function",
-    function: {
-      name: "file_write",
-      description:
-        "Membuat file baru di workspace (/workspace/...), atau menulis ulang file yang sudah pernah dibaca di sesi ini. " +
-        "Dilengkapi proteksi anti-timpa buta (Stale/Blind Overwrite Guard ala Hermes): jika file sudah ada di disk dan belum pernah kamu file_read di sesi ini, " +
-        "tool akan meminta kamu membacanya dulu lalu memakai apply_patch / file_edit (kecuali kamu menyertakan overwrite: true secara sadar).",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Path file tujuan",
-          },
-          content: {
-            type: "string",
-            description: "Konten lengkap yang akan ditulis ke file",
-          },
-          overwrite: {
-            type: "boolean",
-            description: "Opsional. Set true HANYA jika kamu memang sengaja ingin menimpa total seluruh isi file lama dari nol.",
-          },
-        },
-        required: ["path", "content"],
-      },
-    },
-  },
-
-  // --- g2) apply_patch (V4A Multi-File Patch ala Hermes / Codex) ---
-  {
-    type: "function",
-    function: {
-      name: "apply_patch",
-      description:
-        "Menerapkan patch V4A multi-file secara atomik (format native Codex / Hermes Agent). " +
-        "Dapat mengedit banyak file sekaligus, membuat file baru, menghapus file, atau memindahkan/rename file HANYA dalam SATU panggilan! " +
-        "Dilengkapi pencocokan toleran indentasi & tanda petik otomatis, simulasi dry-run (jika 1 hunk gagal, 0 file berubah), " +
-        "snapshot otomatis untuk workspace_undo, serta pengecekan sintaks instan (.js, .ts, .tsx, .jsx, .py, .sh, .json). " +
-        "Format wajib:\n" +
-        "*** Begin Patch\n" +
-        "*** Update File: work/server.js\n" +
-        "@@ optional hint @@\n" +
-        " baris konteks\n" +
-        "-baris lama\n" +
-        "+baris baru\n" +
-        "*** Add File: work/helper.ts\n" +
-        "+export const x = 1;\n" +
-        "*** Delete File: work/old.js\n" +
-        "*** Move File: work/a.js -> work/b.js\n" +
-        "*** End Patch",
-      parameters: {
-        type: "object",
-        properties: {
-          patch: {
-            type: "string",
-            description: "Teks patch dalam format V4A (*** Begin Patch ... *** End Patch).",
-          },
-        },
-        required: ["patch"],
-      },
-    },
-  },
-
-  // --- file_edit ---
-  {
-    type: "function",
-    function: {
-      name: "file_edit",
-      description:
-        "Melakukan pengeditan bedah presisi (surgical replacement) pada file yang sudah ada di workspace (/workspace/...). " +
-        "Mendukung pengeditan tunggal ('target' & 'replacement') maupun multi-edit sekaligus dalam satu panggilan ('edits': [{target, replacement}]). " +
-        "Dilengkapi toleransi indentasi otomatis (fuzzy-indent), toleransi tanda petik otomatis (' vs \"), petunjuk diagnosa cerdas jika target tidak cocok, serta otomatis menyimpan snapshot untuk 'workspace_undo'. " +
-        "SANGAT DIREKOMENDASIKAN daripada file_write untuk mengubah kode yang sudah ada.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Path file yang akan diedit (misal: /workspace/work/server.js atau relatif)",
-          },
-          target: {
-            type: "string",
-            description: "Blok teks yang ingin diganti (wajib persis sesuai isi file; gunakan file_read terlebih dahulu jika belum memeriksa kodenya; opsional jika memakai 'edits')",
-          },
-          replacement: {
-            type: "string",
-            description: "Teks pengganti baru (kosongkan \"\" jika ingin menghapus blok target; opsional jika memakai 'edits')",
-          },
-          replace_all: {
-            type: "boolean",
-            description: "Opsional (default false). Set true HANYA jika ingin mengganti semua kemunculan target yang identik di dalam file.",
-          },
-          edits: {
-            type: "array",
-            description: "Daftar beberapa blok pengeditan berurutan dalam satu file: [{ target, replacement }]. Perhatian: semua target diperiksa berurutan; jika salah satu gagal, seluruh pengeditan dalam panggilan ini dibatalkan.",
-            items: {
-              type: "object",
-              properties: {
-                target: { type: "string", description: "Blok teks yang ingin diganti" },
-                replacement: { type: "string", description: "Teks pengganti baru" },
-              },
-              required: ["target", "replacement"],
-            },
-          },
-        },
-        required: ["path"],
-      },
-    },
-  },
-
-  // --- workspace_undo ---
-  {
-    type: "function",
-    function: {
-      name: "workspace_undo",
-      description:
-        "Membatalkan (undo/rollback) perubahan file terakhir yang dilakukan lewat file_write atau file_edit berdasarkan snapshot otomatis, " +
-        "atau menampilkan daftar riwayat snapshot yang tersedia (action: 'list'). Gunakan jika perubahan kode menyebabkan error atau ingin kembali ke versi file sebelumnya secara instan.",
-      parameters: {
-        type: "object",
-        properties: {
-          action: {
-            type: "string",
-            enum: ["undo", "list"],
-            description: "'undo' (default) untuk membatalkan perubahan terakhir, atau 'list' untuk melihat daftar riwayat snapshot.",
-          },
-          path: {
-            type: "string",
-            description: "Opsional. Path file spesifik yang ingin di-undo (kosongkan untuk meng-undo perubahan terakhir di file mana pun).",
-          },
-          steps: {
-            type: "number",
-            description: "Berapa langkah perubahan terakhir yang ingin dibatalkan (default: 1, maks: 10).",
-          },
-        },
-        required: [],
-      },
-    },
-  },
-
-  // --- h) file_list ---
-  {
-    type: "function",
-    function: {
-      name: "file_list",
-      description:
-        "Menampilkan daftar file dan pohon direktori di workspace (default: /workspace). " +
-        "Gunakan 'depth' (misal 2 atau 3) untuk melihat struktur proyek bersarang sekaligus tanpa panggil berulang, " +
-        "atau 'pattern' (misal '*.tsx') untuk memfilter nama file. Otomatis melewati node_modules & .git saat rekursif.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Path direktori yang akan di-list (default: /workspace)",
-          },
-          depth: {
-            type: "integer",
-            description: "Kedalaman pohon direktori (default: 1, maksimal: 5). Set 2–3 untuk memetakan struktur proyek dengan cepat.",
-          },
-          pattern: {
-            type: "string",
-            description: "Opsional. Filter glob nama file (contoh: '*.ts', '*.py', '*controller*').",
-          },
-        },
-        required: [],
-      },
-    },
-  },
-
-  // --- h2) code_search ---
-  {
-    type: "function",
-    function: {
-      name: "code_search",
-      description:
-        "Mencari teks atau pola regex secara cepat di seluruh file kode dalam workspace (/workspace/...). " +
-        "Mendukung 'context_lines' (menampilkan ±N baris kode di sekitar baris yang cocok seperti ripgrep -C) serta 'output_mode' ('content', 'files_only', 'count'). " +
-        "Otomatis melewati folder node_modules, .git, dan file biner.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Teks atau pola regex yang dicari (contoh: 'handleLogin' atau 'app\\.(get|post)')",
-          },
-          path: {
-            type: "string",
-            description: "Opsional. Subdirektori atau file spesifik di dalam /workspace yang ingin dicari (default: /workspace).",
-          },
-          file_pattern: {
-            type: "string",
-            description: "Opsional. Filter nama/ekstensi file (contoh: '*.js', '*.py', '.tsx').",
-          },
-          case_sensitive: {
-            type: "boolean",
-            description: "Opsional. true jika huruf besar/kecil harus dibedakan (default: false).",
-          },
-          context_lines: {
-            type: "integer",
-            description: "Opsional. Jumlah baris konteks sebelum & sesudah baris cocok (0–5, default: 0). Isi 2 agar langsung melihat blok kode sekitarnya.",
-          },
-          output_mode: {
-            type: "string",
-            enum: ["content", "files_only", "count"],
-            description: "Opsional. 'content' (default, tampilkan baris cocok), 'files_only' (hanya daftar path file), atau 'count' (jumlah hit per file).",
-          },
-          max_results: {
-            type: "number",
-            description: "Opsional. Batas jumlah hit pencarian (default: 30, maks: 80).",
-          },
-        },
-        required: ["query"],
-      },
-    },
-  },
-
-  // --- h3) todo_list (Perencana Tugas Coding Terstruktur ala Hermes) ---
-  {
-    type: "function",
-    function: {
-      name: "todo_list",
-      description:
-        "Mengelola checklist rencana kerja terstruktur untuk tugas coding/proyek multi-langkah (bergaya Hermes Agent). " +
-        "Daftar tugas otomatis ditampilkan ke user secara live dan DIPERTAHANKAN lintas kompresi konteks agar kamu tidak pernah lupa sub-tugas. " +
-        "Panggil di awal proyek kompleks (merge: false), lalu perbarui status item dengan merge: true seiring progres.",
-      parameters: {
-        type: "object",
-        properties: {
-          todos: {
-            type: "array",
-            description: "Daftar item tugas. Kosongkan parameter ini jika hanya ingin membaca daftar saat ini.",
-            items: {
-              type: "object",
-              properties: {
-                id: { type: "string", description: "ID singkat unik item (misal '1', 'db', 'auth', 'ui')" },
-                content: { type: "string", description: "Deskripsi langkah tugas" },
-                status: {
-                  type: "string",
-                  enum: ["pending", "in_progress", "completed", "cancelled"],
-                  description: "Status pengerjaan item saat ini"
-                },
-                parent: { type: "string", description: "Opsional. ID item induk jika ini adalah sub-tugas." }
-              },
-              required: ["id", "content", "status"]
-            }
-          },
-          merge: {
-            type: "boolean",
-            description: "true = update sebagian item berdasarkan 'id' tanpa menghapus item lain; false (default) = ganti seluruh daftar.",
-          },
-          clear: {
-            type: "boolean",
-            description: "Set true untuk mengosongkan seluruh daftar tugas.",
-          },
-        },
-        required: [],
-      },
-    },
-  },
-
-  // --- h3) code_intel (Semantic Code Intelligence: AST Symbols, Go-to-Def, References, Cross-File Diagnostics) ---
-  {
-    type: "function",
-    function: {
-      name: "code_intel",
-      description:
-        "Code Intelligence semantik ala LSP / Claude Code / Cursor untuk memetakan kode secara cepat & memverifikasi tipe lintas-file: " +
-        "1) 'symbols' — ekstrak daftar class/method/function/interface/type/export beserta nomor baris pada 1 file ATAU peta simbol seluruh folder proyek; " +
-        "2) 'definition' — lompat langsung ke deklarasi AST sebuah simbol (fungsi/class/tipe); " +
-        "3) 'references' — temukan seluruh referensi kata-utuh simbol lintas file (dikelompokkan ke DEFINITION, IMPORT/EXPORT, USAGE); " +
-        "4) 'diagnostics' — jalankan pengecekan tipe & kompilasi LINTAS FILE (TypeScript/JS Program typecheck + Python AST/import check) untuk menangkap bug argumen, properti hilang, atau tipe meleset!",
-      parameters: {
-        type: "object",
-        properties: {
-          action: {
-            type: "string",
-            enum: ["symbols", "definition", "references", "diagnostics"],
-            description:
-              "Jenis operasi: 'symbols' (outline file / repo symbol map), 'definition' (cari deklarasi simbol), 'references' (cari semua pemakaian simbol), atau 'diagnostics' (typecheck lintas file).",
-          },
-          path: {
-            type: "string",
-            description:
-              "Path file atau direktori target di workspace (default: '/workspace/work'). Untuk 'symbols', isi path file untuk outline detail atau path folder untuk peta simbol repo.",
-          },
-          symbol: {
-            type: "string",
-            description: "Wajib untuk action='definition' dan 'references': nama simbol (fungsi, class, interface, variabel) yang dicari.",
-          },
-          check_js: {
-            type: "boolean",
-            description: "Opsional untuk action='diagnostics' (default: false pada repo TS, otomatis true pada repo JS murni). Paksa typecheck juga pada file .js/.jsx.",
-          },
-          max_files: {
-            type: "number",
-            description: "Opsional untuk action='symbols' pada folder (default: 25, maks: 60).",
-          },
-          max_results: {
-            type: "number",
-            description: "Opsional untuk action='references' (default: 40, maks: 100).",
-          },
-        },
-        required: ["action"],
-      },
-    },
-  },
-
-  // --- i) http_request ---
-  {
-    type: "function",
-    function: {
-      name: "http_request",
-      description:
-        "Membuat HTTP request ke API eksternal. Mendukung GET, POST, PUT, DELETE. " +
-        "Timeout 15 detik. Respons dibatasi 4000 karakter.",
-      parameters: {
-        type: "object",
-        properties: {
-          method: {
-            type: "string",
-            enum: ["GET", "POST", "PUT", "DELETE"],
-            description: "Metode HTTP",
-          },
-          url: {
-            type: "string",
-            description: "URL endpoint tujuan",
-          },
-          headers: {
-            type: "object",
-            description: "Header HTTP opsional (key-value)",
-          },
-          body: {
-            type: "string",
-            description: "Body request opsional (untuk POST/PUT)",
-          },
-        },
-        required: ["method", "url"],
-      },
-    },
-  },
-
-  // --- j) start_web_preview ---
   {
     type: "function",
     function: {
       name: "start_web_preview",
       description:
-        "Membuka link publik instan (Cloudflare Tunnel) untuk preview aplikasi web atau server yang berjalan di port tertentu. " +
-        "Mengembalikan URL HTTPS publik yang bisa dibuka di browser dari HP atau komputer.",
+        "Membuka link publik HTTPS instan (Cloudflare Tunnel) untuk preview aplikasi web atau server yang berjalan di port tertentu di dalam sandbox.",
       parameters: {
         type: "object",
         properties: {
@@ -597,16 +964,12 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- k) create_reminder ---
   {
     type: "function",
     function: {
       name: "create_reminder",
       description:
-        "Menjadwalkan pengingat (Reminder). Bot otomatis mengirim pesan ke chat Telegram ini saat waktunya tiba. " +
-        "Isi SALAH SATU: 'minutes_from_now' (relatif) atau 'at' (jam/tanggal absolut, zona waktu default WIB/Asia/Jakarta). " +
-        "Untuk pengingat berulang isi 'repeat'. Contoh: 'setiap Senin jam 08:00' -> at '2026-11-02 08:00' + repeat 'weekly'; " +
-        "'tiap hari kerja jam 9' -> at '09:00' + repeat 'weekdays'.",
+        "Menjadwalkan pengingat teks (Reminder) ke chat ini pada waktu relatif ('minutes_from_now') atau absolut ('at', zona default Asia/Jakarta), opsional berulang ('repeat').",
       parameters: {
         type: "object",
         properties: {
@@ -616,22 +979,20 @@ const TOOL_DEFINITIONS = [
           },
           minutes_from_now: {
             type: "number",
-            description: "Berapa menit lagi dari sekarang (misal 15, 60, 1440 untuk 1 hari). Kosongkan kalau memakai 'at'.",
+            description: "Berapa menit lagi dari sekarang. Kosongkan kalau memakai 'at'.",
           },
           at: {
             type: "string",
-            description:
-              "Waktu absolut menurut jam dinding zona 'timezone': 'YYYY-MM-DD HH:mm' atau cukup 'HH:mm' " +
-              "(berarti kejadian berikutnya dari jam itu, hari ini atau besok).",
+            description: "Waktu absolut 'YYYY-MM-DD HH:mm' atau 'HH:mm'.",
           },
           repeat: {
             type: "string",
             enum: ["none", "daily", "weekdays", "weekly", "monthly"],
-            description: "Pengulangan: none (sekali, default), daily, weekdays (Senin-Jumat), weekly (hari yang sama tiap minggu), monthly (tanggal yang sama tiap bulan).",
+            description: "Pola pengulangan.",
           },
           timezone: {
             type: "string",
-            description: "Zona waktu IANA, default 'Asia/Jakarta' (WIB). Contoh lain: 'Asia/Makassar' (WITA), 'Asia/Jayapura' (WIT).",
+            description: "Zona waktu IANA, default 'Asia/Jakarta'.",
           },
         },
         required: ["message"],
@@ -639,21 +1000,18 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- l) create_watchdog ---
   {
     type: "function",
     function: {
       name: "create_watchdog",
       description:
-        "Memasang watchdog pemantau status website atau API server secara berkala. " +
-        "Mendukung mode SELF-HEALING: jika 'auto_heal_task' diisi, saat website terdeteksi down/error, kamu (AI Agent) akan otomatis dibangunkan " +
-        "untuk menjalankan instruksi diagnosa & perbaikan mandiri (cek log, restart service, fix konfigurasi) lalu melaporkan hasilnya ke Telegram!",
+        "Memasang watchdog pemantau status website atau API server secara berkala, lengkap dengan mode SELF-HEALING ('auto_heal_task') saat URL terdeteksi down.",
       parameters: {
         type: "object",
         properties: {
           url: {
             type: "string",
-            description: "URL lengkap website yang ingin dipantau (misal 'https://example.com')",
+            description: "URL lengkap website yang ingin dipantau",
           },
           interval_minutes: {
             type: "number",
@@ -661,9 +1019,7 @@ const TOOL_DEFINITIONS = [
           },
           auto_heal_task: {
             type: "string",
-            description:
-              "Opsional (Self-Healing Mode). Instruksi perbaikan otomatis yang akan dieksekusi oleh AI Agent saat URL terdeteksi down " +
-              "(contoh: 'Cek log server di /workspace/work/app.log, restart proses node di port 3000, lalu cek ulang endpoint').",
+            description: "Opsional. Instruksi perbaikan otomatis untuk AI Agent saat URL down.",
           },
         },
         required: ["url"],
@@ -671,24 +1027,59 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- m) media_download ---
+  {
+    type: "function",
+    function: {
+      name: "schedule_agent_task",
+      description:
+        "Menjadwalkan TUGAS OTONOM berkala atau terjadwal: saat waktunya tiba, AI Agent dibangunkan dengan akses penuh semua tools untuk mengeksekusi 'task' dan melaporkan hasilnya ke user.",
+      parameters: {
+        type: "object",
+        properties: {
+          task: {
+            type: "string",
+            description: "Instruksi tugas lengkap yang akan dieksekusi saat terpicu.",
+          },
+          minutes_from_now: {
+            type: "number",
+            description: "Berapa menit lagi dari sekarang. Kosongkan jika memakai 'at'.",
+          },
+          at: {
+            type: "string",
+            description: "Waktu absolut 'YYYY-MM-DD HH:mm' atau 'HH:mm'.",
+          },
+          repeat: {
+            type: "string",
+            enum: ["none", "daily", "weekdays", "weekly", "monthly"],
+            description: "Pengulangan (default: 'none').",
+          },
+          timezone: {
+            type: "string",
+            description: "Zona waktu IANA, default 'Asia/Jakarta'.",
+          },
+        },
+        required: ["task"],
+      },
+    },
+  },
+
   {
     type: "function",
     function: {
       name: "media_download",
       description:
-        "Mengunduh video, audio, atau postingan foto slide dari link media (TikTok, YouTube, Instagram, Twitter/X, dsb.) ke folder workspace.",
+        "Mengunduh video, audio, atau postingan foto slide dari link media sosial (TikTok, YouTube, Instagram, Twitter/X, dsb.) ke folder /workspace.",
       parameters: {
         type: "object",
         properties: {
           url: {
             type: "string",
-            description: "Link/URL video, audio, atau postingan foto/slide yang ingin diunduh",
+            description: "Link/URL media yang ingin diunduh",
           },
           format: {
             type: "string",
             enum: ["video", "audio", "photo"],
-            description: "Format yang diinginkan: 'video' (MP4), 'audio' (MP3), atau 'photo' (untuk unduh foto/slide)",
+            description: "Format tujuan: 'video' (MP4), 'audio' (MP3), atau 'photo'.",
           },
         },
         required: ["url"],
@@ -696,74 +1087,51 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- n) render_remotion_video ---
   {
     type: "function",
     function: {
       name: "render_remotion_video",
       description:
-        "Membuat dan merender video animasi berkualitas tinggi (MP4) secara terprogram dari kode React/TypeScript menggunakan Remotion. " +
-        "Mendukung animasi hook Remotion (useCurrentFrame, interpolate, spring, useVideoConfig, AbsoluteFill, Sequence), teks dinamis, bentuk, warna, dan styling CSS flexbox. " +
-        "DUKUNGAN 3D: bisa menggunakan Three.js via @remotion/three (ThreeCanvas), @react-three/fiber, @react-three/drei untuk video 3D (objek berputar, material PBR, pencahayaan sinematik, animasi produk). Baca skill 'threejs_3d' untuk panduan lengkap. " +
-        "VIDEO PANJANG / BERNARASI: cukup SATU panggilan — kirim seluruh naskah lewat tts_text (atau tts_lines untuk banyak suara). " +
-        "Durasi video otomatis mengikuti panjang voiceover sampai 900 detik, dan render dikerjakan di antrean latar belakang. " +
-        "Dilarang membuat klip TTS/audio/video per segmen memakai run_command/run_code lalu menggabungkannya sendiri. " +
-        "TOOL INI BERSIFAT NON-BLOCKING: pangilan langsung mengembalikan nomor job dan render berjalan di latar belakang; " +
-        "video dikirim otomatis ke chat saat selesai. Cukup kabari user bahwa video sedang dikerjakan, lalu akhiri jawaban — jangan panggil tool ini dua kali untuk kode yang sama.",
+        "Merender video animasi MP4 berkualitas tinggi dari komponen React/TypeScript menggunakan Remotion (mendukung @remotion/three 3D, narasi penuh via tts_text atau dialog multi-suara tts_lines dengan prop sinkronisasi kata `nrozTimings`). Non-blocking di antrean latar belakang; video otomatis dikirim ke chat saat selesai.",
       parameters: {
         type: "object",
         properties: {
           code: {
             type: "string",
-            description:
-              "Kode sumber React Component (TSX/JSX) untuk video. Gunakan hook Remotion seperti useCurrentFrame, useVideoConfig, spring, interpolate, dsb. " +
-              "Bisa berupa komponen yang di-export (contoh: 'export const MyVideo = () => { ... }').",
+            description: "Kode sumber React Component (TSX/JSX) untuk video Remotion.",
           },
           duration_seconds: {
             type: "number",
-            description: "Durasi video dalam detik (default: 5). Boleh panjang untuk narasi lengkap; render di server ini ±0,35 detik per frame (5 menit @30fps ≈ 53 menit render).",
+            description: "Durasi video dalam detik (default: 5; otomatis mengikuti voiceover bila tts_text/tts_lines diisi).",
           },
           fps: {
             type: "number",
-            description:
-              "Frame per second (default: 30). Server ini merender ±0,35 detik per frame, jadi video panjang lebih cepat dengan fps rendah: " +
-              "5 menit @30fps ≈ 53 menit render, @15fps ≈ 26 menit. Untuk video > 2 menit pakai fps 15.",
+            description: "Frame per second (default: 30; gunakan 15 untuk video > 2 menit).",
           },
           width: {
             type: "number",
-            description: "Lebar video dalam pixel (default: 1080 untuk vertikal 9:16 Shorts/Reels/TikTok, atau 1920 untuk horizontal 16:9)",
+            description: "Lebar video pixel (default: 1080 untuk 9:16, atau 1920 untuk 16:9).",
           },
           height: {
             type: "number",
-            description: "Tinggi video dalam pixel (default: 1920 untuk vertikal 9:16 Shorts/Reels/TikTok, atau 1080 untuk horizontal 16:9)",
+            description: "Tinggi video pixel (default: 1920 untuk 9:16, atau 1080 untuk 16:9).",
           },
           title: {
             type: "string",
-            description: "Judul atau nama singkat untuk video (contoh: 'promo_diskon', 'quotes_video', 'birthday_sarah')",
+            description: "Judul singkat file video.",
           },
           tts_text: {
             type: "string",
-            description:
-              "Naskah narasi lengkap yang diucapkan AI di video (satu suara). DURASI VIDEO OTOMATIS MENGIKUTI PANJANG NASKAH " +
-              "sampai maksimum 900 detik — jadi untuk video 5 menit, kirim seluruh naskah di sini dalam SATU panggilan. " +
-              "Jangan pecah naskah menjadi klip TTS kecil dengan run_command/run_code.",
+            description: "Naskah narasi utuh satu suara (durasi video otomatis menyesuaikan hingga 900 detik).",
           },
           tts_lines: {
             type: "array",
-            description:
-              "Naskah multi-suara/dialog. Setiap item diucapkan terpisah lalu digabung otomatis menjadi satu voiceover MP3 " +
-              "dan durasi video mengikuti total panjangnya. Komponen React-mu otomatis menerima prop " +
-              "`nrozTimings`: array [{text, voice, start, end, words:[{text,start,end]}]} dalam detik — pakai ini untuk " +
-              "subtitle/kinetic typography yang sinkron, bukan membuat klip TTS sendiri di sandbox.",
+            description: "Naskah multi-suara/dialog; komponen otomatis menerima prop `nrozTimings`.",
             items: {
               type: "object",
               properties: {
-                text: { type: "string", description: "Teks yang diucapkan pada baris ini" },
-                voice: {
-                  type: "string",
-                  description:
-                    "Suara untuk baris ini: 'id-male', 'id-female', 'en-male', 'en-female', atau nama edge-tts penuh seperti 'id-ID-GadisNeural'. Kosong = pakai tts_voice.",
-                },
+                text: { type: "string", description: "Kalimat pada baris ini" },
+                voice: { type: "string", description: "'id-male', 'id-female', 'en-male', 'en-female', atau ID Edge TTS." },
               },
               required: ["text"],
             },
@@ -771,13 +1139,11 @@ const TOOL_DEFINITIONS = [
           tts_voice: {
             type: "string",
             enum: ["id-male", "id-female", "en-male", "en-female"],
-            description: "Pilihan suara AI: 'id-male' (Ardi - pria ID), 'id-female' (Gadis - wanita ID), 'en-male' (Christopher), 'en-female' (Jenny). Default: 'id-male'",
+            description: "Pilihan suara default (default: 'id-male').",
           },
           audio_path: {
             type: "string",
-            description:
-              "Path file audio (MP3/WAV) yang ingin dipakai sebagai backsound/suara user, misalnya /workspace/musik.mp3 " +
-              "(file yang kamu buat lewat run_command/file_write di folder kerjamu). Tool menolak lebih dulu kalau file tidak ada.",
+            description: "Path file audio MP3/WAV opsional di /workspace sebagai backsound.",
           },
         },
         required: ["code"],
@@ -785,616 +1151,94 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- o0) memory (Tool Memori Sesi Terpadu ala Hermes — TANPA USER.md global) ---
   {
     type: "function",
     function: {
-      name: "memory",
+      name: "analyze_video_reference",
       description:
-        "Mengelola memori terkurasi sesi ini di /workspace/.memory/ secara bedah (bergaya Hermes Agent, murni per sesi): " +
-        "target='notes' (.memory/notes.md, catatan teknis/fakta sesi maks 3000 karakter), " +
-        "target='decisions' (.memory/decisions.md, kesepakatan/pilihan user bernomor #ID), atau " +
-        "target='context' (.memory/project_context.md, status & file aktif proyek). " +
-        "Mendukung action='add', 'patch' (ubah sebagian teks via old_text -> content), 'remove', 'read', maupun batch 'operations'.",
+        "Menganalisis video referensi di /workspace (durasi, rasio, scene cut, contact sheet frame, & spesifikasi gaya visual Vision) sebelum membuat video serupa di render_remotion_video.",
       parameters: {
         type: "object",
         properties: {
-          target: {
+          video_path: {
             type: "string",
-            enum: ["notes", "decisions", "context"],
-            description: "Penyimpanan memori sesi yang dituju (default: 'notes').",
+            description: "Path video referensi di /workspace.",
           },
-          action: {
+          focus: {
             type: "string",
-            enum: ["add", "patch", "remove", "read"],
-            description: "Operasi memori: 'add' (tambah), 'patch' (ubah substring old_text -> content), 'remove' (hapus/cabut), atau 'read' (baca).",
+            description: "Opsional. Fokus aspek gaya visual yang ditekankan.",
           },
-          content: {
-            type: "string",
-            description: "Isi teks baru untuk 'add' atau teks pengganti untuk 'patch'.",
-          },
-          old_text: {
-            type: "string",
-            description: "Potongan teks unik yang ingin diubah ('patch') atau dihapus ('remove').",
-          },
-          category: {
-            type: "string",
-            description: "Opsional untuk target='decisions': kategori keputusan (misal 'Arsitektur', 'UI').",
-          },
-          id: {
-            type: "number",
-            description: "Opsional untuk target='decisions': nomor #ID keputusan yang di-patch atau dicabut.",
-          },
-          supersedes: {
-            type: "number",
-            description: "Opsional untuk target='decisions' action='add': nomor #ID keputusan lama yang digantikan.",
-          },
-          operations: {
-            type: "array",
-            description: "Opsional: jalankan beberapa operasi memori sekaligus secara berurutan.",
-            items: {
-              type: "object",
-              properties: {
-                target: { type: "string", enum: ["notes", "decisions", "context"] },
-                action: { type: "string", enum: ["add", "patch", "remove", "read"] },
-                content: { type: "string" },
-                old_text: { type: "string" },
-                category: { type: "string" },
-                id: { type: "number" }
-              },
-              required: ["action"]
-            }
-          }
         },
-        required: [],
+        required: ["video_path"],
       },
     },
   },
 
-  // --- o) record_decision ---
   {
     type: "function",
     function: {
-      name: "record_decision",
+      name: "vision_analyze",
       description:
-        "Mencatat keputusan, kesepakatan, atau pilihan yang telah ditentukan oleh user (contoh: user memilih Opsi B, user memilih library Tailwind, user menentukan arsitektur atau aturan khusus). " +
-        "Catatan ini disimpan permanen di .memory/decisions.md dan otomatis diselipkan ke sistem prompt AI di percakapan berikutnya agar tidak pernah lupa. " +
-        "Tiap keputusan punya nomor (#N) yang terlihat di memori. Jika keputusan baru MENGGANTIKAN yang lama (user berubah pikiran), isi 'supersedes' dengan nomor keputusan lama.",
+        "Memeriksa secara VISUAL file gambar (.png, .jpg, .jpeg, .webp, .gif) atau halaman dokumen .pdf di /workspace menggunakan Vision AI (QA visual chart/poster/render 3D atau baca scan dokumen).",
       parameters: {
         type: "object",
         properties: {
-          decision: {
+          path: {
             type: "string",
-            description: "Inti keputusan atau kesepakatan user secara padat dan jelas (contoh: 'User menyetujui opsi C: menggunakan Tailwind CSS dan SQLite').",
+            description: "Path gambar atau PDF di /workspace.",
           },
-          category: {
-            type: "string",
-            description: "Kategori keputusan (misal: 'Arsitektur', 'Desain/UI', 'Database', 'Preferensi User', 'Umum'). Default: 'Umum'",
-          },
-          supersedes: {
-            type: "number",
-            description: "Opsional. Nomor (#N) keputusan lama yang digantikan oleh keputusan baru ini; keputusan lama otomatis dicabut.",
-          },
-        },
-        required: ["decision"],
-      },
-    },
-  },
-
-  // --- o2) forget_decision ---
-  {
-    type: "function",
-    function: {
-      name: "forget_decision",
-      description:
-        "Mencabut keputusan lama di .memory/decisions.md yang sudah tidak berlaku (user membatalkan tanpa penggantinya, atau keputusan keliru). " +
-        "Entri tetap tersimpan sebagai riwayat tetapi tidak lagi diselipkan ke memori. Jika ada pengganti, pakai record_decision dengan 'supersedes'.",
-      parameters: {
-        type: "object",
-        properties: {
-          id: {
-            type: "number",
-            description: "Nomor (#N) keputusan yang dicabut, sesuai daftar di memori keputusan.",
-          },
-          reason: {
-            type: "string",
-            description: "Opsional. Alasan singkat pencabutan.",
-          },
-        },
-        required: ["id"],
-      },
-    },
-  },
-
-  // --- p) update_project_context ---
-  {
-    type: "function",
-    function: {
-      name: "update_project_context",
-      description:
-        "Memperbarui ringkasan status proyek terkini di .memory/project_context.md. " +
-        "Panggil tool ini setelah kamu membuat/mengedit file penting, menjalankan server di background, atau menyelesaikan tahap proyek " +
-        "agar status dan progres proyek selalu terekam saat user bertanya kembali di pesan berikutnya.",
-      parameters: {
-        type: "object",
-        properties: {
-          summary: {
-            type: "string",
-            description: "Ringkasan 1-3 kalimat status pengerjaan proyek saat ini.",
-          },
-          active_files: {
-            type: "array",
-            items: { type: "string" },
-            description: "Daftar path file utama yang sedang aktif dikerjakan (contoh: ['work/snake/index.html', 'work/app.js']).",
-          },
-          active_services: {
-            type: "string",
-            description: "Layanan/server/port yang sedang aktif (contoh: 'Web server aktif di port 3000 (Python http.server)').",
-          },
-          status: {
-            type: "string",
-            description: "Status fase proyek (contoh: 'Dalam Pengerjaan', 'Selesai', 'Testing', 'Perencanaan'). Default: 'Dalam Pengerjaan'",
-          },
-        },
-        required: ["summary"],
-      },
-    },
-  },
-
-  // --- q) search_raw_memory ---
-  {
-    type: "function",
-    function: {
-      name: "search_raw_memory",
-      description:
-        "Mencari kata kunci pada arsip obrolan mentah masa lalu di .memory/raw/. " +
-        "Gunakan tool ini HANYA jika user merujuk kembali detail percakapan lama yang sudah terlewat dari jendela chat aktif " +
-        "(contoh: 'eh pilihan A kemarin kamu bilang apa aja?', 'ingat gak alasan kenapa kita pakai database ini?').",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description:
-              "Beberapa kata kunci penting (tanpa kata sambung), contoh: 'database sqlite alasan'. Pesan dicocokkan jika memuat minimal separuh kata di posisi mana pun, " +
-              "dan hasil diurutkan dari yang paling relevan. Jika kosong, coba sinonim atau kata lain (mis. 'sqlite' alih-alih 'database').",
-          },
-          limit: {
-            type: "number",
-            description: "Batas jumlah potongan chat relevan yang dikembalikan (default: 5, maksimal 20).",
-          },
-        },
-        required: ["query"],
-      },
-    },
-  },
-
-  // --- r) delegate_task (Resumable Subagent + Model Override + Git Worktree) ---
-  {
-    type: "function",
-    function: {
-      name: "delegate_task",
-      description:
-        "Mendelegasikan tugas teknis berat/multi-langkah ke Subagent Mandiri dengan konteks terisolasi (dilengkapi akses apply_patch, todo_list, process_session, vision_analyze, extract_document, dsb). " +
-        "MENDUKUNG RESUME: setiap subagent mengembalikan ID (misal 'sub_a1b2c3') yang bisa kamu lanjutkan/minta revisi tanpa ulang dari nol lewat parameter 'resume_id'! " +
-        "MENDUKUNG GIT WORKTREE: set 'use_worktree': true untuk membuat branch & worktree terisolasi di '/workspace/.worktrees/<id>'.",
-      parameters: {
-        type: "object",
-        properties: {
-          role: {
-            type: "string",
-            description:
-              "Nama peran subagent ('coder', 'researcher', 'tester', 'general', atau peran kustom seperti 'DevOps Engineer', 'UI Designer').",
-          },
-          role_description: {
-            type: "string",
-            description: "Opsional. Deskripsi keahlian khusus untuk peran ini.",
-          },
-          task: {
-            type: "string",
-            description: "Instruksi tugas atau instruksi revisi lanjutan yang jelas dan spesifik.",
-          },
-          resume_id: {
-            type: "string",
-            description: "Opsional. ID subagent sebelumnya (misal 'sub_a1b2c3') untuk melanjutkan konteks kerja subagent tersebut.",
-          },
-          model_override: {
-            type: "string",
-            description: "Opsional. Gunakan ID model spesifik untuk subagent ini (kosongkan agar memakai model utama).",
-          },
-          use_worktree: {
-            type: "boolean",
-            description: "Opsional. Jika true, buat Git Worktree terisolasi '/workspace/.worktrees/<id>' agar editan tidak bentrok.",
-          },
-          worktree_repo: {
-            type: "string",
-            description: "Opsional. Path repo Git di workspace yang di-branch ke worktree (default '/workspace/work').",
-          },
-          max_rounds: {
-            type: "number",
-            description: "Batas maksimal langkah tool loop subagent (default: 50, maks: 300, atau 0 untuk unlimited dengan Doom-Loop Guard).",
-          },
-        },
-        required: ["task"],
-      },
-    },
-  },
-
-  // --- r2) delegate_parallel_tasks (Parallel Swarm + Git Worktree Isolation) ---
-  {
-    type: "function",
-    function: {
-      name: "delegate_parallel_tasks",
-      description:
-        "Menjalankan 2 hingga 4 Subagent Mandiri SECARA PARALEL BERSAMAAN (Swarm / Map-Reduce). " +
-        "TIPS PENTING CODING PARALEL: jika menugaskan >=2 subagent coder untuk mengedit repo yang sama, aktifkan 'use_worktree': true agar masing-masing subagent bekerja di Git Worktree sendiri tanpa saling menimpa file!",
-      parameters: {
-        type: "object",
-        properties: {
-          use_worktree: {
-            type: "boolean",
-            description: "Opsional. Jika true, setiap subagent mendapat Git Worktree terisolasi masing-masing.",
-          },
-          worktree_repo: {
-            type: "string",
-            description: "Opsional. Path repo utama untuk worktree (default '/workspace/work').",
-          },
-          tasks: {
-            type: "array",
-            description: "Daftar 2–4 tugas subagent yang akan dijalankan serentak secara paralel.",
-            items: {
-              type: "object",
-              properties: {
-                role: {
-                  type: "string",
-                  description: "Peran subagent (misal 'researcher', 'coder', 'tester', atau peran kustom).",
-                },
-                role_description: {
-                  type: "string",
-                  description: "Opsional. Deskripsi keahlian khusus untuk peran ini.",
-                },
-                task: {
-                  type: "string",
-                  description: "Instruksi tugas spesifik dan mandiri untuk subagent ini.",
-                },
-                resume_id: {
-                  type: "string",
-                  description: "Opsional. ID subagent sebelumnya yang ingin dilanjutkan.",
-                },
-                model: {
-                  type: "string",
-                  description: "Opsional. Model khusus untuk subagent ini.",
-                },
-                use_worktree: {
-                  type: "boolean",
-                  description: "Opsional. Override isolasi Git Worktree khusus item ini.",
-                },
-                max_rounds: {
-                  type: "number",
-                  description: "Batas langkah subagent ini (default: 50, maks: 300).",
-                },
-              },
-              required: ["role", "task"],
-            },
-          },
-        },
-        required: ["tasks"],
-      },
-    },
-  },
-
-  // --- r3) manage_worktree (Git Worktree Lifecycle: list / diff / merge / cleanup) ---
-  {
-    type: "function",
-    function: {
-      name: "manage_worktree",
-      description:
-        "Mengelola siklus hidup Git Worktree subagent di '/workspace/.worktrees/<agent_id>' (ala Codex & Claude Code worktrees): " +
-        "melihat daftar worktree aktif ('list'), memeriksa perubahan kode ('diff'), menggabungkan otomatis hasil kerja subagent ke repo utama beserta pembersihan branch ('merge'), atau membersihkan worktree sisa ('cleanup').",
-      parameters: {
-        type: "object",
-        properties: {
-          action: {
-            type: "string",
-            enum: ["list", "diff", "merge", "cleanup"],
-            description:
-              "Operasi worktree: 'list' (daftar semua worktree sesi), 'diff' (lihat perubahan dibanding HEAD repo utama), 'merge' (auto-commit jika perlu + merge ke repo utama + hapus worktree), atau 'cleanup' (hapus worktree & branch).",
-          },
-          agent_id: {
-            type: "string",
-            description:
-              "ID subagent pemilik worktree (misal 'sub_a1b2c3'). Untuk action='cleanup', isi 'all' atau kosongkan bila ingin membersihkan seluruh worktree yang sudah bersih.",
-          },
-          auto_commit: {
-            type: "boolean",
-            description:
-              "Khusus action='merge' (default: true). Jika true, file yang belum di-commit di worktree otomatis di-commit sebelum digabungkan.",
-          },
-          commit_message: {
-            type: "string",
-            description: "Opsional. Pesan commit khusus saat auto_commit berjalan pada action='merge'.",
-          },
-          cleanup: {
-            type: "boolean",
-            description:
-              "Khusus action='merge' (default: true). Jika true, folder worktree & branch sementara dihapus otomatis setelah merge sukses.",
-          },
-          force: {
-            type: "boolean",
-            description:
-              "Khusus action='cleanup' (default: false). Set true hanya bila sengaja ingin membuang worktree yang belum di-merge.",
-          },
-        },
-        required: ["action"],
-      },
-    },
-  },
-
-  // --- s) send_photo ---
-  {
-    type: "function",
-    function: {
-      name: "send_photo",
-      description:
-        "Mengirimkan file gambar, foto, lukisan, grafik, diagram, atau ilustrasi (.png, .jpg, .jpeg, .webp) dari workspace langsung ke chat Telegram user. WAJIB kamu panggil setiap kali selesai membuat atau mengedit gambar agar hasil visualnya langsung sampai ke user!",
-      parameters: {
-        type: "object",
-        properties: {
-          file_path: {
-            type: "string",
-            description:
-              "Path file gambar di workspace (contoh: '/workspace/artifacts/boneka_salju.png' atau 'artifacts/boneka_salju.png').",
-          },
-          caption: {
-            type: "string",
-            description: "Keterangan atau caption singkat yang akan menyertai foto di Telegram (opsional).",
-          },
-        },
-        required: ["file_path"],
-      },
-    },
-  },
-
-  // --- t) send_file ---
-  {
-    type: "function",
-    function: {
-      name: "send_file",
-      description:
-        "Mengirimkan file fisik (dokumen PDF, arsip ZIP, file kode, JSON, CSV, TXT, dll) dari workspace langsung ke chat Telegram user sebagai lampiran.",
-      parameters: {
-        type: "object",
-        properties: {
-          file_path: {
-            type: "string",
-            description:
-              "Path file di workspace (contoh: '/workspace/artifacts/project.zip' atau 'laporan.pdf').",
-          },
-          caption: {
-            type: "string",
-            description: "Keterangan dokumen (opsional).",
-          },
-        },
-        required: ["file_path"],
-      },
-    },
-  },
-
-  // --- u) read_skill ---
-  {
-    type: "function",
-    function: {
-      name: "read_skill",
-      description:
-        "Membaca panduan teknis mendalam dan SOP operasional dari katalog skill untuk keahlian tertentu (contoh: 'remotion_video', 'image_generation', 'threejs_3d', 'blender_3d', 'subagent_orchestration', 'web_preview'). Gunakan tool ini sebelum memulai tugas yang relevan agar eksekusimu presisi.",
-      parameters: {
-        type: "object",
-        properties: {
-          skill_name: {
-            type: "string",
-            description:
-              "Nama skill dari katalog yang ingin dipelajari (contoh: 'remotion_video', 'image_generation', 'subagent_orchestration', 'web_preview').",
-          },
-        },
-        required: ["skill_name"],
-      },
-    },
-  },
-
-  // --- v) save_skill ---
-  {
-    type: "function",
-    function: {
-      name: "save_skill",
-      description:
-        "Menyimpan keahlian teknis, SOP eksekusi, resep coding, atau workflow baru ke pustaka skill khusus user di /workspace/skills/. " +
-        "Gunakan tool ini secara proaktif setelah berhasil menyelesaikan tugas rumit, menemukan solusi/trik konfigurasi yang spesifik untuk proyek user, atau saat user meminta 'ingat cara ini' / '/learn'.",
-      parameters: {
-        type: "object",
-        properties: {
-          name: {
-            type: "string",
-            description: "Nama unik skill dalam snake_case (misal: 'deploy_express_pm2', 'format_laporan_bulanan', 'setup_jwt_auth')",
-          },
-          description: {
-            type: "string",
-            description: "Deskripsi singkat 1-2 kalimat tentang kegunaan skill ini dan kapan harus digunakan",
-          },
-          content: {
-            type: "string",
-            description: "Dokumen panduan lengkap (Markdown) berisi langkah-demi-langkah, contoh kode, konfigurasi, perintah terminal yang terbukti berhasil, dan cara mengatasi potensi error.",
-          },
-        },
-        required: ["name", "description", "content"],
-      },
-    },
-  },
-
-  // --- w) schedule_agent_task ---
-  {
-    type: "function",
-    function: {
-      name: "schedule_agent_task",
-      description:
-        "Menjadwalkan TUGAS OTONOM (bukan sekadar pengingat). Saat waktunya tiba, KAMU akan dibangunkan otomatis " +
-        "dengan instruksi 'task' ini di chat yang sama, lengkap dengan akses semua tools, lalu bekerja sampai tuntas " +
-        "dan melaporkan hasilnya ke user. Gunakan untuk pekerjaan mandiri berkala seperti: digest pagi otomatis, " +
-        "cek harga/berita/kompetitor tiap hari, backup mingguan, atau follow-up pekerjaan yang belum selesai. " +
-        "BEDAKAN dari create_reminder (hanya mengirim teks pengingat) dan create_watchdog (hanya memantau status URL). " +
-        "Isi 'task' sebagai instruksi lengkap yang bisa dipahami kamu di masa depan tanpa konteks tambahan.",
-      parameters: {
-        type: "object",
-        properties: {
-          task: {
-            type: "string",
-            description:
-              "Instruksi tugas lengkap yang akan kamu eksekusi saat terpicu (misal: 'Cek harga emas hari ini di web, " +
-              "bandingkan dengan catatan kemarin di work/harga.md, lalu laporkan perubahannya').",
-          },
-          minutes_from_now: {
-            type: "number",
-            description: "Berapa menit lagi dari sekarang (misal 60, 1440 untuk 1 hari). Kosongkan kalau memakai 'at'.",
-          },
-          at: {
-            type: "string",
-            description:
-              "Waktu absolut menurut zona 'timezone': 'YYYY-MM-DD HH:mm' atau cukup 'HH:mm' (kejadian berikutnya dari jam itu).",
-          },
-          repeat: {
-            type: "string",
-            enum: ["none", "daily", "weekdays", "weekly", "monthly"],
-            description: "Pengulangan: none (sekali, default), daily, weekdays (Senin-Jumat), weekly, monthly.",
-          },
-          timezone: {
-            type: "string",
-            description: "Zona waktu IANA, default 'Asia/Jakarta' (WIB).",
-          },
-        },
-        required: ["task"],
-      },
-    },
-  },
-
-  // --- x) search_knowledge ---
-  {
-    type: "function",
-    function: {
-      name: "search_knowledge",
-      description:
-        "Pencarian SEMANTIK (RAG) atas dokumen yang pernah di-upload user (PDF, DOCX, teks, kode), catatan pengetahuan yang disimpan lewat save_knowledge, " +
-        "dan arsip percakapan masa lalu. Mencari berdasarkan makna, bukan cocok kata kunci persis — jadi bisa menemukan " +
-        "jawaban walau kata-katanya berbeda. Gunakan SEBELUM menjawab pertanyaan yang mungkin sudah terjawab di " +
-        "dokumen/obrolan lama (contoh: 'apa isi kontrak yang gue upload minggu lalu soal penalty?'). " +
-        "Untuk mencocokkan kata persis di arsip chat, gunakan search_raw_memory.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Pertanyaan atau topik yang dicari secara semantik, misal 'aturan denda keterlambatan proyek'.",
-          },
-          source: {
-            type: "string",
-            description: "Filter sumber opsional: 'upload' (dokumen user), 'chat' (percakapan), 'note' (pengetahuan dari save_knowledge), atau nama sumber spesifik. Kosong = semua.",
-          },
-          limit: {
-            type: "number",
-            description: "Jumlah potongan hasil (default 6, maks 20).",
-          },
-        },
-        required: ["query"],
-      },
-    },
-  },
-
-  // --- x2) save_knowledge ---
-  {
-    type: "function",
-    function: {
-      name: "save_knowledge",
-      description:
-        "Menyimpan informasi penting, dokumentasi API, rangkuman riset, atau pengetahuan domain ke dalam database memori semantik (PostgreSQL pgvector). " +
-        "Pengetahuan yang disimpan di sini tahan terhadap /newtopic dan dapat dicari kembali kapan saja berdasarkan makna menggunakan tool 'search_knowledge'.",
-      parameters: {
-        type: "object",
-        properties: {
-          title: {
-            type: "string",
-            description: "Judul atau topik pengetahuan (contoh: 'Dokumentasi Endpoint Payment Gateway', 'Arsitektur Server Produksi').",
-          },
-          content: {
-            type: "string",
-            description: "Isi lengkap pengetahuan/catatan yang ingin diindeks ke memori semantik.",
-          },
-        },
-        required: ["title", "content"],
-      },
-    },
-  },
-
-  // --- y) ask_user ---
-  {
-    type: "function",
-    function: {
-      name: "ask_user",
-      description:
-        "BERTANYA ATAU MEMINTA INPUT KE USER di tengah tugas TANPA MEMATIKAN SESI/LOOP AI. " +
-        "Tugas akan PAUSE dan MENUNGGU jawaban user (teks, kode OTP, klik tombol, kiriman foto, atau file dokumen) " +
-        "lalu langsung melanjutkan langkah berikutnya di giliran yang sama! " +
-        "WAJIB DIGUNAKAN (JANGAN mengakhiri jawaban dengan teks biasa!) saat: " +
-        "(1) membutuhkan kode OTP / 2FA / kode verifikasi email/SMS / password / data form saat login atau daftar di web, " +
-        "(2) meminta user melakukan aksi manual di layar komputer (set 'include_desktop': true agar screenshot & link Live Desktop ikut dikirim), " +
-        "(3) meminta user mengirim foto/dokumen yang akan di-upload ke form, " +
-        "(4) requirement ambigu atau sebelum tindakan berisiko (deploy, hapus data).",
-      parameters: {
-        type: "object",
-        properties: {
           question: {
             type: "string",
-            description: "Pertanyaan atau permintaan input yang jelas (misal: 'Masukkan 6 digit kode OTP yang dikirim ke email/HP kamu:').",
+            description: "Pertanyaan atau fokus pemeriksaan visual.",
           },
-          options: {
-            type: "array",
-            items: { type: "string" },
-            description:
-              "Pilihan jawaban berupa tombol (2-8 opsi, tiap opsi maks 64 karakter). " +
-              "Kosongkan bila user diminta mengetik kode OTP / teks bebas atau mengirim file.",
-          },
-          include_desktop: {
-            type: "boolean",
-            description:
-              "Set true jika pertanyaan berkaitan dengan layar komputer/browser (misal minta OTP, login manual, atau konfirmasi tampilan). " +
-              "Otomatis melampirkan screenshot layar terkini + tombol Link Live Desktop (noVNC).",
-          },
-          timeout_minutes: {
+          page: {
             type: "number",
-            description: "Batas menunggu jawaban dalam menit (default 10, maks 60). Setelah itu lanjut dengan asumsi.",
+            description: "Nomor halaman (1-based, default 1) jika path berupa .pdf.",
           },
         },
-        required: ["question"],
+        required: ["path"],
       },
     },
   },
 
-  // --- y2) computer_use ---
+  {
+    type: "function",
+    function: {
+      name: "extract_document",
+      description:
+        "Mengekstrak teks dan tabel Markdown bersih dari dokumen kantor di /workspace (.pdf, .docx, .xlsx, .xlsm, .pptx, .csv, .tsv) lengkap dengan Spillover Guard.",
+      parameters: {
+        type: "object",
+        properties: {
+          path: {
+            type: "string",
+            description: "Path dokumen di /workspace.",
+          },
+          start_page: {
+            type: "number",
+            description: "Opsional (PDF): halaman awal (default 1).",
+          },
+          end_page: {
+            type: "number",
+            description: "Opsional (PDF): halaman akhir (0 = sampai akhir).",
+          },
+          max_chars: {
+            type: "number",
+            description: "Kuota karakter langsung sebelum sisanya disimpan ke file Spillover (default 10000, maks 30000).",
+          },
+        },
+        required: ["path"],
+      },
+    },
+  },
+
   {
     type: "function",
     function: {
       name: "computer_use",
       description:
-        "Mengendalikan Unified Komputer Virtual GUI di DALAM Sandbox Sesi (Layar Desktop 1280x720 + Browser Chromium GUI satu localhost/CDP 127.0.0.1:9222 dengan terminal CLI + Live Web noVNC). " +
-        "Seluruh sesi login web, callback OAuth CLI (http://localhost:PORT/callback), file download (/workspace/Downloads), & ekstraksi auth key via 'browser-cli auth' di run_command 100% sinkron! " +
-        "Kemampuan utama: " +
-        "• 'start_desktop': menyalakan komputer virtual & menghasilkan Link Live Desktop (noVNC Cloudflare Tunnel) agar user bisa menonton/mengklik layar secara live dari HP/Laptop. " +
-        "• 'screenshot': memotret layar komputer 1280x720 (lengkap dengan penggaris koordinat X/Y dan analisis Vision). " +
-        "• 'open_url': membuka website di Chromium GUI (set 'new_tab': true untuk buka tab baru). " +
-        "• 'list_tabs', 'switch_tab', 'close_tab': melihat daftar tab browser, pindah tab, atau menutup tab. " +
-        "• 'click_text': mencari dan mengklik otomatis tombol/link/input di layar berdasarkan teks/label/placeholder-nya (misal target_text: 'Sign in' atau 'Email', opsional 'input_text' & 'press_enter': true) — 100% akurat tanpa takut meleset koordinat! " +
-        "• 'click', 'double_click', 'right_click', 'move', 'drag', 'scroll': menggerakkan mouse & klik koordinat (x, y) di layar. Pada 'click', kamu bisa sekaligus mengisi 'text' dan 'press_enter': true agar klik kotak input + ketik + Enter jalan dalam 1 langkah! " +
-        "• 'type': mengetik teks pada input yang sedang fokus (opsional 'clear_first': true, 'press_enter': true). " +
-        "• 'key': menekan tombol atau kombinasi shortcut keyboard (misal 'Return', 'Tab', 'Escape', 'ctrl+t', 'ctrl+w', 'ctrl+l', 'ctrl+Tab', 'BackSpace'). " +
-        "• 'wait': menunggu beberapa detik hingga halaman selesai loading lalu mengambil screenshot. " +
-        "PENTING: Jika saat login/daftar muncul permintaan kode OTP, 2FA, password, atau butuh bantuan user di layar, JANGAN berhenti/menjawab teks biasa — PANGGIL tool 'ask_user' dengan 'include_desktop': true agar sesi tetap hidup menunggu user!",
+        "Mengendalikan Komputer Virtual GUI 1280x720 di dalam Sandbox Sesi (Chromium GUI + Live Desktop noVNC satu localhost & CDP 127.0.0.1:9222 dengan terminal bash). " +
+        "Mendukung start_desktop, screenshot, open_url, click_text, click/drag/scroll koordinat atau element_id Set-of-Mark, type, key, dan wait. Gunakan 'ask_user' (include_desktop: true) bila butuh OTP/2FA/login user.",
       parameters: {
         type: "object",
         properties: {
@@ -1417,298 +1261,59 @@ const TOOL_DEFINITIONS = [
               "scroll",
               "type",
               "key",
-              "wait"
+              "wait",
             ],
-            description: "Jenis aksi komputer yang dijalankan.",
+            description: "Jenis aksi komputer virtual.",
           },
-          url: {
-            type: "string",
-            description: "URL website untuk action='open_url'.",
-          },
-          new_tab: {
-            type: "boolean",
-            description: "Jika true pada 'open_url', buka di tab baru tanpa menutup tab aktif.",
-          },
-          tab: {
-            type: "string",
-            description: "Nomor urut tab (1, 2, ...) atau kata kunci judul/URL untuk 'switch_tab' / 'close_tab'.",
-          },
-          element_id: {
-            type: "integer",
-            description: "Nomor elemen Set-of-Mark [1..N] dari screenshot terakhir untuk klik/hover super presisi tanpa menebak koordinat (diprioritaskan di atas x/y bila diisi).",
-          },
-          x: {
-            type: "number",
-            description: "Koordinat horizontal X di layar (0 sampai 1280) untuk click/double_click/right_click/move/drag/scroll.",
-          },
-          y: {
-            type: "number",
-            description: "Koordinat vertikal Y di layar (0 sampai 720) untuk click/double_click/right_click/move/drag/scroll.",
-          },
-          to_x: {
-            type: "number",
-            description: "Koordinat X tujuan akhir untuk action='drag'.",
-          },
-          to_y: {
-            type: "number",
-            description: "Koordinat Y tujuan akhir untuk action='drag'.",
-          },
-          text: {
-            type: "string",
-            description: "Teks yang diketik untuk action='type' atau langsung diketik setelah action='click' (atau label tombol untuk 'click_text').",
-          },
-          target_text: {
-            type: "string",
-            description: "Teks tombol, link, placeholder, atau label input yang ingin diklik pada action='click_text' (contoh: 'Sign in', 'Kirim Kode', 'Email').",
-          },
-          input_text: {
-            type: "string",
-            description: "Opsional untuk action='click_text': teks yang langsung diketik ke elemen setelah diklik.",
-          },
-          clear_first: {
-            type: "boolean",
-            description: "Jika true pada 'type' atau 'click', hapus isi kotak input sebelumnya (Ctrl+A + BackSpace) sebelum mengetik.",
-          },
-          press_enter: {
-            type: "boolean",
-            description: "Jika true pada 'type' atau 'click', tekan tombol Enter setelah selesai mengetik.",
-          },
-          key: {
-            type: "string",
-            description: "Nama tombol/shortcut X11 untuk action='key' (contoh: 'Return', 'Tab', 'Escape', 'BackSpace', 'ctrl+t', 'ctrl+w', 'ctrl+l', 'Page_Down').",
-          },
-          direction: {
-            type: "string",
-            enum: ["down", "up", "left", "right"],
-            description: "Arah gulir untuk action='scroll' (default: 'down').",
-          },
-          amount: {
-            type: "number",
-            description: "Jumlah step scroll untuk action='scroll' (default: 4).",
-          },
-          seconds: {
-            type: "number",
-            description: "Durasi tunggu dalam detik (1-30) untuk action='wait'.",
-          },
-          send_to_chat: {
-            type: "boolean",
-            description: "Kirim hasil screenshot layar ke chat Telegram user (default true untuk 'screenshot', false untuk aksi lainnya kecuali diminta).",
-          },
-          visual_focus: {
-            type: "string",
-            description: "Fokus elemen/area yang ingin diperiksa Vision pada layar.",
-          },
+          url: { type: "string", description: "URL untuk 'open_url'." },
+          new_tab: { type: "boolean", description: "Buka di tab baru pada 'open_url'." },
+          tab: { type: "string", description: "Nomor/kata kunci tab untuk 'switch_tab'/'close_tab'." },
+          element_id: { type: "integer", description: "ID elemen Set-of-Mark [1..N] dari screenshot terakhir." },
+          x: { type: "number", description: "Koordinat X (0..1280)." },
+          y: { type: "number", description: "Koordinat Y (0..720)." },
+          to_x: { type: "number", description: "Koordinat X tujuan 'drag'." },
+          to_y: { type: "number", description: "Koordinat Y tujuan 'drag'." },
+          text: { type: "string", description: "Teks yang diketik pada 'type'/'click'." },
+          target_text: { type: "string", description: "Label elemen yang diklik pada 'click_text'." },
+          input_text: { type: "string", description: "Teks yang langsung diketik setelah 'click_text'." },
+          clear_first: { type: "boolean", description: "Hapus isi input lama sebelum mengetik." },
+          press_enter: { type: "boolean", description: "Tekan Enter setelah mengetik." },
+          key: { type: "string", description: "Tombol/shortcut X11 untuk 'key' (misal 'Return', 'Tab', 'ctrl+l')." },
+          direction: { type: "string", enum: ["down", "up", "left", "right"], description: "Arah 'scroll'." },
+          amount: { type: "number", description: "Jumlah step 'scroll'." },
+          seconds: { type: "number", description: "Durasi tunggu (1-30s) untuk 'wait'." },
+          send_to_chat: { type: "boolean", description: "Kirim screenshot ke chat user." },
+          visual_focus: { type: "string", description: "Fokus pemeriksaan Vision pada layar." },
         },
         required: ["action"],
       },
     },
   },
 
-  // --- z) analyze_video_reference ---
-  {
-    type: "function",
-    function: {
-      name: "analyze_video_reference",
-      description:
-        "Menganalisis VIDEO REFERENSI di workspace (kiriman user atau hasil media_download) agar kamu bisa meniru " +
-        "gaya visualnya di Remotion. Tool menghasilkan: metadata (durasi, orientasi/rasio yang sudah dikoreksi " +
-        "rotasi, fps), ritme scene cut (potongan per 10 detik, rata-rata panjang shot), contact sheet frame " +
-        "yang tersimpan di artifacts/refsheets/ (bisa dikirim ke user dengan send_photo), dan SPEC GAYA VISUAL " +
-        "dari vision (palet, layout, tipografi, motion, tempo, rekomendasi struktur scene). WAJIB dipanggil " +
-        "sebelum menulis kode render_remotion_video ketika user meminta video 'seperti ini', 'niru gaya ini', " +
-        "atau melampirkan video referensi.",
-      parameters: {
-        type: "object",
-        properties: {
-          video_path: {
-            type: "string",
-            description: "Path video referensi di workspace (contoh: '/workspace/uploads/referensi.mp4' atau '/workspace/nama_video.mp4').",
-          },
-          focus: {
-            type: "string",
-            description: "Opsional. Aspek yang ingin ditekankan user (misal: 'warna dan tempo', 'gaya teksnya saja').",
-          },
-        },
-        required: ["video_path"],
-      },
-    },
-  },
-
-  // --- z2) process_session (Interactive PTY + send_stdin + Awaiting Prompt Detector) ---
-  {
-    type: "function",
-    function: {
-      name: "process_session",
-      description:
-        "Menjalankan & mengendalikan Sesi Terminal Interaktif (Pseudo-Terminal / PTY asli) di dalam sandbox Docker (ala Hermes & Codex PTY). " +
-        "Gunakan tool ini ketika perintah CLI bersifat INTERAKTIF (meminta konfirmasi [y/N], wizard npm/setup, prompt password/OTP/token, REPL, atau server hidup yang butuh dikirim Ctrl+C / input stdin). " +
-        "Otomatis mendeteksi saat proses berhenti menunggu input ('MENUNGGU INPUT STDIN') sehingga tidak hang menunggu timeout!",
-      parameters: {
-        type: "object",
-        properties: {
-          action: {
-            type: "string",
-            enum: ["start", "write", "poll", "list", "kill"],
-            description: "'start': buka PTY baru; 'write': ketik teks/tombol ke stdin; 'poll': baca output terbaru; 'list': daftar PTY aktif; 'kill': hentikan PTY.",
-          },
-          command: {
-            type: "string",
-            description: "Perintah shell yang dijalankan untuk action='start'.",
-          },
-          cwd: {
-            type: "string",
-            description: "Direktori kerja di dalam container untuk action='start' (default '/workspace').",
-          },
-          pty_id: {
-            type: "string",
-            description: "ID sesi PTY (misal 'pty1') untuk action='write', 'poll', atau 'kill'.",
-          },
-          input: {
-            type: "string",
-            description: "Teks yang diketik ke stdin pada action='write' (misal 'y', kode OTP, atau perintah REPL).",
-          },
-          key: {
-            type: "string",
-            enum: ["ctrl+c", "ctrl+d", "enter", "tab", "escape", "up", "down", "left", "right"],
-            description: "Opsional pada action='write': kirim tombol kontrol khusus (misal 'ctrl+c' untuk menghentikan proses).",
-          },
-          press_enter: {
-            type: "boolean",
-            description: "Jika true (default) pada action='write', otomatis akhiri 'input' dengan Enter (\\n).",
-          },
-          yield_ms: {
-            type: "number",
-            description: "Waktu tunggu pengumpulan output dalam milidetik (default 1500, maks 30000).",
-          },
-        },
-        required: ["action"],
-      },
-    },
-  },
-
-  // --- z3) execute_code_rpc (Programmatic Tool Calling / Multi-Tool Batch 1 Ronde) ---
-  {
-    type: "function",
-    function: {
-      name: "execute_code_rpc",
-      description:
-        "Programmatic Tool Calling (ala Hermes 'execute_code' & Anthropic PTC): menjalankan 1 skrip JavaScript (async) atau Python di dalam sandbox " +
-        "yang dapat MEMANGGIL BANYAK TOOL NROZ SECARA LOOP / PARALEL lewat objek global 'tools' (contoh JS: `const r = await Promise.all(urls.map(u => tools.read_url({ url: u }))); console.log(...)`, " +
-        "contoh Python: `res = tools.web_search(query='...')`), mengolah datanya di kode, dan mengembalikan rangkuman matang dalam SATU langkah saja! " +
-        "Sangat hemat waktu & token saat kamu perlu memeriksa banyak file/URL/API sekaligus.",
-      parameters: {
-        type: "object",
-        properties: {
-          language: {
-            type: "string",
-            enum: ["javascript", "python"],
-            description: "Bahasa skrip orkestrasi ('javascript' mendukung top-level await & Promise.all; 'python' mendukung pemanggilan sinkron mudah).",
-          },
-          code: {
-            type: "string",
-            description: "Kode sumber yang memanggil `tools.<nama_tool>({...})` lalu mencetak ringkasan akhir ke stdout.",
-          },
-          max_tool_calls: {
-            type: "number",
-            description: "Batas maksimal panggilan tool di dalam skrip ini (default 30, maks 60).",
-          },
-          timeout_seconds: {
-            type: "number",
-            description: "Batas waktu eksekusi skrip dalam detik (default 120, maks 300).",
-          },
-        },
-        required: ["language", "code"],
-      },
-    },
-  },
-
-  // --- z4) vision_analyze (Inspeksi Visual Gambar & Halaman PDF Lokal) ---
-  {
-    type: "function",
-    function: {
-      name: "vision_analyze",
-      description:
-        "Memeriksa secara VISUAL file gambar (.png, .jpg, .jpeg, .webp, .gif) atau merender halaman dokumen .pdf yang ada di /workspace menggunakan kemampuan Vision AI. " +
-        "SANGAT DIANJURKAN dipanggil untuk QA visual mandiri setelah kamu membuat grafik/poster/diagram/render Blender 3D (memastikan tidak ada teks terpotong/tumpang tindih sebelum dikirim ke user), atau untuk membaca PDF hasil scan/foto dokumen!",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Path gambar atau PDF di /workspace (contoh: '/workspace/artifacts/chart.png' atau 'uploads/invoice.pdf').",
-          },
-          question: {
-            type: "string",
-            description: "Fokus pemeriksaan atau pertanyaan spesifik tentang gambar tersebut.",
-          },
-          page: {
-            type: "number",
-            description: "Nomor halaman (1-based, default 1) khusus jika 'path' berupa file .pdf.",
-          },
-        },
-        required: ["path"],
-      },
-    },
-  },
-
-  // --- z5) extract_document (Ekstraktor Bersih PDF, DOCX, XLSX, PPTX, CSV) ---
-  {
-    type: "function",
-    function: {
-      name: "extract_document",
-      description:
-        "Mengekstrak teks dan tabel Markdown bersih dari file dokumen kantor di /workspace (.pdf, .docx, .xlsx, .xlsm, .pptx, .csv, .tsv) lengkap dengan penomoran halaman/sheet dan Spillover Guard untuk dokumen tebal.",
-      parameters: {
-        type: "object",
-        properties: {
-          path: {
-            type: "string",
-            description: "Path dokumen di /workspace (contoh: '/workspace/uploads/laporan.pdf' atau 'uploads/data.xlsx').",
-          },
-          start_page: {
-            type: "number",
-            description: "Opsional (khusus PDF): halaman awal pembacaan (default 1).",
-          },
-          end_page: {
-            type: "number",
-            description: "Opsional (khusus PDF): halaman akhir pembacaan (0 = sampai akhir).",
-          },
-          max_chars: {
-            type: "number",
-            description: "Kuota karakter langsung sebelum sisanya disimpan ke file Spillover (default 10000, maks 30000).",
-          },
-        },
-        required: ["path"],
-      },
-    },
-  },
-
-  // --- z6) tts_speak (Kirim Voice Note / Suara Natural Microsoft Edge Neural TTS) ---
   {
     type: "function",
     function: {
       name: "tts_speak",
       description:
-        "Mengubah teks menjadi suara manusia natural (Microsoft Edge Neural TTS) dan langsung mengirimkannya ke chat Telegram user sebagai Voice Note bulat (.ogg Opus) atau file Audio (.mp3). " +
-        "Gunakan saat user meminta dibalas dengan suara/VN, latihan pelafalan bahasa, membacakan ringkasan berita/cerita, atau membalas pesan suara user secara ekspresif.",
+        "Mengubah teks menjadi suara manusia natural (Microsoft Edge Neural TTS) dan mengirimkannya sebagai Voice Note Telegram (.ogg Opus) atau MP3.",
       parameters: {
         type: "object",
         properties: {
           text: {
             type: "string",
-            description: "Naskah kalimat bersih yang akan diucapkan (tanpa simbol Markdown kasar seperti ** atau ```).",
+            description: "Naskah kalimat bersih tanpa simbol Markdown kasar.",
           },
           voice: {
             type: "string",
-            description: "Pilihan suara: 'id-female' (Gadis, default), 'id-male' (Ardi), 'en-female' (Jenny), 'en-male' (Christopher), atau ID Edge TTS resmi lain (mis. 'ja-JP-NanamiNeural').",
+            description: "'id-female' (default), 'id-male', 'en-female', 'en-male', atau ID Edge TTS lain.",
           },
           as_voice_note: {
             type: "boolean",
-            description: "true (default) = kirim sebagai Voice Note Telegram bulat (.ogg Opus); false = kirim sebagai file musik/audio MP3.",
+            description: "true (default) = Voice Note bulat (.ogg Opus); false = file MP3.",
           },
           caption: {
             type: "string",
-            description: "Opsional. Caption singkat pendamping pesan suara.",
+            description: "Caption singkat opsional.",
           },
         },
         required: ["text"],
@@ -1716,28 +1321,26 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- z7) react_message (Reaksi Emoji Native Telegram) ---
   {
     type: "function",
     function: {
       name: "react_message",
       description:
-        "Memberikan reaksi emoji native Telegram (seperti 👍, ❤, 🔥, 🎉, 👏, 🤩, 🤔, 👀, 💯, ⚡, 🙏, 🫡, 🤝, 🥰, 🤣, 😎) langsung pada pesan user! " +
-        "Gunakan secara natural untuk mengapresiasi ide bagus user, menandai pesan sedang ditangani (👀/🫡), atau merayakan keberhasilan (🔥/🎉).",
+        "Memberikan reaksi emoji native Telegram (👍, ❤, 🔥, 🎉, 👏, 🤩, 🤔, 👀, 💯, ⚡, 🙏, 🫡, 🤝, 🥰, 🤣, 😎) pada pesan user.",
       parameters: {
         type: "object",
         properties: {
           emoji: {
             type: "string",
-            description: "Satu emoji reaksi resmi Telegram, contoh: '🔥', '👍', '❤', '🎉', '🫡', '👀', '🥰'.",
+            description: "Satu emoji reaksi resmi Telegram.",
           },
           message_id: {
             type: "number",
-            description: "Opsional. ID pesan spesifik yang diberi reaksi (kosongkan untuk otomatis bereaksi ke pesan terakhir user).",
+            description: "Opsional. ID pesan spesifik (kosongkan untuk pesan terakhir user).",
           },
           is_big: {
             type: "boolean",
-            description: "Opsional. Set true untuk menampilkan animasi reaksi besar.",
+            description: "Opsional. Animasi reaksi besar.",
           },
         },
         required: ["emoji"],
@@ -1745,70 +1348,288 @@ const TOOL_DEFINITIONS = [
     },
   },
 
-  // --- z8) skills_hub (Pencarian, Security Guard Audit, & Instalasi Skill GitHub) ---
+  {
+    type: "function",
+    function: {
+      name: "search_knowledge",
+      description:
+        "Pencarian SEMANTIK (RAG pgvector) atas dokumen upload user, pengetahuan tersimpan ('save_knowledge'), dan arsip percakapan masa lalu berdasarkan makna.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: {
+            type: "string",
+            description: "Pertanyaan atau topik yang dicari secara semantik.",
+          },
+          source: {
+            type: "string",
+            description: "Filter sumber opsional: 'upload', 'chat', 'note', atau kosong untuk semua.",
+          },
+          limit: {
+            type: "number",
+            description: "Jumlah hasil maksimal (default 6, maks 20).",
+          },
+        },
+        required: ["query"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "save_knowledge",
+      description:
+        "Menyimpan informasi penting, dokumentasi API, atau rangkuman riset ke database memori semantik (RAG pgvector) lintas topik.",
+      parameters: {
+        type: "object",
+        properties: {
+          title: {
+            type: "string",
+            description: "Judul pengetahuan.",
+          },
+          content: {
+            type: "string",
+            description: "Isi lengkap catatan yang diindeks.",
+          },
+        },
+        required: ["title", "content"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "record_decision",
+      description: "Mencatat keputusan/pilihan user ke .memory/decisions.md (alias khusus untuk tool 'memory' target='decisions').",
+      parameters: {
+        type: "object",
+        properties: {
+          decision: { type: "string", description: "Inti keputusan user." },
+          category: { type: "string", description: "Kategori keputusan." },
+          supersedes: { type: "number", description: "Opsional. Nomor #ID keputusan lama yang digantikan." },
+        },
+        required: ["decision"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "forget_decision",
+      description: "Mencabut keputusan lama berdasarkan nomor #ID di .memory/decisions.md.",
+      parameters: {
+        type: "object",
+        properties: {
+          id: { type: "number", description: "Nomor #ID keputusan yang dicabut." },
+          reason: { type: "string", description: "Alasan pencabutan opsional." },
+        },
+        required: ["id"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "update_project_context",
+      description: "Memperbarui ringkasan status proyek terkini di .memory/project_context.md.",
+      parameters: {
+        type: "object",
+        properties: {
+          summary: { type: "string", description: "Ringkasan 1-3 kalimat status proyek." },
+          active_files: { type: "array", items: { type: "string" }, description: "Daftar file aktif." },
+          active_services: { type: "string", description: "Layanan/port yang sedang berjalan." },
+          status: { type: "string", description: "Fase proyek saat ini." },
+        },
+        required: ["summary"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "search_raw_memory",
+      description: "Mencari kata kunci persis pada arsip obrolan mentah masa lalu di .memory/raw/.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Kata kunci pencarian arsip chat." },
+          limit: { type: "number", description: "Batas hasil (default: 5, maks: 20)." },
+        },
+        required: ["query"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "save_skill",
+      description:
+        "Menyimpan SOP teknis, resep coding, atau workflow yang terbukti berhasil ke pustaka skill /workspace/skills/.",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string", description: "Nama unik skill dalam snake_case." },
+          description: { type: "string", description: "Deskripsi singkat kapan skill ini dipakai." },
+          content: { type: "string", description: "Panduan lengkap dalam format Markdown." },
+        },
+        required: ["name", "description", "content"],
+      },
+    },
+  },
+
   {
     type: "function",
     function: {
       name: "skills_hub",
       description:
-        "Mengelola pustaka keahlian eksternal (Skills Hub ala Hermes): mencari repositori SKILL.md publik di GitHub, mengaudit keamanan skill dari ancaman Prompt Injection / pencurian kredensial / eksekusi jahat, serta meng-install skill baru langsung ke /workspace/skills/.",
+        "Mencari, mengaudit keamanan (anti-prompt-injection), meng-install, atau menghapus SKILL.md eksternal dari GitHub ke /workspace/skills/.",
       parameters: {
         type: "object",
         properties: {
-          action: {
-            type: "string",
-            enum: ["search", "install", "audit", "remove"],
-            description: "Jenis operasi Skills Hub.",
-          },
-          query: {
-            type: "string",
-            description: "Kata kunci pencarian skill untuk action='search'.",
-          },
-          source: {
-            type: "string",
-            description: "Sumber instalasi untuk action='install' (contoh: 'anthropics/skills/skills/pdf' atau URL HTTPS ke SKILL.md).",
-          },
-          name: {
-            type: "string",
-            description: "Nama lokal skill untuk 'install' (opsional), 'audit', atau 'remove'.",
-          },
-          content: {
-            type: "string",
-            description: "Opsional untuk action='audit': teks mentah SKILL.md yang ingin diperiksa keamanannya.",
-          },
+          action: { type: "string", enum: ["search", "install", "audit", "remove"], description: "Operasi Skills Hub." },
+          query: { type: "string", description: "Kata kunci untuk 'search'." },
+          source: { type: "string", description: "Repo/path atau URL HTTPS SKILL.md untuk 'install'." },
+          name: { type: "string", description: "Nama lokal skill." },
+          content: { type: "string", description: "Teks mentah SKILL.md untuk 'audit'." },
         },
         required: ["action"],
       },
     },
   },
+];
 
-  // --- z9) tool_search (Pencarian Katalog Tool & Lazy MCP Loader) ---
+const TOOL_DEFINITIONS = [...CORE_TOOL_DEFINITIONS, ...DEFERRED_TOOL_DEFINITIONS];
+const DEFERRED_BUILTIN_TOOL_NAMES = new Set(DEFERRED_TOOL_DEFINITIONS.map((d) => d.function.name));
+
+// Sesi -> Set nama tool builtin deferred yang telah diaktifkan (append-only selama sesi hidup agar prompt-cache stabil)
+const activatedBuiltinBySession = new Map();
+
+function isDeferSpecialistToolsEnabled() {
+  return String(process.env.DEFER_SPECIALIST_TOOLS || "on").trim().toLowerCase() !== "off";
+}
+
+function activateBuiltinToolsForSession(sessionId, toolNames = []) {
+  const sid = String(sessionId || "default");
+  if (!activatedBuiltinBySession.has(sid)) {
+    activatedBuiltinBySession.set(sid, new Set());
+  }
+  const set = activatedBuiltinBySession.get(sid);
+  for (const raw of toolNames) {
+    const name = String(raw || "").trim();
+    if (name && DEFERRED_BUILTIN_TOOL_NAMES.has(name)) {
+      set.add(name);
+    }
+  }
+  return Array.from(set);
+}
+
+function clearActivatedBuiltinToolsForSession(sessionId) {
+  if (!sessionId) {
+    activatedBuiltinBySession.clear();
+    return;
+  }
+  activatedBuiltinBySession.delete(String(sessionId));
+}
+
+function getActiveBuiltinToolDefinitions(sessionId = null) {
+  if (!isDeferSpecialistToolsEnabled()) {
+    return TOOL_DEFINITIONS;
+  }
+  if (!sessionId) {
+    return CORE_TOOL_DEFINITIONS;
+  }
+  const activeSet = activatedBuiltinBySession.get(String(sessionId));
+  if (!activeSet || activeSet.size === 0) {
+    return CORE_TOOL_DEFINITIONS;
+  }
+  const extra = DEFERRED_TOOL_DEFINITIONS.filter((d) => activeSet.has(d.function.name));
+  return extra.length > 0 ? [...CORE_TOOL_DEFINITIONS, ...extra] : CORE_TOOL_DEFINITIONS;
+}
+
+const KEYWORD_ACTIVATION_RULES = [
   {
-    type: "function",
-    function: {
-      name: "tool_search",
-      description:
-        "Mencari daftar tool bawaan maupun tool dari server MCP (termasuk mengaktifkan otomatis tool MCP yang ditunda/deferred untuk sesi ini) berdasarkan kata kunci kemampuan.",
-      parameters: {
-        type: "object",
-        properties: {
-          query: {
-            type: "string",
-            description: "Kata kunci kemampuan atau nama tool yang dicari (kosongkan untuk melihat daftar teratas).",
-          },
-          activate: {
-            type: "boolean",
-            description: "Jika true (default), otomatis aktifkan tool MCP deferred yang cocok untuk sesi ini.",
-          },
-          limit: {
-            type: "number",
-            description: "Jumlah hasil maksimal (default 10, maks 25).",
-          },
-        },
-        required: [],
-      },
-    },
+    re: /\b(video|remotion|animasi|animation|motion|reels|shorts|subtitle|kinetic|voiceover|narasi|three\.?js|3d|blender)\b/i,
+    builtin: ["render_remotion_video", "analyze_video_reference", "vision_analyze"],
+  },
+  {
+    re: /\b(unduh|download|yt-dlp|youtube\.com|youtu\.be|tiktok\.com|instagram\.com|twitter\.com|x\.com)\b/i,
+    builtin: ["media_download"],
+  },
+  {
+    re: /\b(suara|voice\s*note|\bvn\b|tts|ucapkan|bacakan|reaksi|react_message|emoji)\b/i,
+    builtin: ["tts_speak", "react_message"],
+  },
+  {
+    re: /\b(ingatkan|reminder|pengingat|jadwal|schedule|berkala|rutin|tiap\s+(?:pagi|hari|minggu|jam)|pantau|watchdog|monitoring|uptime|self[- ]?healing)\b/i,
+    builtin: ["create_reminder", "create_watchdog", "schedule_agent_task"],
+  },
+  {
+    re: /\b(pdf|docx|xlsx|xlsm|excel|pptx|powerpoint|csv|tsv|dokumen|invoice|kontrak|scan|ocr|vision|gambar|foto|poster|chart|diagram|infografis|uploads\/)\b/i,
+    builtin: ["vision_analyze", "extract_document"],
+  },
+  {
+    re: /\b(browser|playwright|chromium|desktop|novnc|komputer\s+virtual|gui|login|oauth|otp|2fa|isi\s+form|scrape|scraping|cloudflare\s+tunnel|web\s+preview|start_web_preview|link\s+publik|ekspos\s+port)\b/i,
+    builtin: ["computer_use", "start_web_preview"],
+    mcpServers: ["browser"],
+  },
+  {
+    re: /\b(\brag\b|knowledge|pengetahuan|dokumen\s+lama|minggu\s+lalu|kemarin|arsip\s+chat|riwayat\s+obrolan|record_decision|keputusan)\b/i,
+    builtin: [
+      "search_knowledge",
+      "save_knowledge",
+      "search_raw_memory",
+      "record_decision",
+      "forget_decision",
+      "update_project_context",
+    ],
+  },
+  {
+    re: /\b(save_skill|skills_hub|install\s+skill|\/learn|ingat\s+cara\s+ini|system_info|kondisi\s+vps|cek\s+(?:ram|cpu|disk\s+vps))\b/i,
+    builtin: ["save_skill", "skills_hub", "system_info"],
   },
 ];
 
-module.exports = { TOOL_DEFINITIONS };
+/**
+ * Memindai teks pesan user / subagent task dan secara otomatis mengaktifkan tool deferred yang relevan
+ * untuk sesi tersebut sebelum ronde LLM dimulai (zero extra round-trip!).
+ */
+function autoActivateDeferredToolsForText(sessionId, text) {
+  const raw = String(text || "").trim();
+  if (!sessionId || !raw) return { builtin: [], mcpServers: [] };
+
+  const builtinSet = new Set();
+  const mcpServerSet = new Set();
+
+  for (const rule of KEYWORD_ACTIVATION_RULES) {
+    if (rule.re.test(raw)) {
+      for (const b of rule.builtin || []) builtinSet.add(b);
+      for (const s of rule.mcpServers || []) mcpServerSet.add(s);
+    }
+  }
+
+  const builtin = Array.from(builtinSet);
+  if (builtin.length > 0) {
+    activateBuiltinToolsForSession(sessionId, builtin);
+  }
+  return {
+    builtin,
+    mcpServers: Array.from(mcpServerSet),
+  };
+}
+
+module.exports = {
+  TOOL_DEFINITIONS,
+  CORE_TOOL_DEFINITIONS,
+  DEFERRED_TOOL_DEFINITIONS,
+  DEFERRED_BUILTIN_TOOL_NAMES,
+  getActiveBuiltinToolDefinitions,
+  activateBuiltinToolsForSession,
+  clearActivatedBuiltinToolsForSession,
+  autoActivateDeferredToolsForText,
+};

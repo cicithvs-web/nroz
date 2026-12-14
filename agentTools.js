@@ -27,7 +27,13 @@
 
 const mcpManager = require("./mcpManager.js");
 const { runSubagent, runParallelSubagents, toolManageWorktree } = require("./subagentManager.js");
-const { TOOL_DEFINITIONS } = require("./tools/definitions");
+const {
+  TOOL_DEFINITIONS,
+  CORE_TOOL_DEFINITIONS,
+  DEFERRED_TOOL_DEFINITIONS,
+  getActiveBuiltinToolDefinitions,
+  autoActivateDeferredToolsForText
+} = require("./tools/definitions");
 const { describeToolCall } = require("./tools/describe");
 const shell = require("./tools/shell");
 const processSession = require("./tools/processSession");
@@ -76,6 +82,11 @@ async function toolDelegateTask({
 }) {
   if (!task) return "❌ Parameter 'task' (instruksi tugas) wajib diisi.";
   const safeRole = role || "general";
+  const sid = sessionId || "default";
+  const act = autoActivateDeferredToolsForText(sid, `${safeRole} ${role_description || ""} ${task}`);
+  if (act.mcpServers.length > 0 && typeof mcpManager.activateMcpServerForSession === "function") {
+    for (const s of act.mcpServers) mcpManager.activateMcpServerForSession(sid, s);
+  }
   try {
     const res = await runSubagent({
       role: safeRole,
@@ -85,7 +96,7 @@ async function toolDelegateTask({
       modelOverride: model_override || null,
       useWorktree: Boolean(use_worktree),
       worktreeRepo: worktree_repo || "/workspace/work",
-      sessionId: sessionId || "default",
+      sessionId: sid,
       chatId,
       threadId,
       bot,
@@ -95,7 +106,7 @@ async function toolDelegateTask({
       shouldAbort,
       onProgress: onSubagentProgress,
       executeTool,
-      allToolDefinitions: getAllToolDefinitions(sessionId)
+      allToolDefinitions: getAllToolDefinitions(sid)
     });
 
     const resumeTag = res.agentId ? ` [ID: ${res.agentId}${res.resumed ? " · dilanjutkan" : " · bisa dilanjutkan via resume_id"}]` : "";
@@ -127,12 +138,18 @@ async function toolDelegateParallelTasks({
   if (!Array.isArray(tasks) || tasks.length === 0) {
     return "❌ Parameter 'tasks' wajib berupa array berisi minimal 1 objek { role, task }.";
   }
+  const sid = sessionId || "default";
+  const combinedTaskText = tasks.map((t) => `${t?.role || ""} ${t?.role_description || ""} ${t?.task || ""}`).join("\n");
+  const act = autoActivateDeferredToolsForText(sid, combinedTaskText);
+  if (act.mcpServers.length > 0 && typeof mcpManager.activateMcpServerForSession === "function") {
+    for (const s of act.mcpServers) mcpManager.activateMcpServerForSession(sid, s);
+  }
   try {
     const results = await runParallelSubagents({
       tasks,
       useWorktree: Boolean(use_worktree),
       worktreeRepo: worktree_repo || "/workspace/work",
-      sessionId: sessionId || "default",
+      sessionId: sid,
       chatId,
       threadId,
       bot,
@@ -141,7 +158,7 @@ async function toolDelegateParallelTasks({
       shouldAbort,
       onProgress: onSubagentProgress,
       executeTool,
-      allToolDefinitions: getAllToolDefinitions(sessionId)
+      allToolDefinitions: getAllToolDefinitions(sid)
     });
 
     const blocks = results.map((res, idx) => {
@@ -163,6 +180,20 @@ async function toolDelegateParallelTasks({
 }
 
 const TOOL_HANDLERS = {
+  // --- DeepSeek Harness (`dsh`) Core Coding & Execution Tools ---
+  read: files.toolRead,
+  write: files.toolWrite,
+  edit: files.toolEdit,
+  glob: files.toolGlob,
+  grep: files.toolGrep,
+  bash: shell.toolBash,
+  job_output: shell.toolJobOutput,
+  job_list: shell.toolJobList,
+  job_kill: shell.toolJobKill,
+  lsp: codeIntel.toolCodeIntel,
+  todo_write: todo.toolTodoList,
+
+  // --- Backward-Compatible & Specialist Tool Handlers ---
   run_command: shell.toolRunCommand,
   check_command_output: shell.toolCheckCommandOutput,
   wait_command_output: shell.toolWaitCommandOutput,
@@ -214,7 +245,7 @@ const TOOL_HANDLERS = {
 };
 
 function getAllToolDefinitions(sessionId = null) {
-  return [...TOOL_DEFINITIONS, ...mcpManager.getMcpToolDefinitions(sessionId)];
+  return [...getActiveBuiltinToolDefinitions(sessionId), ...mcpManager.getMcpToolDefinitions(sessionId)];
 }
 
 const CONTEXT_KEYS = [
@@ -290,6 +321,8 @@ async function executeTool(name, args, context = {}) {
 
 module.exports = {
   TOOL_DEFINITIONS,
+  CORE_TOOL_DEFINITIONS,
+  DEFERRED_TOOL_DEFINITIONS,
   getAllToolDefinitions,
   executeTool,
   describeToolCall

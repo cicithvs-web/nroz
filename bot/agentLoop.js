@@ -31,6 +31,7 @@ const {
 const { formatTodoDetailsForTelegram } = require("../tools/todo");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
+const { activateSessionToolsFromUserText } = require("./prompt");
 
 // Sesi AI yang sedang berjalan (untuk /stop & tombol Stop native): sessionId -> { cancelled, abort }
 const activeTurnSessions = new Map();
@@ -42,6 +43,11 @@ const SHOW_STEPS_ON = (process.env.RICH_SHOW_STEPS || "on").toLowerCase() !== "o
 
 /** Tool baca/query independen yang aman dijalankan serentak (Promise.all) dalam satu langkah. */
 const PARALLEL_SAFE_TOOLS = new Set([
+  "read",
+  "glob",
+  "grep",
+  "lsp",
+  "job_list",
   "file_read",
   "file_list",
   "code_search",
@@ -171,7 +177,24 @@ function firstResultLine(result) {
 }
 
 // Argumen kunci per langkah untuk jejak kerja (path lengkap, perintah, URL), karena `desc` hanya nama file.
-const TRACE_ARG_KEYS = ["path", "file", "file_path", "target_path", "command", "cmd", "url", "query", "pattern", "start_line", "pid", "name"];
+const TRACE_ARG_KEYS = [
+  "path",
+  "file",
+  "file_path",
+  "target_path",
+  "workdir",
+  "command",
+  "cmd",
+  "url",
+  "query",
+  "pattern",
+  "include",
+  "offset",
+  "start_line",
+  "job_id",
+  "pid",
+  "name"
+];
 
 function traceArgs(fnArgs) {
   if (!fnArgs || typeof fnArgs !== "object") return "";
@@ -340,6 +363,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     const combinedText = batch
       .map((b, idx) => (batch.length > 1 ? `(${idx + 1}) ${b.text}` : b.text))
       .join("\n\n");
+    activateSessionToolsFromUserText(sessionId, combinedText);
     const preview = combinedText.replace(/\s+/g, " ").slice(0, 90);
 
     stepIndex++;

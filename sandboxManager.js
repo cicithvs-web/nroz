@@ -559,10 +559,16 @@ function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
   fs.mkdirSync(bgDir, { recursive: true });
 
   const logPath = path.join(bgDir, `${jobId}.log`);
+  const outPath = path.join(bgDir, `${jobId}.out`);
+  const errPath = path.join(bgDir, `${jobId}.err`);
   const exitPath = path.join(bgDir, `${jobId}.exit`);
   const scriptPath = path.join(bgDir, `${jobId}.sh`);
-  try { fs.unlinkSync(exitPath); } catch (_) {}
+  for (const p of [exitPath, outPath, errPath]) {
+    try { fs.unlinkSync(p); } catch (_) {}
+  }
   fs.writeFileSync(logPath, "");
+  fs.writeFileSync(outPath, "");
+  fs.writeFileSync(errPath, "");
   fs.writeFileSync(
     scriptPath,
     `#!/usr/bin/env bash\n` +
@@ -570,17 +576,35 @@ function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
       `${command}\n`
   );
 
-  const wrapper =
-    `echo $$ > /workspace/.bg/${jobId}.pid; ` +
-    `bash /workspace/.bg/${jobId}.sh > /workspace/.bg/${jobId}.log 2>&1; ` +
-    `echo $? > /workspace/.bg/${jobId}.exit`;
+  const wrapper = options.separateStreams
+    ? `echo $$ > /workspace/.bg/${jobId}.pid; ` +
+      `bash /workspace/.bg/${jobId}.sh > /workspace/.bg/${jobId}.out 2> /workspace/.bg/${jobId}.err; ` +
+      `echo $? > /workspace/.bg/${jobId}.exit`
+    : `echo $$ > /workspace/.bg/${jobId}.pid; ` +
+      `bash /workspace/.bg/${jobId}.sh > /workspace/.bg/${jobId}.log 2>&1; ` +
+      `echo $? > /workspace/.bg/${jobId}.exit`;
 
+  const sandboxCwd = toSandboxCwd(options.cwd || "/workspace");
   const nicePrefix = options.lowPriority ? ["nice", "-n", "10", "ionice", "-c2", "-n7"] : [];
-  execFileSync("docker", ["exec", "-d", "-w", "/workspace", containerName, ...nicePrefix, "bash", "-c", wrapper], {
+  execFileSync("docker", ["exec", "-d", "-w", sandboxCwd, containerName, ...nicePrefix, "bash", "-c", wrapper], {
     stdio: ["pipe", "pipe", "pipe"]
   });
 
-  return { logPath, exitPath };
+  return { logPath: options.separateStreams ? outPath : logPath, outPath, errPath, exitPath };
+}
+
+function isSandboxRunning(sessionId) {
+  const containerName = getSafeContainerName(sessionId);
+  try {
+    const out = execFileSync("docker", ["inspect", "-f", "{{.State.Running}}", containerName], {
+      encoding: "utf-8",
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 3000
+    }).trim();
+    return out === "true";
+  } catch (_) {
+    return false;
+  }
 }
 
 function killBackgroundJob(sessionId, jobId) {
@@ -800,6 +824,7 @@ module.exports = {
   execInSandboxAsync,
   startBackgroundInSandbox,
   killBackgroundJob,
+  isSandboxRunning,
   getSafeSessionId,
   getSessionWorkspace,
   getSessionBrowserProfileDir,

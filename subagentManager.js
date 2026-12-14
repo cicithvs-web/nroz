@@ -27,6 +27,21 @@ const { discoverRepoInstructions } = require("./workspaceMemoryManager");
 const { writeTextAtomic } = require("./lib/atomicFile");
 
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
+  // DeepSeek Harness Coding Tools
+  "read",
+  "write",
+  "edit",
+  "apply_patch",
+  "glob",
+  "grep",
+  "lsp",
+  "bash",
+  "job_output",
+  "job_list",
+  "job_kill",
+  "todo_write",
+  "tool_search",
+  // Backward-compatible & Specialist Subagent Tools
   "run_command",
   "check_command_output",
   "wait_command_output",
@@ -35,7 +50,6 @@ const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "file_read",
   "file_write",
   "file_edit",
-  "apply_patch",
   "file_list",
   "code_search",
   "code_intel",
@@ -63,6 +77,12 @@ const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
 ]);
 
 const SUBAGENT_PARALLEL_SAFE_TOOLS = new Set([
+  "read",
+  "glob",
+  "grep",
+  "lsp",
+  "job_list",
+  "tool_search",
   "file_read",
   "file_list",
   "code_search",
@@ -139,30 +159,73 @@ function scopePathToWorktree(rawPath, worktreeInfo) {
   return p;
 }
 
+function rewritePatchPathsToWorktree(patchText, worktreeInfo) {
+  return patchText
+    .replace(
+      /^(\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*)(.+)$/gm,
+      (_, prefix, fp) => `${prefix}${scopePathToWorktree(fp, worktreeInfo)}`
+    )
+    .replace(
+      /^(\*\*\*\s*Move\s+File:\s*)(.+?)(\s*->\s*)(.+)$/gm,
+      (_, p1, src, arrow, dst) =>
+        `${p1}${scopePathToWorktree(src, worktreeInfo)}${arrow}${scopePathToWorktree(dst, worktreeInfo)}`
+    )
+    .replace(
+      /^(\*\*\*\s*Move\s+to:\s*)(.+)$/gim,
+      (_, prefix, dst) => `${prefix}${scopePathToWorktree(dst, worktreeInfo)}`
+    );
+}
+
 function scopeToolArgsToWorktree(fnName, fnArgs, worktreeInfo) {
   if (!worktreeInfo || !fnArgs || typeof fnArgs !== "object") return fnArgs;
   const out = { ...fnArgs };
+  if (fnName === "bash") {
+    if (out.workdir) out.workdir = scopePathToWorktree(out.workdir, worktreeInfo);
+    else if (out.cwd) out.cwd = scopePathToWorktree(out.cwd, worktreeInfo);
+    else out.workdir = worktreeInfo.sandboxWorktreePath;
+    return out;
+  }
   if (fnName === "run_command" || fnName === "process_session") {
     out.cwd = out.cwd ? scopePathToWorktree(out.cwd, worktreeInfo) : worktreeInfo.sandboxWorktreePath;
     return out;
   }
-  if (["file_read", "file_write", "file_edit", "file_list", "code_search", "code_intel", "workspace_undo"].includes(fnName)) {
+  if (
+    [
+      "read",
+      "write",
+      "edit",
+      "glob",
+      "grep",
+      "lsp",
+      "file_read",
+      "file_write",
+      "file_edit",
+      "file_list",
+      "code_search",
+      "code_intel",
+      "workspace_undo"
+    ].includes(fnName)
+  ) {
+    if (out.file_path) out.file_path = scopePathToWorktree(out.file_path, worktreeInfo);
+    if (out.filePath) out.filePath = scopePathToWorktree(out.filePath, worktreeInfo);
     if (out.path) out.path = scopePathToWorktree(out.path, worktreeInfo);
-    else if (fnName === "file_list" || fnName === "code_search") out.path = worktreeInfo.sandboxWorktreePath;
+    else if (
+      !out.file_path &&
+      !out.filePath &&
+      ["glob", "grep", "file_list", "code_search", "code_intel", "lsp"].includes(fnName)
+    ) {
+      out.path = worktreeInfo.sandboxWorktreePath;
+    }
     if (out.dir) out.dir = scopePathToWorktree(out.dir, worktreeInfo);
     return out;
   }
-  if (fnName === "apply_patch" && typeof out.patch === "string") {
-    out.patch = out.patch.replace(
-      /^(\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*)(.+)$/gm,
-      (_, prefix, fp) => `${prefix}${scopePathToWorktree(fp, worktreeInfo)}`
-    ).replace(
-      /^(\*\*\*\s*Move\s+File:\s*)(.+?)(\s*->\s*)(.+)$/gm,
-      (_, p1, src, arrow, dst) => `${p1}${scopePathToWorktree(src, worktreeInfo)}${arrow}${scopePathToWorktree(dst, worktreeInfo)}`
-    ).replace(
-      /^(\*\*\*\s*Move\s+to:\s*)(.+)$/gim,
-      (_, prefix, dst) => `${prefix}${scopePathToWorktree(dst, worktreeInfo)}`
-    );
+  if (fnName === "apply_patch") {
+    if (typeof out.input === "string") {
+      out.input = rewritePatchPathsToWorktree(out.input, worktreeInfo);
+    }
+    if (typeof out.patch === "string") {
+      out.patch = rewritePatchPathsToWorktree(out.patch, worktreeInfo);
+    }
   }
   return out;
 }
@@ -753,8 +816,8 @@ function getSubagentSystemPrompt(role, roleDescription = null, worktreeInfo = nu
     "- artifacts/ : tempat menyimpan file hasil jadi final\n" +
     wtBlock +
     "\nATURAN MUTLAK:\n" +
-    "1. Kerjakan tugas secara mandiri dan tuntas menggunakan tools yang tersedia (utamakan apply_patch / file_edit untuk bedah kode, dan todo_list untuk tugas multi-langkah).\n" +
-    "2. Jangan pernah menulis placeholder seperti '// TODO' atau '// tambahkan di sini'. Tulis kode/konten yang lengkap.\n" +
+    "1. Kerjakan tugas secara mandiri dan tuntas menggunakan tools DeepSeek Harness (glob/grep/code_intel untuk eksplorasi, read sebelum mengedit, edit / apply_patch untuk bedah kode, bash + job_output untuk eksekusi & tes, serta todo_list untuk tugas multi-langkah).\n" +
+    "2. Jangan pernah menulis placeholder seperti '// TODO' atau '// tambahkan di sini'. Tulis kode/konten yang lengkap dan jalankan code_intel(diagnostics) / bash test sebelum melapor.\n" +
     "3. Setelah tugas selesai tuntas, berikan laporan akhir yang padat, jelas, dan faktual tentang apa yang telah kamu kerjakan (file yang dibuat, status pengujian, dan instruksi selanjutnya untuk Lead Agent).\n";
 
   const lower = cleanRole.toLowerCase();
@@ -1111,8 +1174,8 @@ async function runSubagent({
 
       let toolResult = "";
       try {
-        // Isolasi todo_list subagent agar tidak menimpa todo_list Lead Agent
-        const effectiveSid = fnName === "todo_list" ? subSessionScope : sessionId;
+        // Isolasi todo_list / todo_write subagent agar tidak menimpa todo_list Lead Agent
+        const effectiveSid = fnName === "todo_list" || fnName === "todo_write" ? subSessionScope : sessionId;
         toolResult = await executeTool(fnName, fnArgs, {
           sessionId: effectiveSid,
           chatId,

@@ -342,6 +342,16 @@ function activateMcpToolsForSession(sessionId, toolNames = []) {
   return Array.from(set);
 }
 
+function activateMcpServerForSession(sessionId, serverName) {
+  const target = String(serverName || "").trim();
+  if (!target) return [];
+  const names = mcpCatalogEntries
+    .filter((e) => e.serverName === target && e.deferred)
+    .map((e) => e.name);
+  if (names.length === 0) return [];
+  return activateMcpToolsForSession(sessionId, names);
+}
+
 /**
  * Mengecek apakah tool tertentu disediakan oleh MCP
  * @param {string} name
@@ -522,6 +532,7 @@ module.exports = {
   getMcpToolDefinitions,
   getAllRegisteredMcpTools,
   activateMcpToolsForSession,
+  activateMcpServerForSession,
   hasMcpTool,
   callMcpTool,
   analyzeScreenshotWithVision,

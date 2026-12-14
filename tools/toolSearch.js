@@ -9,7 +9,11 @@
  */
 
 const mcpManager = require("../mcpManager.js");
-const { TOOL_DEFINITIONS } = require("./definitions");
+const {
+  TOOL_DEFINITIONS,
+  DEFERRED_BUILTIN_TOOL_NAMES,
+  activateBuiltinToolsForSession
+} = require("./definitions");
 
 async function toolSearchCatalog(args = {}) {
   const query = String(args.query || "").trim().toLowerCase();
@@ -24,7 +28,7 @@ async function toolSearchCatalog(args = {}) {
     allEntries.push({
       name: def.function.name,
       source: "builtin",
-      deferred: false,
+      deferred: DEFERRED_BUILTIN_TOOL_NAMES.has(def.function.name),
       description: def.function.description || "",
       parameters: def.function.parameters || {}
     });
@@ -66,11 +70,23 @@ async function toolSearchCatalog(args = {}) {
   }
 
   const activatedNames = [];
-  if (activate && typeof mcpManager.activateMcpToolsForSession === "function") {
-    const toActivate = scored.filter((s) => s.entry.deferred).map((s) => s.entry.name);
-    if (toActivate.length > 0) {
-      mcpManager.activateMcpToolsForSession(sessionId, toActivate);
-      activatedNames.push(...toActivate);
+  if (activate) {
+    const builtinToActivate = scored
+      .filter((s) => s.entry.deferred && s.entry.source === "builtin")
+      .map((s) => s.entry.name);
+    if (builtinToActivate.length > 0) {
+      activateBuiltinToolsForSession(sessionId, builtinToActivate);
+      activatedNames.push(...builtinToActivate);
+    }
+
+    if (typeof mcpManager.activateMcpToolsForSession === "function") {
+      const mcpToActivate = scored
+        .filter((s) => s.entry.deferred && s.entry.source !== "builtin")
+        .map((s) => s.entry.name);
+      if (mcpToActivate.length > 0) {
+        mcpManager.activateMcpToolsForSession(sessionId, mcpToActivate);
+        activatedNames.push(...mcpToActivate);
+      }
     }
   }
 
@@ -84,7 +100,7 @@ async function toolSearchCatalog(args = {}) {
 
   const activatedNote =
     activatedNames.length > 0
-      ? `\n\n⚡ _Tool MCP deferred berikut otomatis diaktifkan untuk sesi ini: ${activatedNames.join(", ")}_`
+      ? `\n\n⚡ _Tool deferred berikut otomatis diaktifkan untuk sesi ini: ${activatedNames.join(", ")}_`
       : "";
 
   return (

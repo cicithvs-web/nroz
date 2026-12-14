@@ -407,8 +407,8 @@ function registerHandlers(bot) {
               `• Folder kerja sandbox: \`/workspace/work/\`\n` +
               `• Instruksi user: ${prompt || "Periksa dan kelola isi ZIP ini."}\n\n` +
               `Instruksi AI Agent: File ZIP mentah tersimpan di \`/workspace/uploads/${safeName}\`. ` +
-              `Ekstrak ke folder kerja (contoh: \`unzip -o "/workspace/uploads/${safeName}" -d "/workspace/work"\`), ` +
-              `lalu periksa daftar filenya dengan \`file_list\`, baca isinya dengan \`file_read\`, jalankan pengujian kode di \`/workspace/work\`, ` +
+              `Ekstrak ke folder kerja dengan \`bash\` (contoh: \`unzip -o "/workspace/uploads/${safeName}" -d "/workspace/work"\`), ` +
+              `lalu periksa daftar filenya dengan \`glob\`, baca isinya dengan \`read\`, jalankan pengujian kode di \`/workspace/work\`, ` +
               `dan jika ada file output jadi letakkan di \`/workspace/artifacts/\`.`;
           } else if (
             [
@@ -435,7 +435,7 @@ function registerHandlers(bot) {
               `• Path sandbox container: \`/workspace/uploads/${safeName}\`\n` +
               `• Instruksi user: ${prompt || "Periksa file ini."}\n\n` +
               `Instruksi AI Agent: File mentah tersimpan di \`/workspace/uploads/${safeName}\`. ` +
-              `Jika ingin mengedit, menyalin, atau mengujinya, gunakan folder \`/workspace/work/\` atau baca dengan \`file_read\`.`;
+              `Jika ingin mengedit, menyalin, atau mengujinya, gunakan folder \`/workspace/work/\` atau baca dengan \`read\`.`;
           } else if (ext === ".pdf" || ext === ".docx") {
             let extractedSnippet = "";
             try {
