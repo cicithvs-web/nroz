@@ -155,9 +155,10 @@ function startLocalJobForTest(sessionId, command, jobId, { cwd } = {}) {
   const outPath = path.join(bgDir, `${jobId}.out`);
   const errPath = path.join(bgDir, `${jobId}.err`);
   const exitPath = path.join(bgDir, `${jobId}.exit`);
+  const exitTmpPath = `${exitPath}.tmp`;
   const scriptPath = path.join(bgDir, `${jobId}.sh`);
 
-  for (const p of [outPath, errPath, exitPath]) {
+  for (const p of [outPath, errPath, exitPath, exitTmpPath]) {
     try { fs.unlinkSync(p); } catch (_) {}
   }
   fs.writeFileSync(outPath, "");
@@ -169,7 +170,7 @@ function startLocalJobForTest(sessionId, command, jobId, { cwd } = {}) {
 
   const wrapper =
     `bash "${scriptPath}" > "${outPath}" 2> "${errPath}"; ` +
-    `echo $? > "${exitPath}"`;
+    `rc=$?; printf '%s\\n' "$rc" > "${exitTmpPath}" && mv -f "${exitTmpPath}" "${exitPath}"`;
 
   const child = spawn("bash", ["-c", wrapper], {
     cwd: hostCwd,
@@ -193,7 +194,9 @@ function killJobInternal(sessionId, jobId, job) {
     }
     try {
       if (job.exitPath && !fs.existsSync(job.exitPath)) {
-        fs.writeFileSync(job.exitPath, "130\n");
+        const tmp = `${job.exitPath}.tmp`;
+        fs.writeFileSync(tmp, "130\n");
+        fs.renameSync(tmp, job.exitPath);
       }
     } catch (_) {}
     return true;
@@ -204,7 +207,7 @@ function killJobInternal(sessionId, jobId, job) {
 function cleanupTempJobFiles(sessionId, jobId) {
   try {
     const bgDir = path.join(getSessionWorkspace(sessionId), ".bg");
-    for (const ext of ["sh", "pid", "out", "err", "log", "exit"]) {
+    for (const ext of ["sh", "pid", "out", "err", "log", "exit", "exit.tmp"]) {
       try { fs.unlinkSync(path.join(bgDir, `${jobId}.${ext}`)); } catch (_) {}
     }
   } catch (_) {}

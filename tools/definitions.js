@@ -203,18 +203,31 @@ const CORE_TOOL_DEFINITIONS = [
     function: {
       name: "code_intel",
       description:
-        "Code Intelligence Semantik & LSP Lintas-File (sinkron dengan container Docker sandbox aktif!): " +
-        "1) 'symbols' — outline AST class/method/function/interface/export beserta baris pada 1 file ATAU peta simbol seluruh folder proyek; " +
-        "2) 'definition' — lompat langsung ke deklarasi AST simbol lintas file (via 'symbol' atau koordinat 'line'+'character'); " +
-        "3) 'references' — lacak semua referensi simbol terklasifikasi (DEFINITION, IMPORT/EXPORT, USAGE); " +
-        "4) 'diagnostics' — jalankan typecheck & pemeriksaan import LINTAS FILE (TypeScript/JS Program + Python AST/import) untuk memverifikasi kode bebas error tipe!",
+        "Stateful LSP & Code Intelligence Semantik Lintas-File (multi-bahasa di dalam Docker sandbox aktif: TS/JS via TypeScript 7 native LSP, Python via Pyright LSP, plus Go/Rust/ekstensi via lsp_servers.json, otomatis fallback ke AST/ripgrep): " +
+        "1) 'symbols' — outline simbol 1 file, workspace symbol search (dengan 'query'), atau peta simbol seluruh folder proyek; " +
+        "2) 'hover' — lihat tipe inferred, signature, & dokumentasi simbol pada koordinat ('line'+'character') atau 'symbol'; " +
+        "3) 'definition' / 'implementation' — lompat type-aware langsung ke deklarasi/implementasi lintas file (membedakan method bernama sama di class berbeda!); " +
+        "4) 'references' — lacak semua referensi type-aware terklasifikasi (DEFINITION, IMPORT/EXPORT, USAGE); " +
+        "5) 'incoming_calls' / 'outgoing_calls' — telusuri call hierarchy pemanggil & fungsi yang dipanggil; " +
+        "6) 'diagnostics' — typecheck stateful (1 file) atau lintas-file 1 folder (TS 7 `tsc` + Python `pyright` + AST/import); " +
+        "7) 'status' — cek daemon Stateful LSP aktif & bahasa terkonfigurasi.",
       parameters: {
         type: "object",
         properties: {
           action: {
             type: "string",
-            enum: ["symbols", "definition", "references", "diagnostics"],
-            description: "Jenis operasi code intelligence.",
+            enum: [
+              "symbols",
+              "hover",
+              "definition",
+              "implementation",
+              "references",
+              "incoming_calls",
+              "outgoing_calls",
+              "diagnostics",
+              "status"
+            ],
+            description: "Jenis operasi code intelligence / Stateful LSP.",
           },
           path: {
             type: "string",
@@ -222,11 +235,11 @@ const CORE_TOOL_DEFINITIONS = [
           },
           symbol: {
             type: "string",
-            description: "Nama simbol (fungsi/class/interface/variabel) untuk 'definition' atau 'references'.",
+            description: "Nama simbol (fungsi/class/interface/variabel) untuk 'hover', 'definition', 'references', atau 'symbols' workspace search.",
           },
           line: {
             type: "integer",
-            description: "Opsional (1-based). Baris kursor pada file bila mencari 'definition'/'references' tanpa menulis nama 'symbol'.",
+            description: "Opsional (1-based). Baris kursor pada file untuk operasi type-aware Stateful LSP ('hover', 'definition', 'references', 'incoming_calls', 'outgoing_calls').",
           },
           character: {
             type: "integer",

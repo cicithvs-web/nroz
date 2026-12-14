@@ -889,6 +889,18 @@ async function toolFileRead({ path: filePath, file_path, start_line, offset, lim
   }
 }
 
+function notifyLspFileMutation(sessionId, resolvedPath, deleted = false) {
+  if (!sessionId || !resolvedPath) return;
+  try {
+    const lsp = require("../lib/lspManager.js");
+    if (deleted) {
+      lsp.notifyFileDeleted(sessionId, resolvedPath).catch(() => {});
+    } else {
+      lsp.notifyFileChanged(sessionId, resolvedPath).catch(() => {});
+    }
+  } catch (_) {}
+}
+
 /**
  * Tool: write (DeepSeek Harness `dsh-tool-fs` envelope + Read-Before-Overwrite Guard + Undo + Linter)
  */
@@ -920,6 +932,7 @@ async function toolWrite({ file_path, path: altPath, content, overwrite = false,
     const strContent = String(content);
     writeTextAtomic(resolved, strContent);
     noteFileKnown(sessionId, resolved, strContent);
+    notifyLspFileMutation(sessionId, resolved, false);
     const syntaxWarn = checkFileSyntax(resolved, strContent);
     return `<path>${shown}</path>\n<type>file</type>\n<content>\n${existedBefore ? "Updated file" : "Created file"}\n</content>${syntaxWarn}`;
   } catch (err) {
@@ -957,6 +970,7 @@ async function toolFileWrite({ path: filePath, file_path, content, overwrite = f
     const strContent = String(content);
     writeTextAtomic(resolved, strContent);
     noteFileKnown(sessionId, resolved, strContent);
+    notifyLspFileMutation(sessionId, resolved, false);
     const size = Buffer.byteLength(strContent, "utf-8");
     const syntaxWarn = checkFileSyntax(resolved, strContent);
     return `✅ Berhasil menulis ${toSandboxPath(resolved, sessionId)} (${size} bytes)${syntaxWarn}`;
@@ -1132,6 +1146,7 @@ async function runSurgicalEdit({
     recordFileSnapshot(sessionId, resolved, dshFormat ? "edit" : "file_edit");
     writeTextAtomic(resolved, workingContent);
     noteFileKnown(sessionId, resolved, workingContent);
+    notifyLspFileMutation(sessionId, resolved, false);
 
     const diffStr = totalDiffLines >= 0 ? `+${totalDiffLines}` : `${totalDiffLines}`;
     const modeNotes = [];
@@ -1333,6 +1348,7 @@ async function toolApplyPatch({ input, patch: patchArg, sessionId }) {
         fs.mkdirSync(path.dirname(targetPath), { recursive: true });
         writeTextAtomic(targetPath, nextState.content);
         noteFileKnown(sid, targetPath, nextState.content);
+        notifyLspFileMutation(sid, targetPath, false);
         const warn = checkFileSyntax(targetPath, nextState.content);
         if (warn) syntaxWarnings.push(`📄 ${toSandboxPath(targetPath, sid)}:${warn}`);
       } else {
@@ -1340,6 +1356,7 @@ async function toolApplyPatch({ input, patch: patchArg, sessionId }) {
           fs.rmSync(targetPath, { force: true });
         } catch (_) {}
         noteFileKnown(sid, targetPath, null);
+        notifyLspFileMutation(sid, targetPath, true);
       }
     }
 
@@ -1411,12 +1428,14 @@ async function toolWorkspaceUndo({ path: filePath, steps = 1, action = "undo", s
         fs.mkdirSync(path.dirname(guard.path), { recursive: true });
         writeTextAtomic(guard.path, ch.prevContent);
         noteFileKnown(sid, guard.path, ch.prevContent);
+        notifyLspFileMutation(sid, guard.path, false);
         restored.push(`• ${ch.sandboxPath}: dikembalikan ke kondisi sebelum ${snap.op}`);
       } else {
         try {
           fs.rmSync(guard.path, { force: true });
         } catch (_) {}
         noteFileKnown(sid, guard.path, null);
+        notifyLspFileMutation(sid, guard.path, true);
         restored.push(`• ${ch.sandboxPath}: file baru hasil ${snap.op} dihapus kembali`);
       }
     }

@@ -562,8 +562,9 @@ function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
   const outPath = path.join(bgDir, `${jobId}.out`);
   const errPath = path.join(bgDir, `${jobId}.err`);
   const exitPath = path.join(bgDir, `${jobId}.exit`);
+  const exitTmpPath = `${exitPath}.tmp`;
   const scriptPath = path.join(bgDir, `${jobId}.sh`);
-  for (const p of [exitPath, outPath, errPath]) {
+  for (const p of [exitPath, exitTmpPath, outPath, errPath]) {
     try { fs.unlinkSync(p); } catch (_) {}
   }
   fs.writeFileSync(logPath, "");
@@ -576,19 +577,27 @@ function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
       `${command}\n`
   );
 
+  const finishExit = `rc=$?; printf '%s\\n' "$rc" > /workspace/.bg/${jobId}.exit.tmp && mv -f /workspace/.bg/${jobId}.exit.tmp /workspace/.bg/${jobId}.exit`;
   const wrapper = options.separateStreams
     ? `echo $$ > /workspace/.bg/${jobId}.pid; ` +
       `bash /workspace/.bg/${jobId}.sh > /workspace/.bg/${jobId}.out 2> /workspace/.bg/${jobId}.err; ` +
-      `echo $? > /workspace/.bg/${jobId}.exit`
+      finishExit
     : `echo $$ > /workspace/.bg/${jobId}.pid; ` +
       `bash /workspace/.bg/${jobId}.sh > /workspace/.bg/${jobId}.log 2>&1; ` +
-      `echo $? > /workspace/.bg/${jobId}.exit`;
+      finishExit;
 
   const sandboxCwd = toSandboxCwd(options.cwd || "/workspace");
   const nicePrefix = options.lowPriority ? ["nice", "-n", "10", "ionice", "-c2", "-n7"] : [];
-  execFileSync("docker", ["exec", "-d", "-w", sandboxCwd, containerName, ...nicePrefix, "bash", "-c", wrapper], {
-    stdio: ["pipe", "pipe", "pipe"]
-  });
+  try {
+    execFileSync("docker", ["exec", "-d", "-w", sandboxCwd, containerName, ...nicePrefix, "bash", "-c", wrapper], {
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+  } catch (err) {
+    for (const p of [logPath, outPath, errPath, scriptPath, exitPath, exitTmpPath]) {
+      try { fs.unlinkSync(p); } catch (_) {}
+    }
+    throw err;
+  }
 
   return { logPath: options.separateStreams ? outPath : logPath, outPath, errPath, exitPath };
 }
@@ -628,7 +637,9 @@ function killBackgroundJob(sessionId, jobId) {
           containerName,
           "bash",
           "-c",
-          `pkill -TERM -P ${pid} 2>/dev/null; kill -TERM ${pid} 2>/dev/null; sleep 0.3; pkill -KILL -P ${pid} 2>/dev/null; kill -KILL ${pid} 2>/dev/null; true`
+          `kill -TERM -- -${pid} 2>/dev/null; pkill -TERM -g ${pid} 2>/dev/null; pkill -TERM -P ${pid} 2>/dev/null; kill -TERM ${pid} 2>/dev/null; ` +
+            `sleep 0.25; ` +
+            `kill -KILL -- -${pid} 2>/dev/null; pkill -KILL -g ${pid} 2>/dev/null; pkill -KILL -P ${pid} 2>/dev/null; kill -KILL ${pid} 2>/dev/null; true`
         ],
         { stdio: ["pipe", "pipe", "pipe"], timeout: 5000 }
       );
@@ -638,15 +649,29 @@ function killBackgroundJob(sessionId, jobId) {
         timeout: 5000
       });
     }
-    try { fs.writeFileSync(exitPath, "130\n"); } catch (_) {}
+    try {
+      if (!fs.existsSync(exitPath)) {
+        const tmp = `${exitPath}.tmp`;
+        fs.writeFileSync(tmp, "130\n");
+        fs.renameSync(tmp, exitPath);
+      }
+    } catch (_) {}
     return true;
   } catch (_) {
     return false;
   }
 }
 
+function cleanupSessionLspSafe(sessionId) {
+  try {
+    const lsp = require("./lib/lspManager.js");
+    lsp.shutdownSessionLsp(sessionId).catch(() => {});
+  } catch (_) {}
+}
+
 function resetSandbox(sessionId) {
   const safe = getSafeSessionId(sessionId);
+  cleanupSessionLspSafe(safe);
   lastUsed.delete(safe);
   const containerName = getSafeContainerName(safe);
   syncedAptMtime.delete(containerName);
@@ -660,6 +685,7 @@ function resetSandbox(sessionId) {
 
 function stopSandbox(sessionId) {
   const safe = getSafeSessionId(sessionId);
+  cleanupSessionLspSafe(safe);
   lastUsed.delete(safe);
   try {
     execFileSync("docker", ["stop", "-t", "3", getSafeContainerName(safe)], {

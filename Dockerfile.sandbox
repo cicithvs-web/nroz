@@ -35,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # ── 2. Global Node Tooling + Playwright Chromium GUI di Dalam Sandbox ───────
 ENV PLAYWRIGHT_BROWSERS_PATH="/opt/ms-playwright"
-RUN npm install -g pnpm yarn typescript tsx serve playwright-core \
+RUN npm install -g pnpm yarn typescript tsx pyright serve playwright-core \
     && npx -y playwright@1.51.1 install chromium \
     && npm cache clean --force
 
