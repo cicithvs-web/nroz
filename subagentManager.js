@@ -17,7 +17,7 @@ const fs = require("fs");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
 const { createDshClient } = require("./lib/dshClient");
-const { createChatCompletionWithRetry, getClient, getConfig } = require("./bot/config");
+const { createChatCompletionWithRetry, getClient, getConfig, resolveModelTarget } = require("./bot/config");
 const { resolveInWorkspace, isInside } = require("./lib/pathGuard");
 const { createDoomLoopTracker } = require("./lib/doomLoopGuard");
 const { pruneToolOutputsBatchCacheSafe } = require("./lib/toolOutputPruner");
@@ -1053,7 +1053,7 @@ async function runSubagent({
     }
 
     roundsUsed = round;
-    contextTracker.setModel(activeModel);
+    contextTracker.setModel(resolveModelTarget(activeModel).modelName || activeModel);
     contextTracker.noteRequest(estimateMessagesChars(currentMessages));
 
     let res;
@@ -1080,7 +1080,7 @@ async function runSubagent({
       );
       if (res && res._usedModel) {
         activeModel = res._usedModel;
-        contextTracker.setModel(activeModel);
+        contextTracker.setModel(resolveModelTarget(activeModel).modelName || activeModel);
       }
       if (res && res.usage) {
         contextTracker.noteUsage(res.usage);

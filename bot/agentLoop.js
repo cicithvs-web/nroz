@@ -14,7 +14,17 @@ const {
   invalidateMemorySnapshot
 } = require("../workspaceMemoryManager.js");
 const ctx = require("./context");
-const { getClient, getConfig, getModelChain, createChatCompletionWithRetry, recordModelSuccess, recordModelFailure } = require("./config");
+const {
+  getClient,
+  getConfig,
+  getModelChain,
+  getClientForModel,
+  formatModelLabel,
+  resolveModelTarget,
+  createChatCompletionWithRetry,
+  recordModelSuccess,
+  recordModelFailure
+} = require("./config");
 const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
 const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
@@ -434,13 +444,16 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       let assistantReasoningDetails = null;
       let toolCalls = [];
 
-      // 1. Streaming real-time dengan kaskade otomatis (Utama -> Fallback 1 -> Fallback 2 -> ...)
-      // Model yang berhasil menjawab otomatis menjadi `model` aktif untuk sisa giliran & teks footer!
+      // 1. Streaming real-time dengan kaskade otomatis lintas-provider (Utama -> Fallback 1 -> Fallback 2 -> ...)
+      // Model/provider yang berhasil menjawab otomatis menjadi `model` aktif untuk sisa giliran & teks footer!
       const streamChain = getModelChain(model);
       if (streamChain.length === 0 && model) streamChain.push(model);
 
       for (let mIdx = 0; mIdx < streamChain.length; mIdx++) {
-        const candidateModel = streamChain[mIdx];
+        const candidateSpec = streamChain[mIdx];
+        const { client: candidateClient, target: candidateTarget } = getClientForModel(candidateSpec, client);
+        const candidateModel = candidateTarget.modelName || candidateSpec;
+        const candidateLabel = formatModelLabel(candidateSpec);
         assistantContent = "";
         assistantReasoning = "";
         assistantReasoningSignature = "";
@@ -449,7 +462,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
         if (mIdx > 0 && isPrivate && !isDraftStreaming(chatId)) {
           await pushRichDraft({
-            statusText: `🔄 Model sebelumnya gangguan — beralih ke ${candidateModel}...`
+            statusText: `🔄 Model sebelumnya gangguan — beralih ke ${candidateLabel}...`
           });
         }
 
@@ -457,7 +470,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         contextTracker.setModel(candidateModel);
         contextTracker.noteRequest(estimateMessagesChars(currentMessages));
         try {
-          const stream = await client.chat.completions.create(
+          const stream = await candidateClient.chat.completions.create(
             {
               model: candidateModel,
               messages: currentMessages,
@@ -505,7 +518,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
                 await pushRichDraft({
                   content: assistantContent,
                   reasoning: assistantReasoning,
-                  statusText: assistantContent ? "" : `💭 Sedang bernalar (${candidateModel})...`
+                  statusText: assistantContent ? "" : `💭 Sedang bernalar (${candidateLabel})...`
                 });
               }
             }
@@ -528,21 +541,21 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           }
 
           toolCalls = Object.values(toolCallAccumulator);
-          recordModelSuccess(candidateModel);
-          model = candidateModel; // Kunci ke model yang benar-benar berhasil menjawab!
+          recordModelSuccess(candidateSpec);
+          model = candidateSpec; // Kunci ke spec (provider:model) yang benar-benar berhasil menjawab!
           isStreamSuccess = true;
           break;
         } catch (streamErr) {
           if (turnState.cancelled) {
-            model = candidateModel;
+            model = candidateSpec;
             isStreamSuccess = true; // sengaja di-abort oleh tombol Stop / /stop
             break;
           }
-          recordModelFailure(candidateModel, streamErr);
+          recordModelFailure(candidateSpec, streamErr);
           const nextCandidate = streamChain[mIdx + 1];
           console.warn(
-            `[Stream AI] Model '${candidateModel}' gagal (${streamErr.message})${
-              nextCandidate ? `; mencoba fallback '${nextCandidate}'...` : ""
+            `[Stream AI] Model '${candidateLabel}' gagal (${streamErr.message})${
+              nextCandidate ? `; mencoba fallback '${formatModelLabel(nextCandidate)}'...` : ""
             }`
           );
         } finally {
@@ -599,7 +612,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           if (fallbackRes._usedModel) {
             model = fallbackRes._usedModel;
           }
-          contextTracker.setModel(model);
+          contextTracker.setModel(resolveModelTarget(model).modelName || model);
           if (fallbackRes.usage) contextTracker.noteUsage(fallbackRes.usage);
           const choice = fallbackRes.choices[0];
           assistantContent = choice.message?.content || "";

@@ -13,6 +13,11 @@ const {
   updateConfig,
   resetConfig,
   parseFallbackModels,
+  listProviders,
+  upsertProvider,
+  setProviderFallbackModels,
+  removeProvider,
+  getClientForProvider,
   maskKey,
   isOwner
 } = require("./config");
@@ -81,9 +86,10 @@ const PUBLIC_COMMANDS = [
 
 const OWNER_COMMANDS = [
   ...PUBLIC_COMMANDS,
-  { command: "config", description: "👑 Lihat model, Base URL, API mode, API key" },
-  { command: "setmodel", description: "👑 Ganti model AI" },
-  { command: "setfallback", description: "👑 Set daftar model cadangan (bisa >1 model)" },
+  { command: "config", description: "👑 Lihat pengaturan Default & Provider Cadangan" },
+  { command: "provider", description: "👑 Kelola provider cadangan (add/fallback/del/test)" },
+  { command: "setmodel", description: "👑 Ganti model utama Default" },
+  { command: "setfallback", description: "👑 Set fallback model Default (sebelum pindah provider)" },
   { command: "setbaseurl", description: "👑 Ganti Base URL API" },
   { command: "setapimode", description: "👑 Ganti mode protokol wire DSH (auto/chat/anthropic/codex)" },
   { command: "setreasoning", description: "👑 Set level reasoning DSH (auto/none/low/medium/high/max)" },
@@ -642,54 +648,345 @@ function registerCommands(bot) {
       currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
         ? currentConfig.fallbackModels.map((m, idx) => `${idx + 1}. \`${m}\``).join(" → ")
         : "`(belum diatur)`";
+    const provs = listProviders();
+    const provDisplay =
+      provs.length > 0
+        ? provs
+            .map((p) => {
+              const mods = p.models.length ? p.models.map((m) => `\`${m}\``).join(", ") : "_(belum ada model)_";
+              const st = p.healthy ? "" : ` _(cooldown ${p.cooldownSec}s)_`;
+              return `  ${p.order}. *${p.name}*${st}: ${mods}`;
+            })
+            .join("\n")
+        : "  _(0 provider cadangan)_";
     const text = `⚙️ *Pengaturan Nroz AI Bot (DeepSeek Harness Wire v${DSH_VERSION})*
 
+*1. Default (Utama):*
 • *Client Identity:* \`${dshUserAgent()}\` _(tanpa SDK fingerprint)_
-• *API Wire Mode:* ${modeLabel}
-• *Reasoning Effort:* \`${currentConfig.reasoningEffort || "auto"}\`
 • *Model Utama:* \`${currentConfig.model || "(belum diatur)"}\`
-• *Fallback Model:* ${fbDisplay}
+• *Fallback Default:* ${fbDisplay}
 • *Base URL:* \`${currentConfig.baseUrl || "(belum diatur)"}\`
 • *API Key:* \`${maskKey(currentConfig.apiKey)}\`
+• *API Wire Mode:* ${modeLabel}
+• *Reasoning Effort:* \`${currentConfig.reasoningEffort || "auto"}\`
+
+*2. Provider Cadangan (${provs.length}):*
+${provDisplay}
+_(Urutan error: Model Utama → Fallback Default → Provider #1 → Provider #2 → ...)_
+
 • *PreToolUse Approval:* \`${getApprovalMode(getSessionId(msg))}\`
 • *Owner ID:* \`${OWNER_ID}\`
 
-*Perintah untuk mengubah:*
-• \`/setmodel <nama_model>\`
-Contoh: \`/setmodel gpt-4o\`
-
-• \`/setfallback <model1> [model2] ...\`
-Contoh: \`/setfallback glm/glm-5.3-flash deepseek/deepseek-v4.1-flash-1017 anthropic/haiku-5.5\`
-_(Ketik \`/setfallback off\` untuk menonaktifkan fallback)_
-
-• \`/setbaseurl <url>\`
-Contoh: \`/setbaseurl https://router.clouvia.id/v1\`
-
+*Perintah Default:*
+• \`/setmodel <model>\` | \`/setfallback <model1> [model2] ...\`
+• \`/setbaseurl <url>\` | \`/setapikey <key>\`
 • \`/setapimode <auto|chat_completions|anthropic_messages|codex_responses>\`
-Contoh: \`/setapimode auto\`
-
 • \`/setreasoning <auto|none|low|medium|high|xhigh|max>\`
-Contoh: \`/setreasoning medium\`
 
-• \`/approval <smart|strict|off|reset>\`
-Atur mode konfirmasi keamanan tool (\`PreToolUse\`)
+*Perintah Provider Cadangan:*
+• \`/provider\` — lihat daftar provider cadangan
+• \`/provider add <nama> <baseUrl> <apiKey> [apiMode] [reasoning]\`
+• \`/provider fallback <nama> <model1> [model2] ...\`
+• \`/provider del <nama>\` | \`/provider test <nama> [model]\`
 
-• \`/setapikey <api_key>\`
-Contoh: \`/setapikey clv_live_xxxxxx\`
-
-• \`/approve <user_id>\`
-Setujui akses pengguna secara manual
-
-• \`/reject <user_id>\`
-Tolak atau cabut akses pengguna
-
-• \`/resetconfig\`
-Kembalikan ke pengaturan awal dari .env`;
+• \`/approval <smart|strict|off|reset>\` | \`/approve <id>\` | \`/reject <id>\` | \`/resetconfig\``;
 
     await replyText(msg, text);
   });
 
-  // --- PERINTAH OWNER: UBAH MODEL ---
+  // --- PERINTAH OWNER: KELOLA PROVIDER CADANGAN (TERPISAH DARI DEFAULT) ---
+  const API_MODE_ALIASES = {
+    chat: "chat_completions",
+    openai: "chat_completions",
+    anthropic: "anthropic_messages",
+    deepseek: "anthropic_messages",
+    dsh: "anthropic_messages",
+    messages: "anthropic_messages",
+    codex: "codex_responses",
+    responses: "codex_responses"
+  };
+
+  bot.onText(/^\/provider(?:@\w+)?(?:\s+([\s\S]+))?$/, async (msg, match) => {
+    if (msg.from && msg.from.is_bot) return;
+    if (!isOwner(msg)) {
+      return replyText(msg, "⛔ Perintah ini khusus untuk Owner bot.");
+    }
+
+    const raw = (match[1] || "").trim();
+    const tokens = raw ? raw.split(/\s+/) : [];
+    const sub = (tokens[0] || "list").toLowerCase();
+
+    // Hapus pesan di grup bila mengandung kredensial API key
+    if (msg.chat.type !== "private" && (sub === "add" || sub === "key" || sub === "setkey")) {
+      try {
+        await ctx.bot.deleteMessage(msg.chat.id, msg.message_id);
+      } catch {}
+    }
+
+    if (sub === "list" || sub === "ls" || !raw) {
+      const provs = listProviders();
+      const body =
+        provs.length === 0
+          ? "_Belum ada provider cadangan (0 provider). Saat error, bot hanya memakai Fallback Default (`/setfallback`)._"
+          : provs
+              .map((p) => {
+                const health = p.healthy ? "🟢 sehat" : `🟠 cooldown ${p.cooldownSec}s`;
+                const modeTxt = p.apiMode === "auto" ? `auto → ${p.resolvedApiMode}` : p.apiMode;
+                const modelList =
+                  p.models.length > 0
+                    ? p.models.map((m, i) => `${i + 1}. \`${m}\``).join(" → ")
+                    : "⚠️ _(belum diatur — pakai `/provider fallback " + p.name + " <model>`)_";
+                return (
+                  `*#${p.order} ${p.name}* — ${health}\n` +
+                  `   • URL: \`${p.baseUrl || "(kosong)"}\`\n` +
+                  `   • Key: \`${p.apiKeyMasked}\`\n` +
+                  `   • Mode: \`${modeTxt}\` | Reasoning: \`${p.reasoningEffort}\`\n` +
+                  `   • Fallback Models: ${modelList}`
+                );
+              })
+              .join("\n\n");
+      return replyText(
+        msg,
+        `🌐 *Provider Cadangan (${provs.length}):*\n` +
+          `_(Dipakai berurutan setelah Model Utama & Fallback Default habis)_\n\n` +
+          `${body}\n\n` +
+          `*Perintah:*\n` +
+          `• \`/provider add <nama> <baseUrl> <apiKey> [apiMode] [reasoning]\`\n` +
+          `• \`/provider fallback <nama> <model1> [model2] ...\` _(atau \`off\`)_\n` +
+          `• \`/provider key <nama> <apiKey>\` | \`/provider url <nama> <baseUrl>\`\n` +
+          `• \`/provider mode <nama> <auto|chat|anthropic|codex>\`\n` +
+          `• \`/provider reasoning <nama> <auto|none|low|medium|high|xhigh|max>\`\n` +
+          `• \`/provider del <nama>\` | \`/provider test <nama> [model]\``
+      );
+    }
+
+    try {
+      if (sub === "add" || sub === "set" || sub === "upsert") {
+        const [, name, baseUrl, apiKey, rawMode, rawEff] = tokens;
+        if (!name || !baseUrl || !apiKey) {
+          return replyText(
+            msg,
+            "Format salah. Gunakan:\n" +
+              "`/provider add <nama> <baseUrl> <apiKey> [apiMode] [reasoning]`\n\n" +
+              "Contoh:\n" +
+              "`/provider add deepseek https://api.deepseek.com/anthropic sk-xxx`\n" +
+              "`/provider add openrouter https://openrouter.ai/api/v1 sk-or-xxx chat`\n\n" +
+              "_💡 `[apiMode]` & `[reasoning]` opsional (default `auto`). Pengaturan Default (`/setapikey`) tidak berubah._"
+          );
+        }
+        const resolvedMode = rawMode ? API_MODE_ALIASES[rawMode.toLowerCase()] || rawMode.toLowerCase() : undefined;
+        if (rawMode && !VALID_API_MODES.has(resolvedMode)) {
+          return replyText(
+            msg,
+            `❌ API mode '${rawMode}' tidak valid. Pilih: \`auto\`, \`chat\`, \`anthropic\`, atau \`codex\`.`
+          );
+        }
+        const mappedEff = rawEff ? (rawEff.toLowerCase() === "off" ? "none" : rawEff.toLowerCase()) : undefined;
+        if (rawEff && !VALID_REASONING_EFFORTS.has(mappedEff)) {
+          return replyText(
+            msg,
+            `❌ Reasoning effort '${rawEff}' tidak valid. Pilih: \`auto\`, \`none\`, \`low\`, \`medium\`, \`high\`, \`xhigh\`, \`max\`.`
+          );
+        }
+        const res = upsertProvider(name, {
+          baseUrl,
+          apiKey,
+          ...(resolvedMode ? { apiMode: resolvedMode } : {}),
+          ...(mappedEff ? { reasoningEffort: mappedEff } : {})
+        });
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal simpan provider ke PostgreSQL:", err.message);
+        }
+        const orderNum = listProviders().find((p) => p.name === res.name)?.order || "";
+        return replyText(
+          msg,
+          `✅ *Provider cadangan #${orderNum} \`${res.name}\` berhasil disimpan!*\n\n` +
+            `• Base URL: \`${res.provider.baseUrl}\`\n` +
+            `• API Key: \`${maskKey(res.provider.apiKey)}\`\n` +
+            `• Wire Mode: \`${res.provider.apiMode}\`\n` +
+            `• Reasoning: \`${res.provider.reasoningEffort}\`\n\n` +
+            `➡️ *Langkah selanjutnya:* atur model fallback untuk provider ini:\n` +
+            `\`/provider fallback ${res.name} <model1> [model2] ...\``
+        );
+      }
+
+      if (sub === "fallback" || sub === "fb" || sub === "models") {
+        const name = tokens[1];
+        if (!name) {
+          return replyText(
+            msg,
+            "Format:\n`/provider fallback <nama> <model1> [model2] ...`\n\n" +
+              "Contoh:\n`/provider fallback deepseek deepseek-chat deepseek-reasoner`\n" +
+              "Atau `/provider fallback deepseek off` untuk mengosongkan."
+          );
+        }
+        const cleanName = name.toLowerCase();
+        const existing = getConfig().providers?.[cleanName];
+        if (!existing) {
+          return replyText(
+            msg,
+            `❌ Provider \`${name}\` tidak ditemukan. Tambahkan dulu lewat \`/provider add ${cleanName} <baseUrl> <apiKey>\`.`
+          );
+        }
+        const rawModels = tokens.slice(2).join(" ").trim();
+        if (!rawModels) {
+          const cur = existing.models || [];
+          const curTxt = cur.length
+            ? cur.map((m, i) => `${i + 1}. \`${m}\``).join("\n")
+            : "_(Belum ada model fallback di provider ini)_";
+          return replyText(
+            msg,
+            `🛡️ *Fallback Models untuk Provider \`${cleanName}\`:*\n${curTxt}\n\n` +
+              `Ubah dengan:\n\`/provider fallback ${cleanName} <model1> [model2] ...\``
+          );
+        }
+        const res = setProviderFallbackModels(cleanName, rawModels);
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal simpan provider fallback ke PostgreSQL:", err.message);
+        }
+        if (res.models.length === 0) {
+          return replyText(msg, `ℹ️ Daftar model fallback untuk provider \`${res.name}\` dikosongkan.`);
+        }
+        const listTxt = res.models.map((m, i) => `${i + 1}. \`${m}\``).join("\n");
+        return replyText(
+          msg,
+          `✅ *Fallback Models provider \`${res.name}\` diperbarui (${res.models.length} model)!*\n\n` +
+            `Dipakai otomatis bila Default + Fallback Default error semua:\n${listTxt}`
+        );
+      }
+
+      if (sub === "key" || sub === "setkey") {
+        const [, name, apiKey] = tokens;
+        if (!name || !apiKey) return replyText(msg, "Format: `/provider key <nama> <apiKey>`");
+        const existing = getConfig().providers?.[name.toLowerCase()];
+        if (!existing) return replyText(msg, `❌ Provider \`${name}\` tidak ditemukan.`);
+        const res = upsertProvider(name, { apiKey });
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal simpan provider key ke PostgreSQL:", err.message);
+        }
+        return replyText(msg, `✅ API key provider \`${res.name}\` diperbarui: \`${maskKey(res.provider.apiKey)}\``);
+      }
+
+      if (sub === "url" || sub === "baseurl") {
+        const [, name, baseUrl] = tokens;
+        if (!name || !baseUrl) return replyText(msg, "Format: `/provider url <nama> <baseUrl>`");
+        const existing = getConfig().providers?.[name.toLowerCase()];
+        if (!existing) return replyText(msg, `❌ Provider \`${name}\` tidak ditemukan.`);
+        const res = upsertProvider(name, { baseUrl });
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal simpan provider url ke PostgreSQL:", err.message);
+        }
+        return replyText(msg, `✅ Base URL provider \`${res.name}\` diperbarui: \`${res.provider.baseUrl}\``);
+      }
+
+      if (sub === "mode" || sub === "apimode") {
+        const [, name, rawMode] = tokens;
+        if (!name || !rawMode) return replyText(msg, "Format: `/provider mode <nama> <auto|chat|anthropic|codex>`");
+        const existing = getConfig().providers?.[name.toLowerCase()];
+        if (!existing) return replyText(msg, `❌ Provider \`${name}\` tidak ditemukan.`);
+        const resolved = API_MODE_ALIASES[rawMode.toLowerCase()] || rawMode.toLowerCase();
+        if (!VALID_API_MODES.has(resolved)) {
+          return replyText(msg, `❌ Mode '${rawMode}' tidak valid. Pilih: \`auto\`, \`chat\`, \`anthropic\`, \`codex\`.`);
+        }
+        const res = upsertProvider(name, { apiMode: resolved });
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal simpan provider mode ke PostgreSQL:", err.message);
+        }
+        return replyText(msg, `✅ Wire mode provider \`${res.name}\` diperbarui: \`${res.provider.apiMode}\``);
+      }
+
+      if (sub === "reasoning" || sub === "effort") {
+        const [, name, rawEff] = tokens;
+        if (!name || !rawEff) return replyText(msg, "Format: `/provider reasoning <nama> <auto|none|low|medium|high|xhigh|max>`");
+        const existing = getConfig().providers?.[name.toLowerCase()];
+        if (!existing) return replyText(msg, `❌ Provider \`${name}\` tidak ditemukan.`);
+        const mapped = rawEff.toLowerCase() === "off" ? "none" : rawEff.toLowerCase();
+        if (!VALID_REASONING_EFFORTS.has(mapped)) {
+          return replyText(msg, `❌ Reasoning effort '${rawEff}' tidak valid.`);
+        }
+        const res = upsertProvider(name, { reasoningEffort: mapped });
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal simpan provider reasoning ke PostgreSQL:", err.message);
+        }
+        return replyText(msg, `✅ Reasoning effort provider \`${res.name}\` diperbarui: \`${res.provider.reasoningEffort}\``);
+      }
+
+      if (sub === "del" || sub === "delete" || sub === "rm" || sub === "remove") {
+        const name = tokens[1];
+        if (!name) return replyText(msg, "Format: `/provider del <nama>`");
+        const res = removeProvider(name);
+        try {
+          await saveBotConfig(getConfig());
+        } catch (err) {
+          console.warn("[Config] Gagal hapus provider di PostgreSQL:", err.message);
+        }
+        return replyText(msg, `🗑️ Provider cadangan \`${res.removed}\` telah dihapus.`);
+      }
+
+      if (sub === "test" || sub === "ping") {
+        const name = (tokens[1] || "").toLowerCase();
+        if (!name) return replyText(msg, "Format: `/provider test <nama> [model]`");
+        const prov = getConfig().providers?.[name];
+        if (!prov) return replyText(msg, `❌ Provider \`${name}\` tidak ditemukan.`);
+        const testModel = tokens[2] || prov.models?.[0];
+        if (!testModel) {
+          return replyText(
+            msg,
+            `Model belum diatur di provider \`${name}\`. Kirim \`/provider test ${name} <nama_model>\` atau atur dulu lewat \`/provider fallback ${name} <model>\`.`
+          );
+        }
+        const t0 = Date.now();
+        try {
+          const provClient = getClientForProvider(name);
+          const pingRes = await provClient.chat.completions.create({
+            model: testModel,
+            messages: [{ role: "user", content: "Reply with OK only." }],
+            max_tokens: 16,
+            stream: false
+          });
+          const ms = Date.now() - t0;
+          const replyPreview = String(pingRes?.choices?.[0]?.message?.content || "(kosong)").trim().slice(0, 80);
+          return replyText(
+            msg,
+            `✅ *Tes provider \`${name}\` berhasil (${ms}ms)!*\n` +
+              `• URL: \`${prov.baseUrl}\`\n` +
+              `• Model: \`${testModel}\`\n` +
+              `• Balasan: \`${replyPreview}\``
+          );
+        } catch (err) {
+          const ms = Date.now() - t0;
+          return replyText(
+            msg,
+            `❌ *Tes provider \`${name}\` gagal (${ms}ms):*\n` +
+              `• URL: \`${prov.baseUrl}\`\n` +
+              `• Model: \`${testModel}\`\n` +
+              `• Error: \`${String(err.message || err).slice(0, 300)}\``
+          );
+        }
+      }
+
+      return replyText(
+        msg,
+        `❌ Sub-perintah \`${sub}\` tidak dikenal. Ketik \`/provider\` untuk melihat daftar & panduan.`
+      );
+    } catch (err) {
+      return replyText(msg, `❌ ${err.message}`);
+    }
+  });
+
+  // --- PERINTAH OWNER: UBAH MODEL UTAMA DEFAULT ---
   bot.onText(/^\/setmodel(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
     if (msg.from && msg.from.is_bot) return;
     if (!isOwner(msg)) {
@@ -711,10 +1008,10 @@ Kembalikan ke pengaturan awal dari .env`;
       console.warn("[Config] Gagal simpan ke PostgreSQL:", err.message);
     }
 
-    await replyText(msg, `✅ *Model AI berhasil diubah!*\n\nModel aktif sekarang:\n\`${newModel}\``);
+    await replyText(msg, `✅ *Model Utama Default berhasil diubah!*\n\nModel aktif sekarang:\n\`${newModel}\``);
   });
 
-  // --- PERINTAH OWNER: UBAH FALLBACK MODEL (BISA BANYAK MODEL) ---
+  // --- PERINTAH OWNER: UBAH FALLBACK DEFAULT (DIPAKAI SEBELUM PINDAH KE PROVIDER CADANGAN) ---
   bot.onText(/^\/setfallback(?:@\w+)?(?:\s+([\s\S]+))?$/, async (msg, match) => {
     if (msg.from && msg.from.is_bot) return;
     if (!isOwner(msg)) {
@@ -726,13 +1023,14 @@ Kembalikan ke pengaturan awal dari .env`;
       const current = getConfig().fallbackModels || [];
       const curText = current.length
         ? current.map((m, i) => `${i + 1}. \`${m}\``).join("\n")
-        : "_(Belum ada model cadangan)_";
+        : "_(Belum ada model fallback Default)_";
       return replyText(
         msg,
-        `🛡️ *Daftar Fallback Model Saat Ini:*\n${curText}\n\n` +
-          `*Cara mengatur (bisa 1 atau beberapa model berurutan):*\n` +
-          `\`/setfallback glm/glm-5.3-flash deepseek/deepseek-v4.1-flash-1017 anthropic/haiku-5.5 openai/gpt-6-luna\`\n\n` +
-          `Atau ketik \`/setfallback off\` untuk mengosongkan daftar fallback.`
+        `🛡️ *Daftar Fallback Model Default Saat Ini:*\n${curText}\n\n` +
+          `*Cara mengatur (pakai Base URL & API Key Default):*\n` +
+          `\`/setfallback glm/glm-5.3-flash deepseek/deepseek-v4.1-flash-1017\`\n\n` +
+          `Ketik \`/setfallback off\` untuk mengosongkan.\n` +
+          `_(Untuk fallback ke provider/API key lain, gunakan \`/provider add\` & \`/provider fallback <nama> <model...>\`.)_`
       );
     }
 
@@ -745,14 +1043,14 @@ Kembalikan ke pengaturan awal dari .env`;
     }
 
     if (models.length === 0) {
-      return replyText(msg, "ℹ️ *Fallback Model dinonaktifkan* (daftar model cadangan dikosongkan).");
+      return replyText(msg, "ℹ️ *Fallback Default dinonaktifkan* (bila model utama error, akan langsung lanjut ke Provider Cadangan bila ada).");
     }
 
     const formatted = models.map((m, idx) => `${idx + 1}. \`${m}\``).join("\n");
     await replyText(
       msg,
-      `✅ *Daftar Fallback Model berhasil diperbarui (${models.length} model)!*\n\n` +
-        `Urutan prioritas model cadangan saat model utama gangguan:\n${formatted}`
+      `✅ *Daftar Fallback Default berhasil diperbarui (${models.length} model)!*\n\n` +
+        `Urutan prioritas di Default sebelum berpindah ke Provider Cadangan:\n${formatted}`
     );
   });
 

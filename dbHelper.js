@@ -365,13 +365,29 @@ async function newTopic(chatId) {
   return { purge: Promise.resolve() };
 }
 
-// === PENGATURAN BOT DINAMIS (MODEL, BASE_URL, API_KEY, FALLBACK_MODELS, API_MODE, REASONING_EFFORT) ===
+// === PENGATURAN BOT DINAMIS (MODEL, BASE_URL, API_KEY, FALLBACK_MODELS, API_MODE, REASONING_EFFORT, PROVIDERS) ===
 async function getBotConfig() {
   const res = await query(
-    "SELECT model, base_url, api_key, fallback_models, api_mode, reasoning_effort, updated_at FROM bot_config WHERE id = 1"
+    "SELECT model, base_url, api_key, fallback_models, api_mode, reasoning_effort, active_provider, providers_json, updated_at FROM bot_config WHERE id = 1"
   );
   const row = res.rows[0];
-  if (row && (row.model || row.base_url || row.api_key || row.fallback_models || row.api_mode || row.reasoning_effort)) {
+  if (
+    row &&
+    (row.model ||
+      row.base_url ||
+      row.api_key ||
+      row.fallback_models ||
+      row.api_mode ||
+      row.reasoning_effort ||
+      row.active_provider ||
+      row.providers_json)
+  ) {
+    let parsedProviders = null;
+    if (row.providers_json) {
+      try {
+        parsedProviders = JSON.parse(row.providers_json);
+      } catch (_) {}
+    }
     return {
       model: row.model || null,
       baseUrl: row.base_url || null,
@@ -379,6 +395,8 @@ async function getBotConfig() {
       fallbackModels: row.fallback_models != null ? row.fallback_models : null,
       apiMode: row.api_mode || null,
       reasoningEffort: row.reasoning_effort || null,
+      activeProvider: row.active_provider || null,
+      providers: parsedProviders,
       updated_at: row.updated_at != null ? Number(row.updated_at) : null
     };
   }
@@ -391,6 +409,8 @@ async function saveBotConfig(config) {
     : typeof config.fallbackModels === "string"
       ? config.fallbackModels
       : null;
+  const providersStr =
+    config.providers && typeof config.providers === "object" ? JSON.stringify(config.providers) : null;
   const doc = {
     model: config.model || null,
     baseUrl: config.baseUrl || null,
@@ -398,17 +418,30 @@ async function saveBotConfig(config) {
     fallbackModels: fbStr,
     apiMode: config.apiMode || null,
     reasoningEffort: config.reasoningEffort || null,
+    activeProvider: config.activeProvider || null,
+    providersJson: providersStr,
     updated_at: Date.now()
   };
   await query(
-    `INSERT INTO bot_config (id, model, base_url, api_key, fallback_models, api_mode, reasoning_effort, updated_at)
-     VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+    `INSERT INTO bot_config (id, model, base_url, api_key, fallback_models, api_mode, reasoning_effort, active_provider, providers_json, updated_at)
+     VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9)
      ON CONFLICT (id) DO UPDATE
        SET model = EXCLUDED.model, base_url = EXCLUDED.base_url,
            api_key = EXCLUDED.api_key, fallback_models = EXCLUDED.fallback_models,
            api_mode = EXCLUDED.api_mode, reasoning_effort = EXCLUDED.reasoning_effort,
+           active_provider = EXCLUDED.active_provider, providers_json = EXCLUDED.providers_json,
            updated_at = EXCLUDED.updated_at`,
-    [doc.model, doc.baseUrl, doc.apiKey, doc.fallbackModels, doc.apiMode, doc.reasoningEffort, doc.updated_at]
+    [
+      doc.model,
+      doc.baseUrl,
+      doc.apiKey,
+      doc.fallbackModels,
+      doc.apiMode,
+      doc.reasoningEffort,
+      doc.activeProvider,
+      doc.providersJson,
+      doc.updated_at
+    ]
   );
   return doc;
 }

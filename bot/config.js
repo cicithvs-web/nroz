@@ -1,5 +1,12 @@
 /**
- * bot/config.js — Pengaturan model/Base URL/API key/API Mode dan client DeepSeek Harness aktif.
+ * bot/config.js — Pengaturan Default (Base URL, API key, Model, Fallback Default)
+ *                 + daftar Provider Cadangan berurutan (`/provider add` & `/provider fallback`).
+ *
+ * Urutan fallback otomatis saat error:
+ *   1. Model utama Default (`/setmodel`, pakai `/setbaseurl` + `/setapikey`)
+ *   2. Daftar fallback Default (`/setfallback`, tetap pakai `/setbaseurl` + `/setapikey`)
+ *   3. Provider cadangan #1 -> semua model di `/provider fallback <nama1>` (pakai URL + key provider #1)
+ *   4. Provider cadangan #2 -> semua model di `/provider fallback <nama2>`, dst.
  *
  * Seluruh panggilan keluar menggunakan `lib/dshClient.js` (format kawat DeepSeek Harness,
  * tanpa fingerprint OpenAI Node.js SDK `OpenAI/JS` maupun `X-Stainless-*`).
@@ -21,6 +28,8 @@ const TELEGRAM_SEND_MAX_MB = Number(process.env.TELEGRAM_SEND_MAX_MB) || 48;
 
 const VALID_API_MODES = new Set(["auto", "chat_completions", "anthropic_messages", "codex_responses"]);
 const VALID_REASONING_EFFORTS = new Set(["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+const PROVIDER_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+const RESERVED_PROVIDER_NAMES = new Set(["default"]);
 
 function normalizeApiMode(raw) {
   const v = String(raw || "auto").trim().toLowerCase();
@@ -31,6 +40,12 @@ function normalizeReasoningEffort(raw) {
   const v = String(raw || "auto").trim().toLowerCase();
   if (v === "off" || v === "false") return "none";
   return VALID_REASONING_EFFORTS.has(v) ? v : "auto";
+}
+
+function normalizeProviderName(raw) {
+  const clean = String(raw || "").trim().toLowerCase();
+  if (!PROVIDER_NAME_RE.test(clean) || RESERVED_PROVIDER_NAMES.has(clean)) return null;
+  return clean;
 }
 
 /**
@@ -52,24 +67,72 @@ function parseFallbackModels(raw) {
   return out;
 }
 
-const defaultConfig = {
-  apiKey: process.env.API_KEY || "",
-  baseUrl: (process.env.BASE_URL || "").replace(/\/+$/, ""),
-  model: process.env.MODEL || "",
-  fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || ""),
-  apiMode: normalizeApiMode(process.env.API_MODE || "auto"),
-  reasoningEffort: normalizeReasoningEffort(process.env.REASONING_EFFORT || "auto")
-};
+function normalizeProviderEntry(raw = {}, fallback = {}) {
+  return {
+    baseUrl: String(raw?.baseUrl ?? raw?.baseURL ?? fallback.baseUrl ?? "").trim().replace(/\/+$/, ""),
+    apiKey: String(raw?.apiKey ?? fallback.apiKey ?? "").trim(),
+    apiMode: normalizeApiMode(raw?.apiMode ?? fallback.apiMode ?? "auto"),
+    reasoningEffort: normalizeReasoningEffort(raw?.reasoningEffort ?? fallback.reasoningEffort ?? "auto"),
+    models: parseFallbackModels(raw?.models !== undefined ? raw.models : fallback.models || [])
+  };
+}
 
-let currentConfig = { ...defaultConfig, fallbackModels: [...defaultConfig.fallbackModels] };
+/**
+ * Mengurai peta provider cadangan (terpisah dari Default — awal kosong `{}` = 0 provider).
+ */
+function parseProvidersMap(raw) {
+  let obj = raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      obj = JSON.parse(raw);
+    } catch (_) {
+      obj = null;
+    }
+  }
+  const out = {};
+  if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+    for (const [k, v] of Object.entries(obj)) {
+      const name = normalizeProviderName(k);
+      if (!name || !v || typeof v !== "object") continue;
+      out[name] = normalizeProviderEntry(v);
+    }
+  }
+  return out;
+}
+
+function buildDefaultConfig() {
+  return {
+    apiKey: String(process.env.API_KEY || "").trim(),
+    baseUrl: String(process.env.BASE_URL || "").trim().replace(/\/+$/, ""),
+    model: String(process.env.MODEL || "").trim(),
+    fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || ""),
+    apiMode: normalizeApiMode(process.env.API_MODE || "auto"),
+    reasoningEffort: normalizeReasoningEffort(process.env.REASONING_EFFORT || "auto"),
+    providers: parseProvidersMap(process.env.PROVIDERS_JSON || "")
+  };
+}
+
+function ensureConfigInvariants(cfg) {
+  return {
+    apiKey: String(cfg.apiKey || "").trim(),
+    baseUrl: String(cfg.baseUrl || "").trim().replace(/\/+$/, ""),
+    model: String(cfg.model || "").trim(),
+    fallbackModels: parseFallbackModels(cfg.fallbackModels),
+    apiMode: normalizeApiMode(cfg.apiMode),
+    reasoningEffort: normalizeReasoningEffort(cfg.reasoningEffort),
+    providers: parseProvidersMap(cfg.providers)
+  };
+}
+
+let currentConfig = ensureConfigInvariants(buildDefaultConfig());
 
 // Baca dari config.json lokal jika ada (agar langsung siap saat bot start)
 try {
   if (fs.existsSync(CONFIG_FILE)) {
     const local = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf-8"));
-    if (local.apiKey) currentConfig.apiKey = local.apiKey;
-    if (local.baseUrl) currentConfig.baseUrl = local.baseUrl.replace(/\/+$/, "");
-    if (local.model) currentConfig.model = local.model;
+    if (local.apiKey !== undefined) currentConfig.apiKey = local.apiKey;
+    if (local.baseUrl !== undefined) currentConfig.baseUrl = local.baseUrl;
+    if (local.model !== undefined) currentConfig.model = local.model;
     if (local.fallbackModels !== undefined) {
       currentConfig.fallbackModels = parseFallbackModels(local.fallbackModels);
     }
@@ -79,25 +142,145 @@ try {
     if (local.reasoningEffort !== undefined) {
       currentConfig.reasoningEffort = normalizeReasoningEffort(local.reasoningEffort);
     }
+    if (local.providers !== undefined) {
+      currentConfig.providers = parseProvidersMap(local.providers);
+    }
+    currentConfig = ensureConfigInvariants(currentConfig);
   }
 } catch (e) {
   console.warn("[Config] Gagal membaca config.json lokal:", e.message);
 }
 
-function buildActiveClient() {
-  return createDshClient({
-    apiKey: currentConfig.apiKey,
-    baseURL: currentConfig.baseUrl,
-    apiMode: currentConfig.apiMode,
-    reasoningEffort: currentConfig.reasoningEffort
+// ============================================================
+// CLIENT POOL (DEFAULT + PER-PROVIDER CADANGAN)
+// ============================================================
+
+const providerClientCache = new Map(); // "__default__" | providerName -> { sig, client }
+
+function buildManagedClient(entry) {
+  const c = createDshClient({
+    apiKey: entry.apiKey,
+    baseURL: entry.baseUrl,
+    apiMode: entry.apiMode,
+    reasoningEffort: entry.reasoningEffort
   });
+  Object.defineProperty(c, "_nrozManagedClient", { value: true, enumerable: false });
+  return c;
 }
 
-let client = buildActiveClient();
+function getClientForProvider(providerName = null) {
+  const clean = String(providerName || "").trim().toLowerCase();
+  const isDefault = !clean || clean === "default";
+  const cacheKey = isDefault ? "__default__" : clean;
+  const entry = isDefault
+    ? {
+        baseUrl: currentConfig.baseUrl,
+        apiKey: currentConfig.apiKey,
+        apiMode: currentConfig.apiMode,
+        reasoningEffort: currentConfig.reasoningEffort
+      }
+    : currentConfig.providers[clean] || {
+        baseUrl: currentConfig.baseUrl,
+        apiKey: currentConfig.apiKey,
+        apiMode: currentConfig.apiMode,
+        reasoningEffort: currentConfig.reasoningEffort
+      };
+
+  const sig = JSON.stringify([entry.baseUrl, entry.apiKey, entry.apiMode, entry.reasoningEffort]);
+  const cached = providerClientCache.get(cacheKey);
+  if (cached && cached.sig === sig) {
+    return cached.client;
+  }
+  const nextClient = buildManagedClient(entry);
+  providerClientCache.set(cacheKey, { sig, client: nextClient });
+  return nextClient;
+}
+
+let client = getClientForProvider("default");
 
 function refreshClient() {
-  client = buildActiveClient();
+  providerClientCache.clear();
+  client = getClientForProvider("default");
 }
+
+// ============================================================
+// PARSER & RESOLVER TARGET (`model` default vs `provider:model`)
+// ============================================================
+
+function parseModelSpec(rawSpec, cfg = currentConfig) {
+  const spec = String(rawSpec || "").trim();
+  const providers = cfg?.providers || {};
+
+  const colonIdx = spec.indexOf(":");
+  if (colonIdx > 0) {
+    const rawPrefix = spec.slice(0, colonIdx).trim();
+    const rest = spec.slice(colonIdx + 1).trim();
+    if (!rawPrefix.includes("/") && rest) {
+      const normPrefix = normalizeProviderName(rawPrefix);
+      if (normPrefix && providers[normPrefix]) {
+        return {
+          providerName: normPrefix,
+          modelName: rest,
+          isDefaultProvider: false,
+          rawSpec: spec,
+          canonicalSpec: `${normPrefix}:${rest}`
+        };
+      }
+    }
+  }
+
+  return {
+    providerName: "default",
+    modelName: spec,
+    isDefaultProvider: true,
+    rawSpec: spec,
+    canonicalSpec: spec ? `default:${spec}` : ""
+  };
+}
+
+function resolveModelTarget(rawSpec, cfg = currentConfig) {
+  const parsed = parseModelSpec(rawSpec, cfg);
+  const entry =
+    !parsed.isDefaultProvider && cfg?.providers?.[parsed.providerName]
+      ? cfg.providers[parsed.providerName]
+      : {
+          baseUrl: cfg?.baseUrl || "",
+          apiKey: cfg?.apiKey || "",
+          apiMode: cfg?.apiMode || "auto",
+          reasoningEffort: cfg?.reasoningEffort || "auto"
+        };
+  return {
+    spec: parsed.rawSpec,
+    canonicalSpec: parsed.canonicalSpec,
+    healthKey: parsed.canonicalSpec || parsed.modelName,
+    providerName: parsed.providerName,
+    isDefaultProvider: parsed.isDefaultProvider,
+    modelName: parsed.modelName,
+    baseUrl: entry.baseUrl,
+    apiKey: entry.apiKey,
+    apiMode: entry.apiMode,
+    reasoningEffort: entry.reasoningEffort
+  };
+}
+
+function getClientForModel(rawSpec, fallbackClient = null) {
+  const target = resolveModelTarget(rawSpec, currentConfig);
+  // Jika pemanggil (mis. unit test) menyerahkan mock client custom, pertahankan mock tersebut!
+  if (fallbackClient && !fallbackClient._nrozManagedClient) {
+    return { client: fallbackClient, target };
+  }
+  return { client: getClientForProvider(target.providerName), target };
+}
+
+function formatModelLabel(rawSpec, cfg = currentConfig) {
+  const target = resolveModelTarget(rawSpec, cfg);
+  if (!target.modelName) return "(belum diatur)";
+  return target.isDefaultProvider ? target.modelName : `${target.providerName}:${target.modelName}`;
+}
+
+// ============================================================
+// PERSISTENSI LOKAL & SINKRONISASI POSTGRESQL
+// ============================================================
 
 function saveLocalConfig() {
   try {
@@ -113,7 +296,7 @@ async function syncConfigFromDb() {
     const remote = await getBotConfig();
     if (remote) {
       if (remote.apiKey) currentConfig.apiKey = remote.apiKey;
-      if (remote.baseUrl) currentConfig.baseUrl = remote.baseUrl.replace(/\/+$/, "");
+      if (remote.baseUrl) currentConfig.baseUrl = remote.baseUrl;
       if (remote.model) currentConfig.model = remote.model;
       if (remote.fallbackModels !== null && remote.fallbackModels !== undefined) {
         currentConfig.fallbackModels = parseFallbackModels(remote.fallbackModels);
@@ -124,14 +307,20 @@ async function syncConfigFromDb() {
       if (remote.reasoningEffort) {
         currentConfig.reasoningEffort = normalizeReasoningEffort(remote.reasoningEffort);
       }
+      if (remote.providers !== null && remote.providers !== undefined) {
+        currentConfig.providers = parseProvidersMap(remote.providers);
+      }
+      currentConfig = ensureConfigInvariants(currentConfig);
       refreshClient();
       saveLocalConfig();
       const fbInfo = currentConfig.fallbackModels?.length
-        ? `, Fallback: ${currentConfig.fallbackModels.join(" -> ")}`
+        ? `, Fallback Default: ${currentConfig.fallbackModels.join(" -> ")}`
         : "";
+      const provCount = Object.keys(currentConfig.providers || {}).length;
+      const provInfo = provCount > 0 ? `, Provider Cadangan: ${provCount}` : "";
       const effMode = resolveDshApiMode(currentConfig);
       console.log(
-        `[Config] Pengaturan sinkron dari PostgreSQL (Model: ${currentConfig.model}, Wire: DeepSeekHarness/${effMode}${fbInfo})`
+        `[Config] Pengaturan sinkron dari PostgreSQL (Model: ${currentConfig.model}, Wire: DeepSeekHarness/${effMode}${fbInfo}${provInfo})`
       );
     } else {
       const effMode = resolveDshApiMode(currentConfig);
@@ -150,27 +339,28 @@ function getClient() {
   return client;
 }
 
-/** Mengubah sebagian pengaturan, membuat ulang client DeepSeek Harness bila perlu, lalu menyimpan lokal. */
-function updateConfig(patch) {
-  const normalized = { ...patch };
-  if (normalized.fallbackModels !== undefined) {
-    normalized.fallbackModels = parseFallbackModels(normalized.fallbackModels);
-  }
-  if (normalized.apiMode !== undefined) {
-    normalized.apiMode = normalizeApiMode(normalized.apiMode);
-  }
-  if (normalized.reasoningEffort !== undefined) {
-    normalized.reasoningEffort = normalizeReasoningEffort(normalized.reasoningEffort);
-  }
-  if (normalized.baseUrl !== undefined) {
-    normalized.baseUrl = String(normalized.baseUrl || "").replace(/\/+$/, "");
-  }
-  currentConfig = { ...currentConfig, ...normalized };
+/** Mengubah pengaturan Default (atau daftar providers), refresh client bila perlu, lalu simpan lokal. */
+function updateConfig(patch = {}) {
+  const next = {
+    ...currentConfig,
+    providers: { ...currentConfig.providers }
+  };
+
+  if (patch.apiKey !== undefined) next.apiKey = String(patch.apiKey || "").trim();
+  if (patch.baseUrl !== undefined) next.baseUrl = String(patch.baseUrl || "").trim().replace(/\/+$/, "");
+  if (patch.model !== undefined) next.model = String(patch.model || "").trim();
+  if (patch.fallbackModels !== undefined) next.fallbackModels = parseFallbackModels(patch.fallbackModels);
+  if (patch.apiMode !== undefined) next.apiMode = normalizeApiMode(patch.apiMode);
+  if (patch.reasoningEffort !== undefined) next.reasoningEffort = normalizeReasoningEffort(patch.reasoningEffort);
+  if (patch.providers !== undefined) next.providers = parseProvidersMap(patch.providers);
+
+  currentConfig = ensureConfigInvariants(next);
   if (
     patch.apiKey !== undefined ||
     patch.baseUrl !== undefined ||
     patch.apiMode !== undefined ||
-    patch.reasoningEffort !== undefined
+    patch.reasoningEffort !== undefined ||
+    patch.providers !== undefined
   ) {
     refreshClient();
   }
@@ -178,13 +368,84 @@ function updateConfig(patch) {
   return currentConfig;
 }
 
+// ============================================================
+// MANAJEMEN PROVIDER CADANGAN (`/provider add`, `/provider fallback`, ...)
+// ============================================================
+
+function upsertProvider(rawName, patch = {}) {
+  const name = normalizeProviderName(rawName);
+  if (!name) {
+    throw new Error(
+      "Nama provider tidak valid. Gunakan huruf kecil/angka/`_`/`-`, diawali huruf (maks 32 karakter, bukan `default`)."
+    );
+  }
+  const existing = currentConfig.providers[name] || {};
+  const merged = normalizeProviderEntry(
+    {
+      baseUrl: patch.baseUrl !== undefined ? patch.baseUrl : existing.baseUrl,
+      apiKey: patch.apiKey !== undefined ? patch.apiKey : existing.apiKey,
+      apiMode: patch.apiMode !== undefined ? patch.apiMode : existing.apiMode,
+      reasoningEffort: patch.reasoningEffort !== undefined ? patch.reasoningEffort : existing.reasoningEffort,
+      models: patch.models !== undefined ? patch.models : existing.models
+    },
+    existing
+  );
+  if (!merged.baseUrl) {
+    throw new Error(`Base URL untuk provider '${name}' wajib diisi.`);
+  }
+  const providers = { ...currentConfig.providers, [name]: merged };
+  updateConfig({ providers });
+  return { name, provider: currentConfig.providers[name] };
+}
+
+function setProviderFallbackModels(rawName, rawModels) {
+  const name = normalizeProviderName(rawName);
+  if (!name || !currentConfig.providers[name]) {
+    throw new Error(`Provider '${rawName}' tidak ditemukan. Tambahkan dulu lewat \`/provider add ${rawName} <baseUrl> <apiKey>\`.`);
+  }
+  const models = parseFallbackModels(rawModels);
+  const res = upsertProvider(name, { models });
+  return { name: res.name, models: res.provider.models, provider: res.provider };
+}
+
+function removeProvider(rawName) {
+  const name = normalizeProviderName(rawName);
+  if (!name || !currentConfig.providers[name]) {
+    throw new Error(`Provider '${rawName}' tidak ditemukan.`);
+  }
+  const providers = { ...currentConfig.providers };
+  delete providers[name];
+  updateConfig({ providers });
+  return { removed: name };
+}
+
+function listProviders() {
+  const now = Date.now();
+  return Object.entries(currentConfig.providers || {}).map(([name, entry], idx) => {
+    const provCb = providerCooldownState.get(name);
+    const cooldownSec = provCb && provCb.openUntil > now ? Math.ceil((provCb.openUntil - now) / 1000) : 0;
+    return {
+      order: idx + 1,
+      name,
+      baseUrl: entry.baseUrl,
+      apiKeyMasked: maskKey(entry.apiKey),
+      apiMode: entry.apiMode,
+      resolvedApiMode: resolveDshApiMode({
+        baseUrl: entry.baseUrl,
+        apiMode: entry.apiMode,
+        model: entry.models?.[0] || currentConfig.model
+      }),
+      reasoningEffort: entry.reasoningEffort,
+      models: [...(entry.models || [])],
+      healthy: cooldownSec === 0,
+      cooldownSec
+    };
+  });
+}
+
 function resetConfig() {
-  currentConfig = {
-    ...defaultConfig,
-    fallbackModels: parseFallbackModels(process.env.FALLBACK_MODEL || ""),
-    apiMode: normalizeApiMode(process.env.API_MODE || "auto"),
-    reasoningEffort: normalizeReasoningEffort(process.env.REASONING_EFFORT || "auto")
-  };
+  currentConfig = ensureConfigInvariants(buildDefaultConfig());
+  clearModelHealthState();
   refreshClient();
   saveLocalConfig();
   return currentConfig;
@@ -205,27 +466,38 @@ function isOwner(msgOrUserId) {
   return Boolean(OWNER_ID) && senderId === OWNER_ID;
 }
 
-/**
- * Deteksi apakah error API LLM bersifat sementara (timeout, jaringan putus, 429, 5xx, shim router)
- * sehingga layak di-retry secara otomatis.
- */
-// Cooldown ringan per model agar giliran baru tidak terus menembak model yang sedang down
-const modelCooldownState = new Map(); // model -> { failures, openUntil, openedCount }
+// ============================================================
+// CIRCUIT BREAKER PER TARGET (`provider:model`) & PER PROVIDER
+// ============================================================
+
+const modelCooldownState = new Map(); // healthKey -> { failures, openUntil, openedCount }
+const providerCooldownState = new Map(); // "default" | providerName -> { failures, openUntil, openedCount }
 const MODEL_CB_THRESHOLD = Number(process.env.CIRCUIT_FAILURE_THRESHOLD) || 2;
 const MODEL_CB_BASE_MS = Number(process.env.CIRCUIT_BASE_COOLDOWN_MS) || 30_000;
 const MODEL_CB_MAX_MS = Number(process.env.CIRCUIT_MAX_COOLDOWN_MS) || 300_000;
 
-function recordModelSuccess(modelName) {
-  if (!modelName) return;
-  modelCooldownState.delete(String(modelName).trim());
+function clearModelHealthState() {
+  modelCooldownState.clear();
+  providerCooldownState.clear();
 }
 
-function recordModelFailure(modelName, err) {
-  const key = String(modelName || "").trim();
-  if (!key) return;
+function recordModelSuccess(spec) {
+  if (!spec) return;
+  const target = resolveModelTarget(spec);
+  modelCooldownState.delete(target.healthKey);
+  modelCooldownState.delete(String(spec).trim());
+  providerCooldownState.delete(target.providerName);
+}
+
+function recordModelFailure(spec, err) {
+  const raw = String(spec || "").trim();
+  if (!raw) return;
+  const target = resolveModelTarget(raw);
+  const key = target.healthKey || raw;
   const st = modelCooldownState.get(key) || { failures: 0, openUntil: 0, openedCount: 0 };
   st.failures += 1;
   const status = Number(err?.status || err?.statusCode || 0);
+  const msg = String(err?.message || err || "");
   if (status === 401 || status === 402 || status === 404 || st.failures >= MODEL_CB_THRESHOLD) {
     st.openedCount += 1;
     const retryAfter = Number(err?.retryAfterMs || 0);
@@ -233,19 +505,35 @@ function recordModelFailure(modelName, err) {
     st.openUntil = Date.now() + Math.max(retryAfter, exp);
   }
   modelCooldownState.set(key, st);
+
+  const isProviderFatal =
+    status === 401 ||
+    status === 402 ||
+    /ECONNREFUSED|ENOTFOUND|ERR_TLS|invalid api key|insufficient.*quota|insufficient.*balance/i.test(msg);
+  if (isProviderFatal && target.providerName) {
+    const pSt = providerCooldownState.get(target.providerName) || { failures: 0, openUntil: 0, openedCount: 0 };
+    pSt.failures += 1;
+    pSt.openedCount += 1;
+    const exp = Math.min(MODEL_CB_MAX_MS, MODEL_CB_BASE_MS * Math.pow(2, pSt.openedCount - 1));
+    pSt.openUntil = Date.now() + exp;
+    providerCooldownState.set(target.providerName, pSt);
+  }
 }
 
-function sortByModelHealth(models) {
+function sortByModelHealth(specs) {
   const now = Date.now();
   const healthy = [];
   const cooling = [];
-  for (const m of models) {
-    const st = modelCooldownState.get(m);
-    if (st && st.openUntil > now) cooling.push({ m, until: st.openUntil });
-    else healthy.push(m);
+  for (const s of specs) {
+    const target = resolveModelTarget(s);
+    const mSt = modelCooldownState.get(target.healthKey) || modelCooldownState.get(s);
+    const pSt = providerCooldownState.get(target.providerName);
+    const openUntil = Math.max(mSt?.openUntil || 0, pSt?.openUntil || 0);
+    if (openUntil > now) cooling.push({ s, until: openUntil });
+    else healthy.push(s);
   }
   cooling.sort((a, b) => a.until - b.until);
-  return [...healthy, ...cooling.map((x) => x.m)];
+  return [...healthy, ...cooling.map((x) => x.s)];
 }
 
 function isTransientApiError(err) {
@@ -259,27 +547,43 @@ function isTransientApiError(err) {
 }
 
 /**
- * Menyusun rantai prioritas model `[utama, fallback1, fallback2, ...]`.
- * Jika `preferredModel` sedang aktif (misal sudah pindah ke fallback1 di ronde sebelumnya),
- * rantai dimulai dari `preferredModel` lalu maju ke `fallback2, fallback3, ...` agar tidak
- * membuang waktu menembak ulang model utama yang sedang down!
+ * Menyusun rantai prioritas model secara berurutan:
+ *   1. Model Utama Default (`/setmodel`)
+ *   2. Semua Fallback Default (`/setfallback`)
+ *   3. Provider Cadangan #1 -> semua model di `/provider fallback <prov1>`
+ *   4. Provider Cadangan #2 -> semua model di `/provider fallback <prov2>`, dst.
  */
 function getModelChain(preferredModel = "") {
-  const configuredFallbacks =
+  const defaultFallbacks =
     currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
       ? currentConfig.fallbackModels
       : parseFallbackModels(process.env.FALLBACK_MODEL || "");
   const primary = String(currentConfig.model || process.env.MODEL || "").trim();
 
+  // Provider cadangan berurutan sesuai urutan `/provider add`
+  const providerFallbackSpecs = [];
+  for (const [provName, provEntry] of Object.entries(currentConfig.providers || {})) {
+    for (const m of provEntry.models || []) {
+      providerFallbackSpecs.push(`${provName}:${m}`);
+    }
+  }
+
   const baseList = [];
-  for (const m of [primary, ...configuredFallbacks]) {
-    if (m && !baseList.includes(m)) baseList.push(m);
+  const seenCanon = new Set();
+  for (const m of [primary, ...defaultFallbacks, ...providerFallbackSpecs]) {
+    if (!m) continue;
+    const canon = resolveModelTarget(m).canonicalSpec || m;
+    if (!seenCanon.has(canon)) {
+      seenCanon.add(canon);
+      baseList.push(m);
+    }
   }
 
   const pref = String(preferredModel || "").trim();
   let ordered = baseList;
   if (pref) {
-    const idx = baseList.indexOf(pref);
+    const prefCanon = resolveModelTarget(pref).canonicalSpec || pref;
+    const idx = baseList.findIndex((item) => item === pref || resolveModelTarget(item).canonicalSpec === prefCanon);
     if (idx === -1) ordered = [pref, ...baseList];
     else if (idx > 0) ordered = [...baseList.slice(idx), ...baseList.slice(0, idx)];
   }
@@ -288,8 +592,7 @@ function getModelChain(preferredModel = "") {
 
 /**
  * Memanggil client.chat.completions.create dengan Exponential Backoff Auto-Retry
- * serta kaskade multi-fallback berantai (`utama -> fallback 1 -> fallback 2 -> ...`).
- * Menyematkan properti `_usedModel` pada hasil agar pemanggil tahu persis model mana yang berhasil menjawab!
+ * serta kaskade Default -> Fallback Default -> Provider #1 -> Provider #2 -> ...
  */
 async function createChatCompletionWithRetry(
   activeClient,
@@ -298,33 +601,35 @@ async function createChatCompletionWithRetry(
 ) {
   let lastErr;
   const hasReqOpts = reqOpts && Object.keys(reqOpts).length > 0;
-  const invoke = (callParams) =>
-    hasReqOpts
-      ? activeClient.chat.completions.create(callParams, reqOpts)
-      : activeClient.chat.completions.create(callParams);
 
   const chain = getModelChain(params.model);
   if (chain.length === 0 && params.model) chain.push(params.model);
 
   for (let mIdx = 0; mIdx < chain.length; mIdx++) {
-    const candidateModel = chain[mIdx];
+    const candidateSpec = chain[mIdx];
+    const { client: candidateClient, target } = getClientForModel(candidateSpec, activeClient);
     const attemptsForModel = mIdx === 0 ? maxAttempts : Math.min(2, maxAttempts);
+    const invoke = (callParams) =>
+      hasReqOpts
+        ? candidateClient.chat.completions.create(callParams, reqOpts)
+        : candidateClient.chat.completions.create(callParams);
 
     if (mIdx > 0) {
       console.warn(
-        `[${label} Fallback ${mIdx}/${chain.length - 1}] Beralih ke model cadangan '${candidateModel}' (sebelumnya gagal: ${lastErr?.message})...`
+        `[${label} Fallback ${mIdx}/${chain.length - 1}] Beralih ke '${formatModelLabel(candidateSpec)}' (sebelumnya gagal: ${lastErr?.message})...`
       );
     }
 
     for (let attempt = 1; attempt <= attemptsForModel; attempt++) {
       try {
-        const res = await invoke({ ...params, model: candidateModel });
-        recordModelSuccess(candidateModel);
+        const res = await invoke({ ...params, model: target.modelName });
+        recordModelSuccess(candidateSpec);
         if (res && typeof res === "object") {
-          res._usedModel = candidateModel;
+          res._usedModel = candidateSpec;
+          res._usedProvider = target.providerName;
         }
         if (mIdx > 0) {
-          console.log(`[${label} Fallback] ✅ Berhasil dijawab menggunakan '${candidateModel}'.`);
+          console.log(`[${label} Fallback] ✅ Berhasil dijawab menggunakan '${formatModelLabel(candidateSpec)}'.`);
         }
         return res;
       } catch (err) {
@@ -333,12 +638,12 @@ async function createChatCompletionWithRetry(
           const retryHeaderWait = Number(err?.retryAfterMs || 0);
           const waitMs = retryHeaderWait > 0 ? retryHeaderWait : baseDelayMs * Math.pow(2, attempt - 1);
           console.warn(
-            `[${label} Retry ${candidateModel}] Percobaan ${attempt}/${attemptsForModel} gagal (${err.message}); ulang dalam ${waitMs}ms...`
+            `[${label} Retry ${formatModelLabel(candidateSpec)}] Percobaan ${attempt}/${attemptsForModel} gagal (${err.message}); ulang dalam ${waitMs}ms...`
           );
           await new Promise((r) => setTimeout(r, waitMs));
           continue;
         }
-        recordModelFailure(candidateModel, err);
+        recordModelFailure(candidateSpec, err);
         break;
       }
     }
@@ -352,10 +657,23 @@ module.exports = {
   TELEGRAM_SEND_MAX_MB,
   VALID_API_MODES,
   VALID_REASONING_EFFORTS,
+  PROVIDER_NAME_RE,
   normalizeApiMode,
   normalizeReasoningEffort,
+  normalizeProviderName,
+  normalizeProviderEntry,
+  parseProvidersMap,
+  parseModelSpec,
+  resolveModelTarget,
+  formatModelLabel,
   getConfig,
   getClient,
+  getClientForProvider,
+  getClientForModel,
+  listProviders,
+  upsertProvider,
+  setProviderFallbackModels,
+  removeProvider,
   updateConfig,
   resetConfig,
   syncConfigFromDb,
@@ -366,5 +684,6 @@ module.exports = {
   isTransientApiError,
   recordModelSuccess,
   recordModelFailure,
+  clearModelHealthState,
   createChatCompletionWithRetry
 };

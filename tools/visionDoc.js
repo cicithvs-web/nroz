@@ -25,13 +25,17 @@ const MIME_BY_EXT = {
 function getActiveLlm(context = {}) {
   let activeClient = context.client || null;
   let activeModel = context.model || null;
-  if (!activeClient || !activeModel) {
-    try {
-      const { getClient, getConfig } = require("../bot/config");
+  try {
+    const { getClient, getConfig, getClientForModel } = require("../bot/config");
+    activeModel = activeModel || getConfig()?.model;
+    if (typeof getClientForModel === "function" && activeModel) {
+      const resolved = getClientForModel(activeModel, activeClient || getClient());
+      activeClient = resolved.client;
+      activeModel = resolved.target.modelName || activeModel;
+    } else {
       activeClient = activeClient || getClient();
-      activeModel = activeModel || getConfig()?.model;
-    } catch (_) {}
-  }
+    }
+  } catch (_) {}
   return { activeClient, activeModel };
 }
 
