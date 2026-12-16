@@ -31,6 +31,11 @@ const { getChatWorkspace, cleanupOldWorkspaceFiles } = require("./workspace");
 const { buildMessagesWithSystem } = require("./prompt");
 const { activeTurnSessions, executeAICompletionAndReply } = require("./agentLoop");
 const {
+  collectSessionProgressSnapshot,
+  formatInstantStatusReport,
+  generateReadOnlyProgressSummary
+} = require("./progressMonitor");
+const {
   getHistoryForAI,
   getChatState,
   newTopic,
@@ -66,6 +71,7 @@ let tunnelUrlCache = null;
 const PUBLIC_COMMANDS = [
   { command: "start", description: "Menu utama dan daftar fitur" },
   { command: "newtopic", description: "Mulai topik baru (bersihkan konteks obrolan)" },
+  { command: "status", description: "📡 Cek progres live AI (/status ai untuk ringkasan AI)" },
   { command: "stop", description: "Hentikan pekerjaan AI yang sedang berjalan" },
   { command: "approval", description: "🛡️ Mode konfirmasi keamanan tool (smart/strict/off)" },
   { command: "tasks", description: "Lihat & batalkan pengingat dan pemantau web" },
@@ -193,7 +199,7 @@ function registerCommands(bot) {
     }
 
     let text =
-      "Halo! Saya *Nroz AI Agent* 🤖\n\nSiap membantumu berdiskusi, mengeksekusi kode, memeriksa server VPS, browsing internet, mengelola proyek coding di *Persistent Docker Sandbox* terisolasi, serta berbagai fitur canggih:\n• 🎙️ *Voice Note Transcriber* (bicara langsung via pesan suara)\n• 📊 *Data Analyst & Code Intelligence* (`code_intel` AST, `ripgrep`, & grafik otomatis)\n• 🎥 *Remotion React Video Creator* (bikin video MP4 animasi dari React)\n• 🌐 *Instant Web Preview & Live Desktop* (link publik HTTPS & `noVNC` via Cloudflare Tunnel)\n• ⏰ *Pengingat & Self-Healing Watchdog* (Reminder, Cron Agent, & Pemantau Server)\n• 🎬 *Media Downloader & Converter* (yt-dlp & ffmpeg)\n\n*Perintah Tersedia:*\n• /newtopic : Mulai obrolan / topik baru\n• /stop : Hentikan pekerjaan AI yang sedang berjalan\n• /approval : Cek / atur mode gerbang keamanan tool (`smart`/`strict`/`off`)\n• /workspace : Cek daftar file di folder server kamu\n• /desktop & /stopdesktop : Buka / tutup layar komputer virtual live (`noVNC`)\n• /sandbox & /resetsandbox : Cek status atau reset container sandbox Docker\n• /tasks & /canceltask : Cek atau batalkan jadwal pengingat & pemantau web\n• /skills & /learn : Lihat katalog skill AI atau simpan skill baru\n• /summary : Lihat ringkasan memori percakapan\n• /clean : Hapus & bersihkan file di workspace kamu\n• /pause & /resume : Jeda / aktifkan respon bot";
+      "Halo! Saya *Nroz AI Agent* 🤖\n\nSiap membantumu berdiskusi, mengeksekusi kode, memeriksa server VPS, browsing internet, mengelola proyek coding di *Persistent Docker Sandbox* terisolasi, serta berbagai fitur canggih:\n• 🎙️ *Voice Note Transcriber* (bicara langsung via pesan suara)\n• 📊 *Data Analyst & Code Intelligence* (`code_intel` AST, `ripgrep`, & grafik otomatis)\n• 🎥 *Remotion React Video Creator* (bikin video MP4 animasi dari React)\n• 🌐 *Instant Web Preview & Live Desktop* (link publik HTTPS & `noVNC` via Cloudflare Tunnel)\n• ⏰ *Pengingat & Self-Healing Watchdog* (Reminder, Cron Agent, & Pemantau Server)\n• 🎬 *Media Downloader & Converter* (yt-dlp & ffmpeg)\n\n*Perintah Tersedia:*\n• /newtopic : Mulai obrolan / topik baru\n• /status : Cek status & progres live AI (`/status ai` untuk kabar singkat dari AI)\n• /stop : Hentikan pekerjaan AI yang sedang berjalan\n• /approval : Cek / atur mode gerbang keamanan tool (`smart`/`strict`/`off`)\n• /workspace : Cek daftar file di folder server kamu\n• /desktop & /stopdesktop : Buka / tutup layar komputer virtual live (`noVNC`)\n• /sandbox & /resetsandbox : Cek status atau reset container sandbox Docker\n• /tasks & /canceltask : Cek atau batalkan jadwal pengingat & pemantau web\n• /skills & /learn : Lihat katalog skill AI atau simpan skill baru\n• /summary : Lihat ringkasan memori percakapan\n• /clean : Hapus & bersihkan file di workspace kamu\n• /pause & /resume : Jeda / aktifkan respon bot";
     if (isOwner(msg)) {
       text +=
         "\n\n👑 *Menu Khusus Owner:*\n• /config : Cek & kelola Model, Fallback, Base URL, API Mode, Reasoning, & API Key\n• /setmodel, /setfallback, /setbaseurl, /setapimode, /setreasoning, /setapikey, /resetconfig\n• /hooks, /addhook, /delhook, /webhookurl : Kelola endpoint webhook masuk\n• /cleanall : Bersihkan semua workspace > 3 hari\n• /approve <id> & /reject <id> : Izinkan / cabut akses user\n• /backup, /backupfull, & /restore : Backup & restore database/workspace";
@@ -390,6 +396,41 @@ function registerCommands(bot) {
     } else {
       await replyText(msg, `❌ Tugas dengan ID \`${taskId}\` tidak ditemukan.`);
     }
+  });
+
+  // --- PERINTAH PANTAU PROGRES LIVE: /status & /status ai ---
+  bot.onText(/^\/status(?:@\w+)?(?:\s+(\S+))?$/, async (msg, match) => {
+    if (msg.from && msg.from.is_bot) return;
+
+    const access = await checkUserAccess(msg);
+    if (!access.allowed) {
+      return handleAccessDenied(msg, access.status);
+    }
+
+    const sessionId = getSessionId(msg);
+    const mode = String(match?.[1] || "").trim().toLowerCase();
+    const turnState = activeTurnSessions.get(sessionId) || null;
+    const snap = collectSessionProgressSnapshot(sessionId, turnState);
+
+    if (mode === "ai" || mode === "narrate" || mode === "summary") {
+      if (!snap.active && snap.activeJobs.length === 0) {
+        return replyText(msg, formatInstantStatusReport(snap));
+      }
+      const aiRes = await generateReadOnlyProgressSummary(snap);
+      if (aiRes.ok) {
+        if (turnState) {
+          turnState.lastNarratorSummary = aiRes.summary;
+          turnState.lastNarratorAt = Date.now();
+        }
+        return replyText(msg, formatInstantStatusReport(snap, { aiSummary: aiRes.summary, aiModel: aiRes.usedModel }));
+      }
+      return replyText(
+        msg,
+        `${formatInstantStatusReport(snap)}\n\n⚠️ _Ringkasan AI sementara gagal (${aiRes.error}); status lokal tetap akurat._`
+      );
+    }
+
+    return replyText(msg, formatInstantStatusReport(snap));
   });
 
   // --- PERINTAH REM DARURAT: STOP / CANCEL PROSES MARATON AI ---

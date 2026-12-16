@@ -45,6 +45,54 @@ function hasActiveBackgroundJobs(sessionId) {
   return false;
 }
 
+/**
+ * Snapshot read-only daftar background job milik suatu sesi (TIDAK menggeser cursor `outOffset`/`errOffset`).
+ * Dipakai oleh Live Progress Heartbeat, `/status`, dan AI Progress Narrator.
+ */
+function getBackgroundJobSnapshots(sessionId, { maxTailBytes = 1200, onlyActive = false } = {}) {
+  pruneBackgroundJobs();
+  const sid = String(sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+  const now = Date.now();
+  const list = [];
+
+  for (const [id, job] of backgroundJobs.entries()) {
+    const jobSafe = String(job.sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+    if (jobSafe !== sid) continue;
+    const finished = fs.existsSync(job.exitPath);
+    if (onlyActive && finished) continue;
+    const exitCode = finished ? tailFile(job.exitPath, 16).trim() || "0" : null;
+    const rawOut =
+      job.outPath && fs.existsSync(job.outPath)
+        ? tailFile(job.outPath, maxTailBytes)
+        : job.logPath && fs.existsSync(job.logPath)
+          ? tailFile(job.logPath, maxTailBytes)
+          : "";
+    const rawErr = job.errPath && fs.existsSync(job.errPath) ? tailFile(job.errPath, Math.floor(maxTailBytes / 2)) : "";
+    const combined = [rawOut, rawErr].filter(Boolean).join("\n").replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, "");
+    const tailLines = combined
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .slice(-4);
+
+    list.push({
+      id,
+      command: job.command || "",
+      description: job.description || "",
+      cwd: job.cwd || "/workspace",
+      running: !finished,
+      killed: Boolean(job.killed),
+      exitCode,
+      elapsedSec: Math.max(0, Math.round((now - job.startedAt) / 1000)),
+      tailLines
+    });
+  }
+
+  // Urutkan job yang masih berjalan di atas, terbaru lebih dulu
+  list.sort((a, b) => Number(b.running) - Number(a.running) || a.elapsedSec - b.elapsedSec);
+  return list;
+}
+
 /** Perintah yang menyita CPU penuh — diberi prioritas rendah selama video sedang dirender. */
 const HEAVY_RENDER_RE = /(npx\s+remotion|remotion\s+render|render\.mjs|moviepy|manim|blender|headless[-_]shell|chrome-headless|ffmpeg\b.*(-c:v|libx264|libx265|--preset)|encod(e|ing))/i;
 
@@ -777,5 +825,6 @@ module.exports = {
   toolCheckCommandOutput,
   toolWaitCommandOutput,
   toolRunCode,
-  hasActiveBackgroundJobs
+  hasActiveBackgroundJobs,
+  getBackgroundJobSnapshots
 };

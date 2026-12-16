@@ -296,14 +296,17 @@ test("6. Smart Doom-Loop Guard: maraton produktif 200+ langkah bebas jalan, loop
 });
 
 test("7. Multi-Fallback Model Cascade: Utama gagal -> Fallback 1 gagal -> Fallback 2 berhasil & _usedModel terupdate", async () => {
-  const { updateConfig, getModelChain, createChatCompletionWithRetry } = require("../bot/config");
+  const { updateConfig, getModelChain, clearModelHealthState, createChatCompletionWithRetry } = require("../bot/config");
   const cfgPath = path.join(__dirname, "..", "config.json");
   const hadCfgFile = fs.existsSync(cfgPath);
-  const prev = { ...require("../bot/config").getConfig() };
+  const rawCfg = hadCfgFile ? fs.readFileSync(cfgPath, "utf-8") : null;
+  const prev = JSON.parse(JSON.stringify(require("../bot/config").getConfig()));
   try {
+    clearModelHealthState();
     updateConfig({
       model: "deepseek-v4.1-flash",
-      fallbackModels: ["glm-5.3-flash", "qwen3-coder-plus"]
+      fallbackModels: ["glm-5.3-flash", "qwen3-coder-plus"],
+      providers: {}
     });
 
     assert.deepEqual(getModelChain("deepseek-v4.1-flash"), [
@@ -348,8 +351,13 @@ test("7. Multi-Fallback Model Cascade: Utama gagal -> Fallback 1 gagal -> Fallba
     assert.equal(res._usedModel, "qwen3-coder-plus");
     assert.equal(res.choices[0].message.content, "Dijawab oleh Fallback 2!");
   } finally {
+    clearModelHealthState();
     updateConfig(prev);
-    if (!hadCfgFile && fs.existsSync(cfgPath)) fs.unlinkSync(cfgPath);
+    if (hadCfgFile && rawCfg !== null) {
+      fs.writeFileSync(cfgPath, rawCfg, { encoding: "utf-8", mode: 0o600 });
+    } else if (!hadCfgFile && fs.existsSync(cfgPath)) {
+      fs.unlinkSync(cfgPath);
+    }
   }
 });
 

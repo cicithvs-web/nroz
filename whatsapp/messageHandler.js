@@ -32,6 +32,11 @@ const { extractPlainText } = require("./mediaHandler");
 
 const { isChatPaused, setChatPaused, newTopic } = require("../dbHelper.js");
 const { activeTurnSessions } = require("../bot/agentLoop");
+const {
+  collectSessionProgressSnapshot,
+  formatInstantStatusReport,
+  generateReadOnlyProgressSummary
+} = require("../bot/progressMonitor");
 const { cancelPendingAsks } = require("../tools/ask");
 const { clearSessionTodos } = require("../tools/todo");
 const { clearSessionApprovals } = require("../lib/toolHooks");
@@ -90,6 +95,21 @@ async function handleOwnerQuickControl({ tgUserId, sock, msg, text, contactKey, 
     clearSessionApprovals(sessionId);
     invalidateMemorySnapshot(sessionId);
     await sendControlReply(tgUserId, sock, replyJid, "🔄 Topik baru dimulai — konteks percakapan AI di chat ini sudah dibersihkan.", msg);
+    return true;
+  }
+
+  if (cmd === ".status" || cmd === ".status ai") {
+    const turnState = activeTurnSessions.get(sessionId) || null;
+    const snap = collectSessionProgressSnapshot(sessionId, turnState);
+    if (cmd === ".status ai" && (snap.active || snap.activeJobs.length > 0)) {
+      const aiRes = await generateReadOnlyProgressSummary(snap);
+      const txt = aiRes.ok
+        ? formatInstantStatusReport(snap, { aiSummary: aiRes.summary, aiModel: aiRes.usedModel })
+        : formatInstantStatusReport(snap);
+      await sendControlReply(tgUserId, sock, replyJid, txt, msg);
+    } else {
+      await sendControlReply(tgUserId, sock, replyJid, formatInstantStatusReport(snap), msg);
+    }
     return true;
   }
 

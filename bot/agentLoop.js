@@ -42,6 +42,7 @@ const { formatTodoDetailsForTelegram } = require("../tools/todo");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
 const { activateSessionToolsFromUserText } = require("./prompt");
+const { createTurnProgressMonitor } = require("./progressMonitor");
 
 // Sesi AI yang sedang berjalan (untuk /stop & tombol Stop native): sessionId -> { cancelled, abort }
 const activeTurnSessions = new Map();
@@ -326,6 +327,19 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     cancelled: false,
     finishing: false,
     draftId: turnDraftId,
+    startedAt: turnStartMs,
+    userRequest: userPromptForFiles,
+    model,
+    round: 0,
+    phase: "starting",
+    phaseLabel: `Menghubungi ${formatModelLabel(model) || "AI"}`,
+    phaseStartedAt: turnStartMs,
+    activeToolName: null,
+    activeToolJobId: null,
+    lastStreamChunkAt: 0,
+    steps,
+    lastNarratorSummary: "",
+    lastNarratorAt: 0,
     steeringQueue: [],
     persistedPromises: [],
     onSteered: null,
@@ -342,6 +356,14 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
   };
   activeTurnSessions.set(sessionId, turnState);
 
+  const setTurnPhase = (phase, phaseLabel, { toolName = null, jobId = null } = {}) => {
+    turnState.phase = phase;
+    turnState.phaseLabel = phaseLabel;
+    turnState.phaseStartedAt = Date.now();
+    turnState.activeToolName = toolName;
+    turnState.activeToolJobId = jobId ? String(jobId).trim() : null;
+  };
+
   // Di chat pribadi, push ke sendRichMessageDraft selama tidak sedang dipakai live terminal stream
   const pushRichDraft = (payloadOpts) => {
     if (!isPrivate || isDraftStreaming(chatId)) return Promise.resolve(false);
@@ -357,6 +379,16 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
       keep_on_stop: true
     });
   };
+
+  // Pemantau progres 3-lapis: Lapis 1 heartbeat draft 0-token (~10s) + Lapis 3 AI Narrator read-only (>90s)
+  const progressMonitor = createTurnProgressMonitor({
+    sessionId,
+    turnState,
+    isPrivate,
+    client,
+    onHeartbeatDraft: (statusText) => pushRichDraft({ statusText }),
+    onGroupStatus: !isPrivate ? (text) => replyTextFn(text) : null
+  });
 
   turnState.onSteered = (preview) => {
     if (isPrivate && !isDraftStreaming(chatId)) {
@@ -412,6 +444,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     }
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
+      turnState.round = round + 1;
+      turnState.model = model;
       // Cek apakah user menekan tombol Stop native atau mengirim /stop
       if (turnState.cancelled) {
         turnState.finishing = true;
@@ -467,6 +501,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         }
 
         currentStreamAbort = new AbortController();
+        turnState.model = candidateSpec;
+        setTurnPhase("streaming", `Bernalar (${candidateLabel})`);
         contextTracker.setModel(candidateModel);
         contextTracker.noteRequest(estimateMessagesChars(currentMessages));
         try {
@@ -485,6 +521,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           const toolCallAccumulator = {};
 
           for await (const chunk of withStreamIdleWatchdog(stream, { abortController: currentStreamAbort })) {
+            turnState.lastStreamChunkAt = Date.now();
             if (turnState.cancelled) {
               currentStreamAbort.abort();
               break;
@@ -597,6 +634,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
       // 2. Fallback non-streaming jika stream gagal (dilengkapi Auto-Retry Exponential Backoff)
       if (!isStreamSuccess) {
+        setTurnPhase("streaming", `Menghubungi fallback (${formatModelLabel(model)})`);
         contextTracker.noteRequest(estimateMessagesChars(currentMessages));
         try {
           const fallbackRes = await createChatCompletionWithRetry(
@@ -682,9 +720,11 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           if (type === "file") turnMediaSent.files++;
         },
         onSubagentProgress: async ({ role, tool, args }) => {
+          const subDesc = `Subagent (${role}): ${describeToolCall(tool, args)}`;
+          setTurnPhase("subagent", subDesc, { toolName: tool, jobId: args?.job_id || null });
           if (isPrivate) {
             await pushRichDraft({
-              statusText: `🤖 Subagent (${role}): sedang ${describeToolCall(tool, args)}...`
+              statusText: `🤖 ${subDesc}...`
             });
           }
         }
@@ -705,8 +745,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           return { toolCall, fnName, fnArgs, parseError: parsed.ok ? null : parsed.error, stepNo: stepIndex, langkah };
         });
 
+        const ringkasanParalel = prepared.map((p) => p.langkah).join(" · ").slice(0, 180);
+        setTurnPhase("tool", `${prepared.length} tool paralel: ${ringkasanParalel}`);
         if (isPrivate) {
-          const ringkasanParalel = prepared.map((p) => p.langkah).join(" · ").slice(0, 180);
           await pushRichDraft({
             statusText: `⚡ Menjalankan ${prepared.length} tool paralel: ${ringkasanParalel}...`
           });
@@ -753,6 +794,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
 
           stepIndex++;
           const langkah = describeToolCall(fnName, fnArgs);
+          setTurnPhase("tool", langkah, { toolName: fnName, jobId: fnArgs?.job_id || null });
           if (isPrivate) {
             const actionText =
               langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
@@ -903,6 +945,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     // 5. Padatkan riwayat ke Summary di background jika obrolan sudah banyak
     triggerBackgroundCompaction(sessionId);
   } finally {
+    progressMonitor.stop();
     turnState.finishing = true;
     if (activeTurnSessions.get(sessionId) === turnState) activeTurnSessions.delete(sessionId);
   }
