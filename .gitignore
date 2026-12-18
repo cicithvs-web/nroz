@@ -4,6 +4,8 @@ remotion-engine/node_modules/
 
 # Environment and sensitive configs
 .env
+.env.save
+.nroz-profile
 config.json
 scheduler_data.json
 webhook_data.json

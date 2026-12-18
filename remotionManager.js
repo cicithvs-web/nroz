@@ -22,6 +22,24 @@ const REMOTION_DIR = path.join(__dirname, "remotion-engine");
 const REMOTION_PUBLIC = path.join(REMOTION_DIR, "public");
 const WORKSPACE_BASE = path.join(__dirname, "workspace");
 
+/**
+ * Pastikan dependensi remotion-engine sudah terpasang (tidak ada pada instalasi profil Lite).
+ * @returns {{ ready: boolean, reason?: string }}
+ */
+function checkRemotionReady(remotionDir = REMOTION_DIR) {
+  const cliBin = path.join(remotionDir, "node_modules", ".bin", "remotion");
+  const pkgDir = path.join(remotionDir, "node_modules", "remotion");
+  if (!fs.existsSync(cliBin) && !fs.existsSync(pkgDir)) {
+    return {
+      ready: false,
+      reason:
+        "Remotion Engine belum terpasang di server ini (server kemungkinan memakai profil Lite). " +
+        "Jalankan `nroz upgrade-full` di terminal VPS (atau `cd remotion-engine && npm install && npx remotion browser ensure`) untuk mengaktifkan render video."
+    };
+  }
+  return { ready: true };
+}
+
 // Batas durasi render. Dulu dipatok 60 detik sehingga video panjang dipotong diam-diam;
 // sekarang 15 menit karena render berjalan di antrean latar belakang.
 const MAX_RENDER_SECONDS = Number(process.env.REMOTION_MAX_RENDER_SECONDS) || 900;
@@ -173,6 +191,11 @@ async function runRender({
   onProgress,
   onMeta
 }) {
+  const readyCheck = checkRemotionReady();
+  if (!readyCheck.ready) {
+    return { success: false, error: readyCheck.reason };
+  }
+
   const safeSession = String(sessionId).replace(/[^a-zA-Z0-9_\-]/g, "_");
   const userWs = path.join(WORKSPACE_BASE, safeSession);
   if (!fs.existsSync(userWs)) fs.mkdirSync(userWs, { recursive: true });
@@ -803,6 +826,7 @@ function getRenderQueueStatus() {
 }
 
 module.exports = {
+  checkRemotionReady,
   queueRender,
   resumePersistedJobs,
   onRenderComplete,

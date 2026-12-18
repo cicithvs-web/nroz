@@ -1,0 +1,94 @@
+name: Build & Publish Nroz Sandbox Images (GHCR)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile.sandbox"
+      - "Dockerfile.sandbox.lite"
+      - "sandbox-scripts/**"
+      - "sandbox-templates/**"
+      - ".github/workflows/build-sandbox.yml"
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: "Profil image yang di-build (both | lite | full)"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - both
+          - lite
+          - full
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-lite:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == 'both' || inputs.profile == 'lite' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase owner
+        id: meta
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push nroz-sandbox:lite
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.sandbox.lite
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/nroz-sandbox:lite
+            ghcr.io/${{ steps.meta.outputs.owner }}/nroz-sandbox:lite-v3
+          cache-from: type=gha,scope=nroz-sandbox-lite
+          cache-to: type=gha,mode=max,scope=nroz-sandbox-lite
+
+  build-full:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.profile == 'both' || inputs.profile == 'full' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase owner
+        id: meta
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push nroz-sandbox:latest (full)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.sandbox
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/nroz-sandbox:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/nroz-sandbox:full
+            ghcr.io/${{ steps.meta.outputs.owner }}/nroz-sandbox:v3
+          cache-from: type=gha,scope=nroz-sandbox-full
+          cache-to: type=gha,mode=max,scope=nroz-sandbox-full

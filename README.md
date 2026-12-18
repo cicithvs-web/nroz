@@ -4,6 +4,21 @@ Bot Telegram AI Agent otonom berfitur lengkap dengan **Native DeepSeek Harness W
 
 ---
 
+## ⚡ Instalasi Cepat 1 Baris (`curl | bash`)
+
+Di VPS Debian/Ubuntu baru (otomatis memasang ke `~/.local/share/nroz`, menjalankan wizard 5 pertanyaan, menyiapkan PostgreSQL, menarik pre-built Docker sandbox, & memasang CLI `nroz`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cicithvs-web/nroz/main/install.sh | bash
+```
+
+- **Profil Lite** *(rekomendasi, ~2–3 menit)*: fokus Coding Agent, Stateful LSP (TypeScript 7 + Pyright), Telegram/WhatsApp, & Docker Sandbox ringan.
+- **Profil Full**: tambah Remotion Video Engine, Live Desktop noVNC, Voice TTS/Whisper, & Blender. Bisa upgrade kapan saja lewat `nroz upgrade-full`.
+- **Opsi kustom:** `curl -fsSL ... | bash -s -- --lite --dir=/opt/nroz` atau mode otomatis (`--non-interactive` dengan env `BOT_TOKEN`, `OWNER_ID`, `BASE_URL`, `API_KEY`, `MODEL`).
+- **CLI harian (`nroz`):** `nroz status`, `nroz logs -f`, `nroz config`, `nroz update [--image]`, `nroz doctor`, `nroz restart`.
+
+---
+
 ## 🌟 Fitur Utama
 
 1. **⚡ Native DeepSeek Harness Wire Protocol & Multi-Mode Transport (`lib/dshClient.js`)**:

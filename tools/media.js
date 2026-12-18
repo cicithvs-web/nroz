@@ -8,7 +8,7 @@ const path = require("path");
 const https = require("https");
 const http = require("http");
 const { startWebPreview } = require("../webPreviewManager.js");
-const { queueRender } = require("../remotionManager.js");
+const { checkRemotionReady, queueRender } = require("../remotionManager.js");
 const { sessionWorkspacePath } = require("../lib/paths");
 const { assertPublicUrl, BlockedUrlError } = require("../lib/netGuard");
 const { truncate, resolveFilePath } = require("./common");
@@ -275,6 +275,11 @@ async function toolStartWebPreview({ port, duration_minutes, sessionId }) {
  * Tool: render_remotion_video
  */
 async function toolRenderRemotionVideo({ code, duration_seconds, fps, width, height, title, sessionId, tts_text, tts_lines, tts_voice, audio_path, chatId, threadId }) {
+  const ready = checkRemotionReady();
+  if (!ready.ready) {
+    return `❌ ${ready.reason}`;
+  }
+
   if (!code || typeof code !== "string") {
     return "❌ Parameter 'code' (kode React/Remotion) wajib diisi.";
   }

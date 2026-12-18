@@ -1,0 +1,57 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8
+
+# ── 1. Core Coding Agent & Dev Tooling (Profil Lite — Cepat & Ringan ~1 GB) ──
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash ca-certificates curl wget git git-lfs openssh-client rsync \
+    gnupg sudo locales tzdata procps psmisc lsof tree file less nano vim-tiny bc \
+    ripgrep fd-find fzf jq gawk sed grep patch diffutils findutils dos2unix \
+    zip unzip xz-utils bzip2 gzip tar \
+    build-essential pkg-config sqlite3 libsqlite3-dev \
+    iproute2 iputils-ping dnsutils netcat-openbsd socat openssl \
+    python3 python3-pip python3-venv python3-dev \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
+
+# ── 2. Global Node Tooling + Stateful LSP (TypeScript 7 + Pyright) ──────────
+RUN npm install -g pnpm yarn typescript tsx pyright serve \
+    && npm cache clean --force
+
+# ── 3. Core Python Tooling untuk Coding, API, Testing, & Scripting ──────────
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-requests python3-httpx python3-bs4 python3-lxml \
+    python3-yaml python3-dotenv python3-pydantic python3-rich python3-pytest \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb \
+    && printf "[global]\nbreak-system-packages = true\ntimeout = 180\nretries = 10\n" > /etc/pip.conf
+
+# ── 4. Concurrency-Safe Shared Package Wrappers (/opt/shared + flock) & Templates ──
+COPY sandbox-scripts/pip /usr/local/sbin/pip
+COPY sandbox-scripts/npm /usr/local/sbin/npm
+COPY sandbox-scripts/apt-get /usr/local/sbin/apt-get
+COPY sandbox-scripts/sync-shared-apt /usr/local/bin/sync-shared-apt
+COPY sandbox-templates/ /opt/templates/
+
+RUN mkdir -p /opt/shared /opt/templates /opt/browser-profile \
+    && cp /usr/local/sbin/pip /usr/local/sbin/pip3 \
+    && cp /usr/local/sbin/apt-get /usr/local/sbin/apt \
+    && chmod +x /usr/local/sbin/pip /usr/local/sbin/pip3 /usr/local/sbin/npm \
+       /usr/local/sbin/apt-get /usr/local/sbin/apt /usr/local/bin/sync-shared-apt
+
+ENV PYTHONUSERBASE="/opt/shared/pyuser" \
+    PIP_CACHE_DIR="/opt/shared/cache/pip" \
+    UV_CACHE_DIR="/opt/shared/cache/uv" \
+    NPM_CONFIG_PREFIX="/opt/shared/npm" \
+    NPM_CONFIG_CACHE="/opt/shared/cache/npm" \
+    PATH="/root/.local/bin:/opt/shared/bin:/opt/shared/pyuser/bin:/opt/shared/npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+LABEL nroz.image.v="3" \
+      nroz.image.profile="lite"
+
+WORKDIR /workspace
+
+CMD ["tail", "-f", "/dev/null"]
