@@ -669,9 +669,25 @@ function cleanupSessionLspSafe(sessionId) {
   } catch (_) {}
 }
 
+function cleanupSessionRuntimeSafe(sessionId) {
+  cleanupSessionLspSafe(sessionId);
+  try {
+    const ts = require("./bot/terminalStream.js");
+    if (typeof ts.clearTerminalStreamsForSession === "function") {
+      ts.clearTerminalStreamsForSession(sessionId);
+    }
+  } catch (_) {}
+  try {
+    const sh = require("./tools/shell.js");
+    if (typeof sh.clearBackgroundJobsForSession === "function") {
+      sh.clearBackgroundJobsForSession(sessionId);
+    }
+  } catch (_) {}
+}
+
 function resetSandbox(sessionId) {
   const safe = getSafeSessionId(sessionId);
-  cleanupSessionLspSafe(safe);
+  cleanupSessionRuntimeSafe(safe);
   lastUsed.delete(safe);
   const containerName = getSafeContainerName(safe);
   syncedAptMtime.delete(containerName);
@@ -685,7 +701,7 @@ function resetSandbox(sessionId) {
 
 function stopSandbox(sessionId) {
   const safe = getSafeSessionId(sessionId);
-  cleanupSessionLspSafe(safe);
+  cleanupSessionRuntimeSafe(safe);
   lastUsed.delete(safe);
   try {
     execFileSync("docker", ["stop", "-t", "3", getSafeContainerName(safe)], {

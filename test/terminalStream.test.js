@@ -1,7 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 
 const {
+  startTerminalStream,
+  clearTerminalStreamsForSession,
+  isDraftStreaming,
   stripAnsi,
   sanitizeTerminalText,
   formatTerminalMessage,
@@ -64,4 +70,55 @@ test("parseExitContent: isi file .exit -> angka atau null", () => {
   assert.equal(parseExitContent("  127  "), 127);
   assert.equal(parseExitContent(""), null);
   assert.equal(parseExitContent("buat-bukan-angka"), null);
+});
+
+test("isDraftStreaming & clearTerminalStreamsForSession: tidak nyangkut permanen setelah /resetsandbox, /clean, atau daemon diam", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nroz-tstream-"));
+  const logPath = path.join(tmpDir, "bg901.out");
+  const exitPath = path.join(tmpDir, "bg901.exit");
+  fs.writeFileSync(logPath, "starting server...\n");
+
+  const chatId = 987654321;
+  const sessionId = "987654321";
+
+  try {
+    const sess = startTerminalStream("bg901", {
+      sessionId,
+      chatId,
+      logPath,
+      exitPath,
+      command: "python3 server.py"
+    });
+    assert.ok(sess);
+    assert.equal(isDraftStreaming(chatId), true);
+
+    // 1. Daemon diam lama (>12 detik) -> tidak lagi membungkam stream AI
+    sess.lastActivityAt = Date.now() - 20_000;
+    assert.equal(isDraftStreaming(chatId), false);
+
+    // 2. Saat aktif lagi lalu /resetsandbox + /clean menghapus file .out/.exit -> auto-lepas (orphan self-heal)
+    sess.lastActivityAt = Date.now();
+    sess.startedAt = Date.now() - 10_000;
+    assert.equal(isDraftStreaming(chatId), true);
+    fs.unlinkSync(logPath);
+    assert.equal(isDraftStreaming(chatId), false, "Stream yatim tanpa file log/exit wajib otomatis lepas");
+
+    // 3. clearTerminalStreamsForSession langsung melepas lock draft chat
+    fs.writeFileSync(logPath, "running...\n");
+    const sess2 = startTerminalStream("bg902", {
+      sessionId,
+      chatId,
+      logPath,
+      exitPath,
+      command: "npm run dev"
+    });
+    assert.ok(sess2);
+    assert.equal(isDraftStreaming(chatId), true);
+    const cleared = clearTerminalStreamsForSession(sessionId, { chatId });
+    assert.equal(cleared, 1);
+    assert.equal(isDraftStreaming(chatId), false);
+  } finally {
+    clearTerminalStreamsForSession(sessionId, { chatId });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

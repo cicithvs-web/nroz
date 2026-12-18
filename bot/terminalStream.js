@@ -29,6 +29,8 @@ const EDIT_PUSH_MS = Number(process.env.TERMINAL_STREAM_EDIT_MS) || 5000;
 const WATCH_INTERVAL_MS = 1000;
 const TAIL_MAX_CHARS = 3400;
 const RAW_KEEP_CHARS = 20_000;
+const ORPHAN_GRACE_MS = 5000;
+const TERMINAL_DRAFT_QUIET_MS = Number(process.env.TERMINAL_STREAM_QUIET_MS) || 12_000;
 const STOP_PARAMS_ON = (process.env.TERMINAL_STREAM_STOP || "on").toLowerCase() !== "off";
 
 /** jobId -> session; dan chatKey -> jobId untuk eksklusivitas draft per chat. */
@@ -95,9 +97,73 @@ function chatKey(chatId, threadId) {
   return threadId ? `${chatId}_t${threadId}` : String(chatId);
 }
 
-/** true jika ada draft terminal aktif di chat ini (untuk menunda draft respons AI). */
+function normalizeSid(sessionId) {
+  return String(sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+}
+
+function isOrphanedSession(session, now = Date.now()) {
+  if (!session || session.done) return true;
+  if (now - session.startedAt < ORPHAN_GRACE_MS) return false;
+  return !fs.existsSync(session.logPath) && !fs.existsSync(session.exitPath);
+}
+
+/** Lepas watcher tanpa mengirim pesan final (dipakai saat /resetsandbox, /clean, atau file log hilang). */
+function detachTerminalStream(session) {
+  if (!session || session.done) return;
+  session.done = true;
+  if (session.timer) clearInterval(session.timer);
+  sessions.delete(session.jobId);
+  if (session.draftMode) {
+    const key = String(session.chatId);
+    if (chatDraft.get(key) === session.jobId) chatDraft.delete(key);
+  }
+}
+
+/** Bersihkan seluruh terminal stream aktif milik suatu sesi / chat (mis. saat /resetsandbox atau /clean). */
+function clearTerminalStreamsForSession(sessionId, { chatId = null } = {}) {
+  const targetSid = sessionId ? normalizeSid(sessionId) : null;
+  const targetChat = chatId !== null && chatId !== undefined ? String(chatId) : null;
+  let cleared = 0;
+
+  for (const session of [...sessions.values()]) {
+    const matchSid = targetSid && normalizeSid(session.sessionId) === targetSid;
+    const matchChat = targetChat && String(session.chatId) === targetChat;
+    if (matchSid || matchChat) {
+      detachTerminalStream(session);
+      cleared++;
+    }
+  }
+  if (targetChat && chatDraft.has(targetChat)) {
+    const jid = chatDraft.get(targetChat);
+    if (!sessions.has(jid)) chatDraft.delete(targetChat);
+  }
+  return cleared;
+}
+
+/**
+ * true jika ada draft terminal yang benar-benar AKTIF mengalirkan output di chat ini
+ * (untuk menunda draft respons AI). Otomatis melepas lock jika log hilang (yatim) atau
+ * daemon background sedang diam > TERMINAL_DRAFT_QUIET_MS agar tidak membungkam stream AI!
+ */
 function isDraftStreaming(chatId) {
-  return chatDraft.has(String(chatId));
+  const key = String(chatId);
+  const jobId = chatDraft.get(key);
+  if (!jobId) return false;
+
+  const session = sessions.get(jobId);
+  if (!session || session.done) {
+    chatDraft.delete(key);
+    return false;
+  }
+
+  const now = Date.now();
+  if (isOrphanedSession(session, now)) {
+    detachTerminalStream(session);
+    return false;
+  }
+
+  const lastActive = session.lastActivityAt || session.startedAt || now;
+  return now - lastActive < TERMINAL_DRAFT_QUIET_MS;
 }
 
 /**
@@ -110,7 +176,8 @@ function startTerminalStream(jobId, { sessionId, chatId, threadId, logPath, exit
   if (String(chatId).startsWith("wa:")) return null;
 
   const key = chatKey(chatId, threadId);
-  const draftMode = Number(chatId) > 0 && !chatDraft.has(String(chatId));
+  const draftMode = Number(chatId) > 0 && !isDraftStreaming(chatId);
+  const now = Date.now();
 
   const session = {
     jobId,
@@ -127,7 +194,8 @@ function startTerminalStream(jobId, { sessionId, chatId, threadId, logPath, exit
     raw: "",
     lastText: "",
     lastPush: 0,
-    startedAt: Date.now(),
+    startedAt: now,
+    lastActivityAt: now,
     done: false,
     timer: null
   };
@@ -167,6 +235,7 @@ async function readNewBytes(session) {
     fs.closeSync(fd);
   }
   session.offset += len;
+  session.lastActivityAt = Date.now();
   session.raw = (session.raw + buf.toString("utf8")).slice(-RAW_KEEP_CHARS);
   return true;
 }
@@ -186,6 +255,11 @@ async function tickSession(session) {
   const exitCode = exitCodeOfSession(session);
   if (exitCode !== null) {
     await finalizeTerminalStream(session, exitCode);
+    return;
+  }
+
+  if (isOrphanedSession(session)) {
+    detachTerminalStream(session);
     return;
   }
 
@@ -369,6 +443,8 @@ async function handleTerminalCallback(query) {
 module.exports = {
   startTerminalStream,
   finalizeTerminalStream,
+  detachTerminalStream,
+  clearTerminalStreamsForSession,
   handleGenerationStopped,
   handleTerminalCallback,
   isDraftStreaming,

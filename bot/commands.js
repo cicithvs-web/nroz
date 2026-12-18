@@ -46,6 +46,8 @@ const {
   setChatPaused
 } = require("../dbHelper.js");
 const { resetSandbox, getSandboxInfo } = require("../sandboxManager.js");
+const { clearTerminalStreamsForSession } = require("./terminalStream");
+const { clearBackgroundJobsForSession } = require("../tools/shell");
 const { handleBackup, handleBackupFull, handleRestore } = require("./dbBackup");
 const { listTasks, removeTask, formatInZone, REPEAT_LABEL } = require("../schedulerManager.js");
 const skillsManager = require("../skillsManager.js");
@@ -283,6 +285,9 @@ function registerCommands(bot) {
         count++;
       }
 
+      clearTerminalStreamsForSession(sessionId, { chatId: msg.chat.id });
+      clearBackgroundJobsForSession(sessionId);
+
       await replyText(
         msg,
         `🧹 *Workspace Dibersihkan!*\n\nBerhasil menghapus ${count} file/folder dari workspace kamu.`
@@ -352,6 +357,8 @@ function registerCommands(bot) {
 
     const sessionId = getSessionId(msg);
     const ok = resetSandbox(sessionId);
+    clearTerminalStreamsForSession(sessionId, { chatId: msg.chat.id });
+    clearBackgroundJobsForSession(sessionId);
     if (ok) {
       await replyText(
         msg,

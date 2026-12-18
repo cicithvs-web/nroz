@@ -45,6 +45,20 @@ function hasActiveBackgroundJobs(sessionId) {
   return false;
 }
 
+/** Hapus catatan background job milik satu sesi (dipakai saat /resetsandbox atau /clean). */
+function clearBackgroundJobsForSession(sessionId) {
+  const sid = String(sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+  let removed = 0;
+  for (const [id, job] of [...backgroundJobs.entries()]) {
+    const jobSafe = String(job.sessionId || "default").trim().replace(/[^a-zA-Z0-9_\-]/g, "_");
+    if (jobSafe === sid) {
+      backgroundJobs.delete(id);
+      removed++;
+    }
+  }
+  return removed;
+}
+
 /**
  * Snapshot read-only daftar background job milik suatu sesi (TIDAK menggeser cursor `outOffset`/`errOffset`).
  * Dipakai oleh Live Progress Heartbeat, `/status`, dan AI Progress Narrator.
@@ -826,5 +840,6 @@ module.exports = {
   toolWaitCommandOutput,
   toolRunCode,
   hasActiveBackgroundJobs,
+  clearBackgroundJobsForSession,
   getBackgroundJobSnapshots
 };
