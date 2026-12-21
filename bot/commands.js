@@ -26,6 +26,7 @@ const { getTurnHistoryBudget } = require("./contextBudget");
 const { DSH_VERSION, dshUserAgent, resolveDshApiMode } = require("../lib/dshClient");
 const { replyText, replyRich, startTyping, stopTyping } = require("./send");
 const { sanitizeRichMarkdown } = require("./text");
+const { openFallbackManager, handleFallbackMutationCommand } = require("./fallbackUi");
 const { turnQueue } = require("./turnQueue");
 const { runQueued } = require("./queuedTurn");
 const { getSessionId, checkUserAccess, handleAccessDenied } = require("./access");
@@ -1113,7 +1114,7 @@ function registerCommands(bot) {
         `| Perintah | Kegunaan |\n` +
         `| :--- | :--- |\n` +
         `| \`/setmodel <model>\` | Ganti model utama Default |\n` +
-        `| \`/setfallback <m1> [m2]\` | Set daftar fallback model Default |\n` +
+        `| \`/setfallback [model...]\` | Kelola via tombol (tanpa arg) atau tambah +1 model fallback Default |\n` +
         `| \`/setbaseurl <url>\` | Ganti Base URL Default |\n` +
         `| \`/setapikey <key>\` | Ganti API Key Default |\n` +
         `| \`/setapimode <mode>\` | \`auto\`, \`chat_completions\`, \`anthropic_messages\`, \`codex_responses\` |\n` +
@@ -1123,7 +1124,7 @@ function registerCommands(bot) {
         `| \`/approve <id>\` · \`/reject <id>\` | Setujui atau cabut akses pengguna |\n` +
         `| /resetconfig | Kembalikan pengaturan Default ke \`.env\` |\n\n` +
         `</details>`,
-      `<footer>Pengaturan tersimpan otomatis di PostgreSQL · ketik /provider untuk detail tiap provider</footer>`
+      `<footer>Pengaturan tersimpan otomatis di PostgreSQL · ketik /setfallback (tanpa argumen) untuk cek/hapus fallback via tombol · /provider untuk detail provider</footer>`
     ].join("\n\n");
 
     await replyRich(msg, richText);
@@ -1200,7 +1201,7 @@ function registerCommands(bot) {
           `| Sintaks | Fungsi |\n` +
           `| :--- | :--- |\n` +
           `| \`/provider add <nama> <baseUrl> <apiKey> [mode] [reasoning]\` | Tambah atau perbarui provider cadangan |\n` +
-          `| \`/provider fallback <nama> <m1> [m2] ...\` | Set urutan model fallback provider (atau \`off\`) |\n` +
+          `| \`/provider fallback [nama] [model...]\` | Kelola via tombol (pilih provider/hapus) atau tambah +1 model fallback |\n` +
           `| \`/provider key <nama> <apiKey>\` | Ganti API Key provider |\n` +
           `| \`/provider url <nama> <baseUrl>\` | Ganti Base URL provider |\n` +
           `| \`/provider mode <nama> <mode>\` | Ubah wire protokol (\`auto\`, \`chat\`, \`anthropic\`, \`codex\`) |\n` +
@@ -1209,7 +1210,9 @@ function registerCommands(bot) {
           `| \`/provider del <nama>\` | Hapus provider dari daftar cadangan |\n\n` +
           `</details>`
       );
-      parts.push(`<footer>Pengaturan Default (/setapikey & /setbaseurl) tetap terpisah dari daftar ini</footer>`);
+      parts.push(
+        `<footer>Ketik /provider fallback (tanpa argumen) untuk pilih provider & hapus model via tombol · pengaturan Default (/setapikey & /setbaseurl) tetap terpisah</footer>`
+      );
       return replyRich(msg, parts.join("\n\n"));
     }
 
@@ -1268,48 +1271,10 @@ function registerCommands(bot) {
       if (sub === "fallback" || sub === "fb" || sub === "models") {
         const name = tokens[1];
         if (!name) {
-          return replyText(
-            msg,
-            "Format:\n`/provider fallback <nama> <model1> [model2] ...`\n\n" +
-              "Contoh:\n`/provider fallback deepseek deepseek-chat deepseek-reasoner`\n" +
-              "Atau `/provider fallback deepseek off` untuk mengosongkan."
-          );
-        }
-        const cleanName = name.toLowerCase();
-        const existing = getConfig().providers?.[cleanName];
-        if (!existing) {
-          return replyText(
-            msg,
-            `❌ Provider \`${name}\` tidak ditemukan. Tambahkan dulu lewat \`/provider add ${cleanName} <baseUrl> <apiKey>\`.`
-          );
+          return await openFallbackManager(msg, "provider", null);
         }
         const rawModels = tokens.slice(2).join(" ").trim();
-        if (!rawModels) {
-          const cur = existing.models || [];
-          const curTxt = cur.length
-            ? cur.map((m, i) => `${i + 1}. \`${m}\``).join("\n")
-            : "_(Belum ada model fallback di provider ini)_";
-          return replyText(
-            msg,
-            `🛡️ *Fallback Models untuk Provider \`${cleanName}\`:*\n${curTxt}\n\n` +
-              `Ubah dengan:\n\`/provider fallback ${cleanName} <model1> [model2] ...\``
-          );
-        }
-        const res = setProviderFallbackModels(cleanName, rawModels);
-        try {
-          await saveBotConfig(getConfig());
-        } catch (err) {
-          console.warn("[Config] Gagal simpan provider fallback ke PostgreSQL:", err.message);
-        }
-        if (res.models.length === 0) {
-          return replyText(msg, `ℹ️ Daftar model fallback untuk provider \`${res.name}\` dikosongkan.`);
-        }
-        const listTxt = res.models.map((m, i) => `${i + 1}. \`${m}\``).join("\n");
-        return replyText(
-          msg,
-          `✅ *Fallback Models provider \`${res.name}\` diperbarui (${res.models.length} model)!*\n\n` +
-            `Dipakai otomatis bila Default + Fallback Default error semua:\n${listTxt}`
-        );
+        return await handleFallbackMutationCommand(msg, "provider", name, rawModels);
       }
 
       if (sub === "key" || sub === "setkey") {
@@ -1472,39 +1437,7 @@ function registerCommands(bot) {
     }
 
     const rawArg = (match[1] || "").trim();
-    if (!rawArg) {
-      const current = getConfig().fallbackModels || [];
-      const curText = current.length
-        ? current.map((m, i) => `${i + 1}. \`${m}\``).join("\n")
-        : "_(Belum ada model fallback Default)_";
-      return replyText(
-        msg,
-        `🛡️ *Daftar Fallback Model Default Saat Ini:*\n${curText}\n\n` +
-          `*Cara mengatur (pakai Base URL & API Key Default):*\n` +
-          `\`/setfallback glm/glm-5.3-flash deepseek/deepseek-v4.1-flash-1017\`\n\n` +
-          `Ketik \`/setfallback off\` untuk mengosongkan.\n` +
-          `_(Untuk fallback ke provider/API key lain, gunakan \`/provider add\` & \`/provider fallback <nama> <model...>\`.)_`
-      );
-    }
-
-    const models = parseFallbackModels(rawArg);
-    updateConfig({ fallbackModels: models });
-    try {
-      await saveBotConfig(getConfig());
-    } catch (err) {
-      console.warn("[Config] Gagal simpan fallbackModels ke PostgreSQL:", err.message);
-    }
-
-    if (models.length === 0) {
-      return replyText(msg, "ℹ️ *Fallback Default dinonaktifkan* (bila model utama error, akan langsung lanjut ke Provider Cadangan bila ada).");
-    }
-
-    const formatted = models.map((m, idx) => `${idx + 1}. \`${m}\``).join("\n");
-    await replyText(
-      msg,
-      `✅ *Daftar Fallback Default berhasil diperbarui (${models.length} model)!*\n\n` +
-        `Urutan prioritas di Default sebelum berpindah ke Provider Cadangan:\n${formatted}`
-    );
+    return await handleFallbackMutationCommand(msg, "default", null, rawArg);
   });
 
   // --- PERINTAH OWNER: UBAH BASE URL ---
