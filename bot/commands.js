@@ -4,6 +4,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const crypto = require("crypto");
 const ctx = require("./context");
 const {
   OWNER_ID,
@@ -67,6 +68,19 @@ const {
 /** URL tunnel webhook yang sedang aktif (diset /webhookurl). */
 let tunnelUrlCache = null;
 
+/** Permintaan konfirmasi /burn yang menunggu tombol Ya/Tidak (kedaluwarsa 5 menit). */
+const pendingBurns = new Map();
+const BURN_CONFIRM_TTL_MS = 5 * 60 * 1000;
+
+function pruneExpiredBurns() {
+  const now = Date.now();
+  for (const [token, entry] of pendingBurns.entries()) {
+    if (now - entry.createdAt > BURN_CONFIRM_TTL_MS) {
+      pendingBurns.delete(token);
+    }
+  }
+}
+
 /** Escape teks agar aman di dalam sel tabel Rich Markdown. */
 function escRichCell(val, maxLen = 180) {
   const s = String(val ?? "").replace(/\s+/g, " ").trim();
@@ -96,6 +110,7 @@ const PUBLIC_COMMANDS = [
   { command: "stopdesktop", description: "Tutup tautan publik Live Desktop" },
   { command: "sandbox", description: "Cek status container Docker sandbox sesi ini" },
   { command: "resetsandbox", description: "Buat ulang container sandbox dari kondisi bersih" },
+  { command: "burn", description: "Reset total sesi sekaligus (sandbox, workspace, dan topik baru)" },
   { command: "summary", description: "Baca ringkasan memori percakapan topik aktif" },
   { command: "skills", description: "Lihat katalog keahlian AI bawaan dan kustom" },
   { command: "learn", description: "Simpan solusi terakhir sebagai keahlian baru" },
@@ -144,6 +159,7 @@ function buildStartMessage({ owner = false } = {}) {
       "| /resetsandbox | Buat ulang container sandbox dari kondisi bersih |\n" +
       "| /workspace | Lihat daftar file dan ukuran di folder kerja sesi ini |\n" +
       "| /clean | Hapus seluruh file di workspace sesi ini |\n" +
+      "| /burn | Reset total sesi sekaligus: sandbox, workspace, dan topik baru (dengan konfirmasi) |\n" +
       "| /whatsapp | Hubungkan dan kelola WhatsApp AI Agent via QR/Pairing (alias /wa) |",
     "<details><summary>**Perintah Tambahan** — keamanan, jadwal, keahlian, memori, & jeda</summary>\n\n" +
       "| Perintah | Fungsi |\n" +
@@ -196,6 +212,179 @@ function buildStartMessage({ owner = false } = {}) {
 
   parts.push("<footer>Ketuk langsung perintah /... untuk menjalankan · /help membuka panduan ini kapan saja</footer>");
   return parts.join("\n\n");
+}
+
+/** Susun kartu konfirmasi Rich Message + tombol Ya/Tidak untuk perintah /burn. */
+function buildBurnConfirmMessage({ token, sandboxInfo, workspaceCount, activeTurn }) {
+  const sandboxDesc =
+    sandboxInfo && sandboxInfo.exists
+      ? `Hapus & reset container \`${escRichCell(sandboxInfo.containerName, 60)}\`, lalu tutup Live Desktop`
+      : "Container belum menyala (tetap dibersihkan bila ada sisa state)";
+  const wsDesc =
+    workspaceCount > 0
+      ? `Hapus permanen **${workspaceCount} item** di folder \`/workspace\``
+      : "Workspace sudah kosong (0 item)";
+
+  const rows = [
+    `| Sandbox Docker | ${sandboxDesc} |`,
+    `| Workspace | ${wsDesc} |`,
+    `| Konteks Obrolan | Mulai topik baru, kosongkan riwayat, todo, & memori sesi |`
+  ];
+  if (activeTurn) {
+    rows.push(`| Proses AI Aktif | Hentikan proses AI dan antrean pesan yang sedang berjalan |`);
+  }
+
+  const richText =
+    `### Konfirmasi Burn Sesi\n\n` +
+    `> Tindakan ini akan mereset seluruh lingkungan kerja sesi ini secara permanen dan tidak dapat dibatalkan.\n\n` +
+    `| Komponen | Aksi yang Akan Dijalankan |\n` +
+    `| :--- | :--- |\n` +
+    rows.join("\n") +
+    `\n\n<footer>Konfirmasi berlaku 5 menit · pilih tombol di bawah untuk melanjutkan atau membatalkan</footer>`;
+
+  const keyboard = [
+    [
+      { text: "Ya, Reset Semua", callback_data: `burn:yes:${token}` },
+      { text: "Tidak, Batalkan", callback_data: `burn:no:${token}` }
+    ]
+  ];
+
+  return { richText, keyboard };
+}
+
+/**
+ * Eksekusi reset total satu sesi: hentikan proses/desktop aktif, reset sandbox Docker,
+ * hapus seluruh isi workspace, dan mulai topik baru beserta pembersihan memori/todo.
+ */
+async function executeBurnSession(sessionId, { chatId = null } = {}) {
+  let stoppedTurn = false;
+  const droppedQueue = turnQueue.cancelPending(sessionId);
+  cancelPendingAsks(sessionId, "dibatalkan oleh /burn");
+  if (activeTurnSessions.has(sessionId)) {
+    const ts = activeTurnSessions.get(sessionId);
+    ts.cancelled = true;
+    if (typeof ts.abort === "function") ts.abort();
+    stoppedTurn = true;
+  }
+
+  let desktopStopped = false;
+  try {
+    desktopStopped = Boolean(stopDesktopTunnel(sessionId));
+  } catch (_) {}
+
+  const sandboxReset = Boolean(resetSandbox(sessionId));
+  clearTerminalStreamsForSession(sessionId, chatId ? { chatId } : {});
+  clearBackgroundJobsForSession(sessionId);
+
+  let deletedFiles = 0;
+  const dir = getChatWorkspace(sessionId);
+  try {
+    const items = fs.readdirSync(dir);
+    for (const item of items) {
+      fs.rmSync(path.join(dir, item), { recursive: true, force: true });
+      deletedFiles++;
+    }
+  } catch (err) {
+    console.warn("[Burn] Gagal membersihkan sebagian workspace:", err.message);
+  }
+
+  await newTopic(sessionId);
+  clearSessionTodos(sessionId);
+  clearTurnTraces(sessionId);
+  clearSessionApprovals(sessionId);
+  invalidateMemorySnapshot(sessionId);
+
+  return {
+    sandboxReset,
+    deletedFiles,
+    stoppedTurn,
+    droppedQueue,
+    desktopStopped
+  };
+}
+
+/** Handler tombol inline konfirmasi /burn (`burn:yes:<token>` / `burn:no:<token>`). */
+async function handleBurnCallback(query) {
+  const bot = ctx.bot;
+  const parts = String(query.data || "").split(":");
+  const action = parts[1];
+  const token = parts[2];
+  pruneExpiredBurns();
+
+  const chatId = query.message?.chat?.id;
+  const messageId = query.message?.message_id;
+  const entry = token ? pendingBurns.get(token) : null;
+
+  if (!entry) {
+    if (chatId && messageId) {
+      await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: chatId, message_id: messageId }).catch(() => {});
+    }
+    return bot.answerCallbackQuery(query.id, {
+      text: "Konfirmasi /burn sudah kedaluwarsa atau telah diproses. Jalankan /burn lagi.",
+      show_alert: true
+    });
+  }
+
+  const clickerId = String(query.from?.id || "");
+  const msgSessionId = query.message ? getSessionId(query.message) : null;
+  const isAllowedClicker = clickerId === entry.requesterId || (OWNER_ID && clickerId === String(OWNER_ID));
+  if (!isAllowedClicker || (msgSessionId && msgSessionId !== entry.sessionId)) {
+    return bot.answerCallbackQuery(query.id, {
+      text: "Hanya pengirim perintah /burn atau Owner yang dapat mengonfirmasi.",
+      show_alert: true
+    });
+  }
+
+  pendingBurns.delete(token);
+  if (chatId && messageId) {
+    await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: chatId, message_id: messageId }).catch(() => {});
+  }
+
+  const replyTarget = query.message || { chat: { id: entry.chatId }, message_thread_id: entry.threadId };
+
+  if (action === "no") {
+    await bot.answerCallbackQuery(query.id, { text: "Burn dibatalkan." });
+    await replyRich(
+      replyTarget,
+      `### Burn Dibatalkan\n\n` +
+        `> Tidak ada perubahan yang dilakukan. Sandbox, workspace, dan konteks obrolan tetap utuh.`
+    );
+    return;
+  }
+
+  if (action === "yes") {
+    await bot.answerCallbackQuery(query.id, { text: "Menjalankan reset total sesi..." });
+    try {
+      const res = await executeBurnSession(entry.sessionId, { chatId: entry.chatId });
+      const rows = [
+        `| Sandbox Docker | ${res.sandboxReset ? "Container dihapus & direset" : "Sudah dalam kondisi bersih"} |`,
+        `| Workspace | ${res.deletedFiles > 0 ? `**${res.deletedFiles} item** dihapus` : "Sudah kosong (0 item)"} |`,
+        `| Konteks Obrolan | Topik baru dimulai; riwayat, todo, & memori dikosongkan |`
+      ];
+      if (res.stoppedTurn || res.droppedQueue > 0 || res.desktopStopped) {
+        const extras = [];
+        if (res.stoppedTurn) extras.push("proses AI dihentikan");
+        if (res.droppedQueue > 0) extras.push(`${res.droppedQueue} antrean dibatalkan`);
+        if (res.desktopStopped) extras.push("tautan Live Desktop ditutup");
+        rows.push(`| Layanan Aktif | ${extras.join(", ")} |`);
+      }
+
+      await replyRich(
+        replyTarget,
+        `### Sesi Berhasil Di-Burn\n\n` +
+          `> Seluruh lingkungan kerja sesi ini telah kembali bersih dari awal.\n\n` +
+          `| Tahap | Hasil |\n` +
+          `| :--- | :--- |\n` +
+          rows.join("\n") +
+          `\n\n<footer>Kirim pesan baru untuk mulai bekerja dengan container dan konteks yang segar</footer>`
+      );
+    } catch (err) {
+      await replyText(replyTarget, `Gagal menjalankan /burn: ${err.message}`);
+    }
+    return;
+  }
+
+  await bot.answerCallbackQuery(query.id);
 }
 
 /** Pasang menu perintah: umum untuk semua chat, versi lengkap untuk chat pribadi owner. */
@@ -480,6 +669,41 @@ function registerCommands(bot) {
           `<footer>Gunakan /desktop untuk langsung menyalakan sandbox beserta browser live</footer>`
       );
     }
+  });
+
+  // --- PERINTAH RESET TOTAL SESI (/burn: resetsandbox + clean + newtopic dengan konfirmasi) ---
+  bot.onText(/^\/burn(?:@\w+)?$/, async (msg) => {
+    if (msg.from && msg.from.is_bot) return;
+
+    const access = await checkUserAccess(msg);
+    if (!access.allowed) {
+      return handleAccessDenied(msg, access.status);
+    }
+
+    pruneExpiredBurns();
+    const sessionId = getSessionId(msg);
+    const sandboxInfo = getSandboxInfo(sessionId);
+    let workspaceCount = 0;
+    try {
+      workspaceCount = fs.readdirSync(getChatWorkspace(sessionId)).length;
+    } catch (_) {}
+
+    const token = crypto.randomBytes(4).toString("hex");
+    pendingBurns.set(token, {
+      sessionId,
+      chatId: msg.chat.id,
+      threadId: msg.message_thread_id || null,
+      requesterId: String(msg.from?.id || ""),
+      createdAt: Date.now()
+    });
+
+    const { richText, keyboard } = buildBurnConfirmMessage({
+      token,
+      sandboxInfo,
+      workspaceCount,
+      activeTurn: activeTurnSessions.has(sessionId)
+    });
+    await replyRich(msg, richText, { reply_markup: { inline_keyboard: keyboard } });
   });
 
   // --- PERINTAH RESET DOCKER SANDBOX ---
@@ -1719,7 +1943,11 @@ module.exports = {
   registerCommands,
   registerBotCommands,
   buildStartMessage,
+  buildBurnConfirmMessage,
   buildTasksMessage,
+  executeBurnSession,
+  handleBurnCallback,
+  pendingBurns,
   PUBLIC_COMMANDS,
   OWNER_COMMANDS
 };

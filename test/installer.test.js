@@ -229,6 +229,101 @@ test("/start Rich Message mencantumkan semua perintah PUBLIC_COMMANDS & OWNER_CO
   assert.doesNotMatch(legacy, /<\/?(?:details|summary|footer)/i, "Fallback legacy harus bersih dari tag Rich HTML");
 });
 
+test("/burn: terdaftar di Perintah Utama, kartu konfirmasi Ya/Tidak, & validasi pengirim", async () => {
+  const ctx = require("../bot/context");
+  const {
+    buildStartMessage,
+    buildBurnConfirmMessage,
+    handleBurnCallback,
+    pendingBurns,
+    PUBLIC_COMMANDS
+  } = require("../bot/commands");
+
+  assert.ok(PUBLIC_COMMANDS.some((c) => c.command === "burn"), "/burn wajib terdaftar di PUBLIC_COMMANDS");
+  const startMsg = buildStartMessage({ owner: false });
+  const mainSection = startMsg.split("<details>")[0];
+  assert.ok(mainSection.includes("| /burn |"), "/burn wajib masuk di tabel Perintah Utama /start");
+
+  const confirm = buildBurnConfirmMessage({
+    token: "deadbeef",
+    sandboxInfo: { exists: true, containerName: "nroz-sandbox-test" },
+    workspaceCount: 5,
+    activeTurn: true
+  });
+  assert.match(confirm.richText, /### Konfirmasi Burn Sesi/);
+  assert.match(confirm.richText, /nroz-sandbox-test/);
+  assert.match(confirm.richText, /5 item/);
+  assert.match(confirm.richText, /Proses AI Aktif/);
+  assert.equal(confirm.keyboard[0][0].callback_data, "burn:yes:deadbeef");
+  assert.equal(confirm.keyboard[0][1].callback_data, "burn:no:deadbeef");
+
+  // Uji handler callback dengan bot mock (validasi orang lain ditolak, lalu batal via burn:no)
+  const prevBot = ctx.bot;
+  const answers = [];
+  const clearedMarkups = [];
+  const sentRich = [];
+  ctx.bot = {
+    answerCallbackQuery: async (id, opts) => answers.push({ id, opts }),
+    editMessageReplyMarkup: async (markup, opts) => clearedMarkups.push({ markup, opts }),
+    _request: async (method, payload) => {
+      sentRich.push({ method, payload });
+      return { message_id: 999 };
+    },
+    sendMessage: async (chatId, text) => {
+      sentRich.push({ method: "sendMessage", chatId, text });
+      return { message_id: 999 };
+    }
+  };
+
+  const token = "t1234567";
+  try {
+    pendingBurns.set(token, {
+      sessionId: "111222",
+      chatId: 111222,
+      threadId: null,
+      requesterId: "111222",
+      createdAt: Date.now()
+    });
+
+    // User lain tidak boleh menekan tombol konfirmasi
+    await handleBurnCallback({
+      id: "q1",
+      data: `burn:yes:${token}`,
+      from: { id: 999888 },
+      message: { chat: { id: 111222, type: "private" }, message_id: 50 }
+    });
+    assert.ok(pendingBurns.has(token), "Token tidak boleh terhapus jika ditekan user lain");
+    assert.equal(answers[0].opts.show_alert, true);
+
+    // Pengirim asli menekan Tidak -> tombol dihapus, token dihapus, balasan Burn Dibatalkan
+    await handleBurnCallback({
+      id: "q2",
+      data: `burn:no:${token}`,
+      from: { id: 111222 },
+      message: { chat: { id: 111222, type: "private" }, message_id: 50 }
+    });
+    assert.equal(pendingBurns.has(token), false, "Token harus dihapus setelah dibatalkan");
+    assert.equal(clearedMarkups.length, 1);
+    assert.equal(answers[1].opts.text, "Burn dibatalkan.");
+    assert.ok(sentRich.length >= 1, "Harus mengirim konfirmasi Burn Dibatalkan");
+
+    // Klik ulang token yang sudah selesai -> peringatan kedaluwarsa
+    await handleBurnCallback({
+      id: "q3",
+      data: `burn:yes:${token}`,
+      from: { id: 111222 },
+      message: { chat: { id: 111222, type: "private" }, message_id: 50 }
+    });
+    assert.match(answers[2].opts.text, /kedaluwarsa|diproses/i);
+  } finally {
+    pendingBurns.delete(token);
+    ctx.bot = prevBot;
+  }
+
+  const cbSrc = fs.readFileSync(path.join(ROOT, "bot/callbacks.js"), "utf-8");
+  assert.match(cbSrc, /query\.data\.startsWith\("burn:"\)/);
+});
+
 test("setup-vps.sh & nroz-cli.sh: tahan skenario PM2, non-root sudo, swap LXC, port 5432, & remotion update", () => {
   const setupSrc = fs.readFileSync(path.join(ROOT, "scripts/setup-vps.sh"), "utf-8");
   const cliSrc = fs.readFileSync(path.join(ROOT, "scripts/nroz-cli.sh"), "utf-8");

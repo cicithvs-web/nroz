@@ -6,7 +6,7 @@ const ctx = require("./context");
 const { OWNER_ID } = require("./config");
 const { getUserAccess, setUserAccess } = require("../dbHelper.js");
 const { getTask, removeTask } = require("../schedulerManager.js");
-const { buildTasksMessage } = require("./commands");
+const { buildTasksMessage, handleBurnCallback } = require("./commands");
 const { getSessionId } = require("./access");
 const { handleAskCallback } = require("../tools/ask");
 const { handleTerminalCallback } = require("./terminalStream");
@@ -132,6 +132,7 @@ function registerCallbacks(bot) {
     if (!query.data) return;
     try {
       if (query.data.startsWith("task_cancel:")) return await handleTaskCancel(query);
+      if (query.data.startsWith("burn:")) return await handleBurnCallback(query);
       if (query.data.startsWith("ask:")) return await handleAskCallback(query);
       if (query.data.startsWith("wa:")) return await handleWhatsAppCallback(query);
       if (query.data.startsWith("term_stop:") || query.data.startsWith("term_log:")) return await handleTerminalCallback(query);
