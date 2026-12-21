@@ -1,25 +1,32 @@
 #!/usr/bin/env bash
 # Wrapper Chromium di dalam Docker Sandbox Nroz v3:
-# Menemukan binary Chromium (Playwright / sistem) & otomatis menyertakan --no-sandbox saat berjalan sebagai root.
+# Menemukan binary Chromium yang benar-benar bisa dieksekusi di container & otomatis menyertakan --no-sandbox saat root.
 set -euo pipefail
+shopt -s nullglob
 
+SELF_REAL="$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")"
 CHROME_BIN=""
 for candidate in \
-  /opt/host-playwright/chromium-*/chrome-linux64/chrome \
-  /opt/host-playwright/chromium-*/chrome-linux/chrome \
   /opt/ms-playwright/chromium-*/chrome-linux64/chrome \
   /opt/ms-playwright/chromium-*/chrome-linux/chrome \
   /usr/bin/google-chrome-stable \
   /usr/bin/google-chrome \
-  /usr/bin/chromium-bin; do
-  if [ -x "$candidate" ]; then
+  /usr/bin/chromium-bin \
+  /usr/bin/chromium \
+  /opt/host-playwright/chromium-*/chrome-linux64/chrome \
+  /opt/host-playwright/chromium-*/chrome-linux/chrome; do
+  [ -x "$candidate" ] || continue
+  CAND_REAL="$(readlink -f "$candidate" 2>/dev/null || printf '%s' "$candidate")"
+  [ "$CAND_REAL" = "$SELF_REAL" ] && continue
+  # Lewati wrapper host-only (mis. /run/hermes-guest-platform) atau binary yang lib-nya tidak cocok di container
+  if "$candidate" --version >/dev/null 2>&1; then
     CHROME_BIN="$candidate"
     break
   fi
 done
 
 if [ -z "$CHROME_BIN" ]; then
-  echo "[nroz-chromium] Binary Chromium tidak ditemukan di /opt/ms-playwright atau /usr/bin." >&2
+  echo "[nroz-chromium] Binary Chromium yang valid tidak ditemukan di /opt/ms-playwright, /usr/bin, atau /opt/host-playwright." >&2
   exit 127
 fi
 
@@ -36,4 +43,4 @@ if [ "$(id -u)" = "0" ]; then
   fi
 fi
 
-exec "$CHROME_BIN" "${EXTRA_FLAGS[@]}" "$@"
+exec "$CHROME_BIN" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} "$@"

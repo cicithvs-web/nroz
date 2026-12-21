@@ -65,7 +65,9 @@ test("Dockerfile.sandbox v3, wrapper sandbox-scripts/* (termasuk browser-cli & x
   assert.match(dockerfile, /NPM_CONFIG_PREFIX="\/opt\/shared\/npm"/);
   assert.match(dockerfile, /BROWSER="\/usr\/local\/bin\/xdg-open"/);
   assert.match(dockerfile, /COPY sandbox-scripts\/browser-cli \/usr\/local\/bin\/browser-cli/);
+  assert.match(dockerfile, /tigervnc-standalone-server/);
   assert.match(dockerfile, /COPY sandbox-scripts\/start-sandbox-desktop \/usr\/local\/bin\/start-sandbox-desktop/);
+  assert.match(dockerfile, /COPY sandbox-scripts\/nroz-scrollbar-ext\/ \/opt\/nroz-scrollbar-ext\//);
   assert.match(dockerfile, /COPY sandbox-templates\/ \/opt\/templates\//);
 
   // Validasi sintaks bash pada seluruh script sandbox & setup-vps.sh
@@ -84,6 +86,14 @@ test("Dockerfile.sandbox v3, wrapper sandbox-scripts/* (termasuk browser-cli & x
     execFileSync("bash", ["-n", scriptPath], { stdio: "pipe" });
   }
 
+  // Pastikan nroz-chromium memprioritaskan binary Chromium native container (/opt/ms-playwright) sebelum /opt/host-playwright
+  // dan menguji --version agar wrapper host-only yang tidak bisa jalan di container otomatis dilewati.
+  const chromiumWrapper = fs.readFileSync(path.join(ROOT, "sandbox-scripts/nroz-chromium"), "utf-8");
+  const msIdx = chromiumWrapper.indexOf("/opt/ms-playwright/");
+  const hostIdx = chromiumWrapper.indexOf("/opt/host-playwright/");
+  assert.ok(msIdx > 0 && hostIdx > msIdx, "nroz-chromium wajib memprioritaskan /opt/ms-playwright sebelum /opt/host-playwright");
+  assert.match(chromiumWrapper, /"\$candidate" --version/);
+
   // Validasi sintaks & output --help pada browser-cli (Node.js 22)
   const browserCliPath = path.join(ROOT, "sandbox-scripts/browser-cli");
   execFileSync("node", ["--check", browserCliPath], { stdio: "pipe" });
@@ -101,4 +111,31 @@ test("Dockerfile.sandbox v3, wrapper sandbox-scripts/* (termasuk browser-cli & x
     const warn = checkFileSyntax(full, fs.readFileSync(full, "utf-8"));
     assert.equal(warn, "", `Template ${tplRel} memiliki error sintaks: ${warn}`);
   }
+});
+
+test("Live Desktop TigerVNC resize=remote, auto-fit, ekstensi scrollbar 18px, & CDP scroll tersedia", () => {
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(ROOT, "sandbox-scripts/nroz-scrollbar-ext/manifest.json"), "utf-8")
+  );
+  assert.equal(manifest.manifest_version, 3);
+  assert.ok(Array.isArray(manifest.content_scripts) && manifest.content_scripts[0].css.includes("scrollbar.css"));
+  const css = fs.readFileSync(path.join(ROOT, "sandbox-scripts/nroz-scrollbar-ext/scrollbar.css"), "utf-8");
+  assert.match(css, /::-webkit-scrollbar-thumb/);
+
+  const startScript = fs.readFileSync(path.join(ROOT, "sandbox-scripts/start-sandbox-desktop"), "utf-8");
+  assert.match(startScript, /Xvnc "\$DISPLAY_NUM"/);
+  assert.match(startScript, /-AcceptSetDesktopSize=1/);
+  assert.match(startScript, /xdotool getdisplaygeometry/);
+  assert.match(startScript, /--disable-extensions-except=\/opt\/nroz-scrollbar-ext/);
+  assert.match(startScript, /--load-extension=\/opt\/nroz-scrollbar-ext/);
+
+  const dm = require("../desktopManager");
+  assert.equal(typeof dm.scrollViaCDP, "function", "desktopManager harus mengekspor scrollViaCDP");
+  assert.equal(typeof dm.getDesktopResolution, "function", "desktopManager harus mengekspor getDesktopResolution");
+  const dmSrc = fs.readFileSync(path.join(ROOT, "desktopManager.js"), "utf-8");
+  assert.match(dmSrc, /\/vnc\.html\?autoconnect=true&resize=remote/);
+  assert.match(dmSrc, /Input\.dispatchMouseEvent/);
+  const compSrc = fs.readFileSync(path.join(ROOT, "tools/computer.js"), "utf-8");
+  assert.match(compSrc, /scrollViaCDP\(/);
+  assert.match(compSrc, /getDesktopResolution\(/);
 });

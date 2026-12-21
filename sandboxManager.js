@@ -331,6 +331,16 @@ function dockerRunArgs(safeSessionId, containerName, hostWorkspace, imageToUse) 
   if (fs.existsSync("/opt/hermes-browser")) {
     args.push("-v", "/opt/hermes-browser:/opt/hermes-browser:ro");
   }
+  const hostMounts = [
+    [path.join(__dirname, "sandbox-scripts", "nroz-chromium"), "/usr/local/bin/nroz-chromium:ro"],
+    [path.join(__dirname, "sandbox-scripts", "start-sandbox-desktop"), "/usr/local/bin/start-sandbox-desktop:ro"],
+    [path.join(__dirname, "sandbox-scripts", "nroz-scrollbar-ext"), "/opt/nroz-scrollbar-ext:ro"]
+  ];
+  for (const [srcPath, dstMount] of hostMounts) {
+    if (fs.existsSync(srcPath)) {
+      args.push("-v", `${srcPath}:${dstMount}`);
+    }
+  }
   if (process.env.DESKTOP_VNC_PASSWORD) {
     args.push("-e", `DESKTOP_VNC_PASSWORD=${process.env.DESKTOP_VNC_PASSWORD.trim()}`);
   }

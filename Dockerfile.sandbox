@@ -22,13 +22,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 libxkbcommon0 \
     libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libasound2t64 libxshmfence1 \
     libxi6 libxxf86vm1 libxrender1 libgl1 libegl1 libsm6 \
-    xvfb fluxbox x11vnc novnc python3-websockify xdotool scrot xclip dbus-x11 x11-xserver-utils \
+    xvfb fluxbox x11vnc tigervnc-standalone-server tigervnc-tools novnc python3-websockify xdotool scrot xclip dbus-x11 x11-xserver-utils \
     python3 python3-pip python3-venv python3-dev \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && if [ -d /usr/share/novnc ] && [ ! -f /usr/share/novnc/index.html ]; then \
-         printf '<!DOCTYPE html><html><head><meta charset="utf-8"><script>const q=window.location.search||"?autoconnect=true&resize=scale";window.location.replace("/vnc.html"+q+window.location.hash);</script></head><body>Redirecting...</body></html>\n' > /usr/share/novnc/index.html; \
+         printf '<!DOCTYPE html><html><head><meta charset="utf-8"><script>const q=window.location.search||"?autoconnect=true&resize=remote";window.location.replace("/vnc.html"+q+window.location.hash);</script></head><body>Redirecting...</body></html>\n' > /usr/share/novnc/index.html; \
        fi \
     && fc-cache -f \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb
@@ -76,6 +76,7 @@ COPY sandbox-scripts/nroz-chromium /usr/local/bin/nroz-chromium
 COPY sandbox-scripts/start-sandbox-desktop /usr/local/bin/start-sandbox-desktop
 COPY sandbox-scripts/browser-cli /usr/local/bin/browser-cli
 COPY sandbox-scripts/xdg-open /usr/local/bin/xdg-open
+COPY sandbox-scripts/nroz-scrollbar-ext/ /opt/nroz-scrollbar-ext/
 COPY sandbox-templates/ /opt/templates/
 
 RUN mkdir -p /opt/shared /opt/templates /opt/browser-profile \

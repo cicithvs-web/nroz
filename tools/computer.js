@@ -21,11 +21,13 @@ const {
   captureDesktopScreenshot,
   runDesktopXdotool,
   typeDesktopTextSafe,
+  getDesktopResolution,
   listBrowserTabs,
   openBrowserUrl,
   activateBrowserTab,
   closeBrowserTab,
   findElementByTextViaCDP,
+  scrollViaCDP,
   getSomElementById,
   getDesktopStatus
 } = require("../desktopManager.js");
@@ -113,7 +115,7 @@ async function captureAndInspect({
   }
 
   return (
-    `📍 Posisi kursor saat ini: (${shot.mouseX}, ${shot.mouseY}) pada layar ${SCREEN_WIDTH}x${SCREEN_HEIGHT}.` +
+    `📍 Posisi kursor saat ini: (${shot.mouseX}, ${shot.mouseY}) pada layar ${shot.width || SCREEN_WIDTH}x${shot.height || SCREEN_HEIGHT}.` +
     activeTabInfo +
     somSection +
     visionNote
@@ -250,8 +252,9 @@ async function toolComputerUse(args = {}) {
       if (!found || !found.found) {
         return `❌ Elemen dengan teks/label "${targetText}" tidak ditemukan di tab aktif (${found?.error || "coba gunakan screenshot + click koordinat (x,y)"}).`;
       }
-      const x = clampCoord(found.x, SCREEN_WIDTH);
-      const y = clampCoord(found.y, SCREEN_HEIGHT);
+      const { width: screenW, height: screenH } = getDesktopResolution(sessionId);
+      const x = clampCoord(found.x, screenW);
+      const y = clampCoord(found.y, screenH);
       runXdotool(["mousemove", String(x), String(y), "click", "1"], sessionId);
 
       let extraDesc = "";
@@ -283,20 +286,21 @@ async function toolComputerUse(args = {}) {
 
     // 8. click / double_click / right_click / move (mendukung Set-of-Mark element_id ATAU koordinat x,y)
     if (["click", "double_click", "right_click", "move"].includes(action)) {
-      let x = clampCoord(args.x, SCREEN_WIDTH);
-      let y = clampCoord(args.y, SCREEN_HEIGHT);
+      const { width: screenW, height: screenH } = getDesktopResolution(sessionId);
+      let x = clampCoord(args.x, screenW);
+      let y = clampCoord(args.y, screenH);
       let somTag = "";
       if (args.element_id !== undefined && args.element_id !== null && args.element_id !== "") {
         const el = getSomElementById(sessionId, args.element_id);
         if (!el) {
           return `❌ Elemen Set-of-Mark element_id=${args.element_id} tidak ditemukan atau sudah kedaluwarsa. Panggil action='screenshot' dulu untuk memperbarui daftar elemen [1..N].`;
         }
-        x = clampCoord(el.cx, SCREEN_WIDTH);
-        y = clampCoord(el.cy, SCREEN_HEIGHT);
+        x = clampCoord(el.cx, screenW);
+        y = clampCoord(el.cy, screenH);
         somTag = ` [SoM #${el.id} <${el.kind}>${el.label ? ` "${el.label}"` : ""}]`;
       }
       if (x === null || y === null) {
-        return `❌ Berikan 'element_id' (dari daftar Set-of-Mark screenshot terakhir) atau koordinat 'x' (0..${SCREEN_WIDTH}) & 'y' (0..${SCREEN_HEIGHT}) untuk action='${action}'.`;
+        return `❌ Berikan 'element_id' (dari daftar Set-of-Mark screenshot terakhir) atau koordinat 'x' (0..${screenW}) & 'y' (0..${screenH}) untuk action='${action}'.`;
       }
 
       if (action === "move") {
@@ -345,10 +349,11 @@ async function toolComputerUse(args = {}) {
 
     // 9. drag
     if (action === "drag") {
-      const x = clampCoord(args.x, SCREEN_WIDTH);
-      const y = clampCoord(args.y, SCREEN_HEIGHT);
-      const toX = clampCoord(args.to_x, SCREEN_WIDTH);
-      const toY = clampCoord(args.to_y, SCREEN_HEIGHT);
+      const { width: screenW, height: screenH } = getDesktopResolution(sessionId);
+      const x = clampCoord(args.x, screenW);
+      const y = clampCoord(args.y, screenH);
+      const toX = clampCoord(args.to_x, screenW);
+      const toY = clampCoord(args.to_y, screenH);
       if (x === null || y === null || toX === null || toY === null) {
         return "❌ Parameter 'x', 'y', 'to_x', dan 'to_y' wajib diisi angka untuk action='drag'.";
       }
@@ -376,27 +381,45 @@ async function toolComputerUse(args = {}) {
       return `✅ Berhasil drag dari (${x}, ${y}) ke (${toX}, ${toY}).\n${info}`;
     }
 
-    // 10. scroll
+    // 10. scroll (utamakan CDP mouseWheel + DOM scroll container/modal, fallback xdotool di tengah layar)
     if (action === "scroll") {
+      const { width: screenW, height: screenH } = getDesktopResolution(sessionId);
       const dir = String(args.direction || "down").toLowerCase();
       const amount = Math.min(Math.max(Number(args.amount) || 4, 1), 25);
-      if (args.x !== undefined && args.y !== undefined) {
-        const x = clampCoord(args.x, SCREEN_WIDTH);
-        const y = clampCoord(args.y, SCREEN_HEIGHT);
-        if (x !== null && y !== null) {
-          runXdotool(["mousemove", String(x), String(y)], sessionId);
+      const hasCoord = args.x !== undefined && args.y !== undefined;
+      const sx = hasCoord ? clampCoord(args.x, screenW) : Math.round(screenW / 2);
+      const sy = hasCoord ? clampCoord(args.y, screenH) : Math.round(screenH / 2);
+
+      let methodNote = "";
+      const cdpRes = await scrollViaCDP({
+        x: hasCoord ? sx : undefined,
+        y: hasCoord ? sy : undefined,
+        direction: dir,
+        amount,
+        sessionId
+      }).catch(() => ({ ok: false }));
+
+      if (cdpRes && cdpRes.ok) {
+        const edgeNote = cdpRes.atEdge ? " · sudah mentok ujung" : "";
+        const posNote = cdpRes.maxScroll > 0 ? ` · posisi ${cdpRes.scrollPos}/${cdpRes.maxScroll}px` : "";
+        methodNote = ` (${cdpRes.movedPx}px via ${cdpRes.method}${posNote}${edgeNote})`;
+      } else {
+        if (sx !== null && sy !== null) {
+          runXdotool(["mousemove", String(sx), String(sy)], sessionId);
         }
+        // Button X11: 4=up, 5=down, 6=left, 7=right
+        const btn = dir === "up" ? "4" : dir === "left" ? "6" : dir === "right" ? "7" : "5";
+        runXdotool(["click", "--repeat", String(amount), "--delay", "40", btn], sessionId);
+        methodNote = " (via xdotool)";
       }
-      // Button X11: 4=up, 5=down, 6=left, 7=right
-      const btn = dir === "up" ? "4" : dir === "left" ? "6" : dir === "right" ? "7" : "5";
-      runXdotool(["click", "--repeat", String(amount), "--delay", "40", btn], sessionId);
-      await sleep(500);
+
+      await sleep(350);
       const info = await captureAndInspect({
         sendToChat: Boolean(args.send_to_chat),
         analyzeVisual: args.analyze_visual !== false,
         context
       });
-      return `✅ Berhasil scroll ${dir} (${amount}x).\n${info}`;
+      return `✅ Berhasil scroll ${dir} (${amount}x)${methodNote}.\n${info}`;
     }
 
     // 11. type

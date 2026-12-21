@@ -1,0 +1,30 @@
+/* Nroz Thick Scrollbar — membuat batang scroll halaman & modal lebih tebal & kontras di noVNC */
+::-webkit-scrollbar {
+  width: 18px !important;
+  height: 18px !important;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(128, 128, 128, 0.14) !important;
+  border-radius: 9px !important;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(110, 118, 129, 0.72) !important;
+  border-radius: 9px !important;
+  border: 3px solid transparent !important;
+  background-clip: content-box !important;
+  min-height: 48px !important;
+  min-width: 48px !important;
+}
+
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background: rgba(88, 166, 255, 0.92) !important;
+  border: 2px solid transparent !important;
+  background-clip: content-box !important;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent !important;
+}

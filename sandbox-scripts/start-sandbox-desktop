@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # start-sandbox-desktop — Menyalakan Virtual Desktop GUI & Chromium Persistent di DALAM Docker Sandbox
 # Layanan yang dinyalakan di container sesi ini:
-#   - DISPLAY=:99 (Xvfb 1280x720x24 + Fluxbox)
-#   - x11vnc (127.0.0.1:5999) + websockify/noVNC (0.0.0.0:6080)
-#   - Chromium GUI dengan profil permanen (/opt/browser-profile) & folder unduhan (/workspace/Downloads)
+#   - DISPLAY=:99 (TigerVNC Xvnc dengan dynamic RandR resize=remote, fallback Xvfb + x11vnc) + Fluxbox
+#   - Auto-fit watcher: otomatis menyesuaikan ukuran jendela Chromium setiap layar HP/laptop berubah ukuran
+#   - websockify/noVNC (0.0.0.0:6080 -> 127.0.0.1:5999)
+#   - Chromium GUI dengan profil permanen (/opt/browser-profile), scrollbar tebal 18px, & download (/workspace/Downloads)
 #   - CDP lokal (127.0.0.1:9222 untuk CLI di sandbox) + bridge internal socat (0.0.0.0:9223 untuk Host/MCP)
 set -euo pipefail
 
@@ -26,6 +27,8 @@ CDP_BRIDGE_PORT="9223"
 PROFILE_DIR="/opt/browser-profile"
 DOWNLOAD_DIR="/workspace/Downloads"
 TOKEN_FILE="${PROFILE_DIR}/.vnc_token"
+VNC_PASSWD_FILE="/tmp/.nroz_vnc_passwd"
+AUTOFIT_PID_FILE="/tmp/nroz-window-autofit.pid"
 LOCK_FILE="/tmp/nroz-desktop-init.lock"
 
 mkdir -p "$PROFILE_DIR/Default" "$DOWNLOAD_DIR" /root/.fluxbox /tmp
@@ -82,14 +85,62 @@ pref.savefile = Object.assign({}, pref.savefile, {
 fs.writeFileSync(p, JSON.stringify(pref));
 ' 2>/dev/null || true
 
-# 1. Xvfb :99
-if ! display_ready; then
-  rm -f /tmp/.X99-lock
-  nohup Xvfb "$DISPLAY_NUM" -screen 0 "${SCREEN_W}x${SCREEN_H}x24" -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
-  for _ in $(seq 1 25); do
-    display_ready && break
-    sleep 0.15
-  done
+# 1. X11 Display + VNC Server (Utamakan TigerVNC Xvnc agar mendukung dynamic resize=remote di HP & Laptop)
+VNC_BACKEND="xvfb+x11vnc"
+VNC_PW_CMD="$(command -v vncpasswd || command -v tigervncpasswd || true)"
+if ! command -v Xvnc >/dev/null 2>&1 || [ -z "$VNC_PW_CMD" ]; then
+  if command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive timeout 35 apt-get update -qq >/dev/null 2>&1 \
+      && DEBIAN_FRONTEND=noninteractive timeout 60 apt-get install -y -qq --no-install-recommends tigervnc-standalone-server tigervnc-tools >/dev/null 2>&1 || true
+    VNC_PW_CMD="$(command -v vncpasswd || command -v tigervncpasswd || true)"
+  fi
+fi
+if command -v Xvnc >/dev/null 2>&1 && [ -n "$VNC_PW_CMD" ]; then
+  VNC_BACKEND="tigervnc"
+  if ! pgrep -x Xvnc >/dev/null 2>&1 || ! display_ready || ! port_open 127.0.0.1 "$VNC_PORT"; then
+    # Bersihkan sisa Xvfb/x11vnc/fluxbox/chromium lama bila beralih ke Xvnc
+    pkill -x chrome >/dev/null 2>&1 || true
+    pkill -x x11vnc >/dev/null 2>&1 || true
+    pkill -x fluxbox >/dev/null 2>&1 || true
+    pkill -x Xvfb >/dev/null 2>&1 || true
+    pkill -x Xvnc >/dev/null 2>&1 || true
+    sleep 0.3
+    rm -f /tmp/.X99-lock /tmp/.X11-unix/X99
+    printf '%s\n' "$VNC_PASS" | "$VNC_PW_CMD" -f > "$VNC_PASSWD_FILE"
+    chmod 600 "$VNC_PASSWD_FILE"
+    nohup Xvnc "$DISPLAY_NUM" \
+      -geometry "${SCREEN_W}x${SCREEN_H}" \
+      -depth 24 \
+      -rfbport "$VNC_PORT" \
+      -localhost \
+      -SecurityTypes VncAuth \
+      -PasswordFile "$VNC_PASSWD_FILE" \
+      -AlwaysShared \
+      -AcceptSetDesktopSize=1 \
+      -desktop "Nroz Desktop" \
+      >/tmp/xvnc.log 2>&1 &
+    for _ in $(seq 1 30); do
+      display_ready && port_open 127.0.0.1 "$VNC_PORT" && break
+      sleep 0.15
+    done
+  fi
+else
+  # Fallback legacy bila image belum memasang tigervnc-standalone-server
+  if ! display_ready; then
+    rm -f /tmp/.X99-lock
+    nohup Xvfb "$DISPLAY_NUM" -screen 0 "${SCREEN_W}x${SCREEN_H}x24" -ac +extension GLX +render -noreset >/tmp/xvfb.log 2>&1 &
+    for _ in $(seq 1 25); do
+      display_ready && break
+      sleep 0.15
+    done
+  fi
+  if ! port_open 127.0.0.1 "$VNC_PORT"; then
+    nohup x11vnc -display "$DISPLAY_NUM" -forever -shared -rfbport "$VNC_PORT" -localhost -passwd "$VNC_PASS" -noxdamage -quiet >/tmp/x11vnc.log 2>&1 &
+    for _ in $(seq 1 20); do
+      port_open 127.0.0.1 "$VNC_PORT" && break
+      sleep 0.15
+    done
+  fi
 fi
 
 # 2. Fluxbox Window Manager
@@ -107,13 +158,33 @@ if ! pgrep -x fluxbox >/dev/null 2>&1; then
   sleep 0.25
 fi
 
-# 3. x11vnc (127.0.0.1:5999)
-if ! port_open 127.0.0.1 "$VNC_PORT"; then
-  nohup x11vnc -display "$DISPLAY_NUM" -forever -shared -rfbport "$VNC_PORT" -localhost -passwd "$VNC_PASS" -noxdamage -quiet >/tmp/x11vnc.log 2>&1 &
-  for _ in $(seq 1 20); do
-    port_open 127.0.0.1 "$VNC_PORT" && break
-    sleep 0.15
-  done
+# 3. Auto-fit Window Watcher: saat TigerVNC me-resize layar (mis. HP portrait 390x844 <-> Laptop 1440x900),
+# sesuaikan jendela Chromium agar selalu pas 100% tanpa terpotong di tepi kanan.
+AUTOFIT_ALIVE=0
+if [ -f "$AUTOFIT_PID_FILE" ]; then
+  OLD_PID="$(tr -d '[:space:]' < "$AUTOFIT_PID_FILE" 2>/dev/null || true)"
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    AUTOFIT_ALIVE=1
+  fi
+fi
+if [ "$AUTOFIT_ALIVE" -eq 0 ]; then
+  nohup bash -c '
+    LAST_GEO=""
+    while true; do
+      GEO="$(DISPLAY=:99 xdotool getdisplaygeometry 2>/dev/null || true)"
+      if [ -n "$GEO" ] && [ "$GEO" != "$LAST_GEO" ]; then
+        LAST_GEO="$GEO"
+        read -r DW DH <<< "$GEO"
+        if [ -n "${DW:-}" ] && [ -n "${DH:-}" ]; then
+          for wid in $(DISPLAY=:99 xdotool search --onlyvisible --class chrom 2>/dev/null || true); do
+            DISPLAY=:99 xdotool windowmove "$wid" 0 0 windowsize "$wid" "$DW" "$DH" 2>/dev/null || true
+          done
+        fi
+      fi
+      sleep 0.6
+    done
+  ' >/tmp/autofit.log 2>&1 &
+  echo $! > "$AUTOFIT_PID_FILE"
 fi
 
 # 4. websockify + noVNC (0.0.0.0:6080 -> 127.0.0.1:5999)
@@ -134,9 +205,19 @@ if ! port_open 127.0.0.1 "$CDP_BRIDGE_PORT"; then
   done
 fi
 
-# 6. Chromium GUI Persistent Profile (CDP 127.0.0.1:9222)
+# 6. Chromium GUI Persistent Profile (CDP 127.0.0.1:9222) + Ekstensi Scrollbar Tebal 18px
 if [ "$START_BROWSER" -eq 1 ] && ! port_open 127.0.0.1 "$CDP_PORT"; then
   rm -f "${PROFILE_DIR}/SingletonLock" "${PROFILE_DIR}/SingletonCookie" "${PROFILE_DIR}/SingletonSocket"
+  CUR_W="$SCREEN_W"
+  CUR_H="$SCREEN_H"
+  if read -r GW GH < <(DISPLAY="$DISPLAY_NUM" xdotool getdisplaygeometry 2>/dev/null); then
+    [ -n "${GW:-}" ] && CUR_W="$GW"
+    [ -n "${GH:-}" ] && CUR_H="$GH"
+  fi
+  EXT_FLAGS=()
+  if [ -f /opt/nroz-scrollbar-ext/manifest.json ]; then
+    EXT_FLAGS+=("--disable-extensions-except=/opt/nroz-scrollbar-ext" "--load-extension=/opt/nroz-scrollbar-ext")
+  fi
   DISPLAY="$DISPLAY_NUM" DBUS_SESSION_BUS_ADDRESS=/dev/null nohup /usr/local/bin/nroz-chromium \
     --no-sandbox \
     --disable-setuid-sandbox \
@@ -150,17 +231,23 @@ if [ "$START_BROWSER" -eq 1 ] && ! port_open 127.0.0.1 "$CDP_PORT"; then
     --renderer-process-limit=4 \
     --js-flags=--max-old-space-size=512 \
     --restore-last-session \
+    ${EXT_FLAGS[@]+"${EXT_FLAGS[@]}"} \
     "--user-data-dir=${PROFILE_DIR}" \
     "--remote-debugging-port=${CDP_PORT}" \
     --remote-debugging-address=127.0.0.1 \
     --window-position=0,0 \
-    "--window-size=${SCREEN_W},${SCREEN_H}" \
+    "--window-size=${CUR_W},${CUR_H}" \
     --start-maximized \
     about:blank >/tmp/chromium.log 2>&1 &
 
   for _ in $(seq 1 35); do
     port_open 127.0.0.1 "$CDP_PORT" && break
     sleep 0.2
+  done
+
+  # Pastikan ukuran jendela Chromium langsung pas dengan resolusi layar aktif
+  for wid in $(DISPLAY="$DISPLAY_NUM" xdotool search --onlyvisible --class chrom 2>/dev/null || true); do
+    DISPLAY="$DISPLAY_NUM" xdotool windowmove "$wid" 0 0 windowsize "$wid" "$CUR_W" "$CUR_H" 2>/dev/null || true
   done
 
   # Set perilaku download otomatis ke /workspace/Downloads via CDP Browser.setDownloadBehavior
@@ -191,10 +278,16 @@ fi
 flock -u 9
 
 if [ "$JSON_OUT" -eq 1 ]; then
+  CUR_W="$SCREEN_W"
+  CUR_H="$SCREEN_H"
+  if read -r GW GH < <(DISPLAY="$DISPLAY_NUM" xdotool getdisplaygeometry 2>/dev/null); then
+    [ -n "${GW:-}" ] && CUR_W="$GW"
+    [ -n "${GH:-}" ] && CUR_H="$GH"
+  fi
   BROWSER_UP="false"
   port_open 127.0.0.1 "$CDP_PORT" && BROWSER_UP="true"
   NOVNC_UP="false"
   port_open 127.0.0.1 "$NOVNC_PORT" && NOVNC_UP="true"
-  printf '{"ok":true,"display":"%s","resolution":"%sx%s","vncPort":%s,"novncPort":%s,"cdpPort":%s,"cdpBridgePort":%s,"browserUp":%s,"novncUp":%s,"vncPassword":"%s","profileDir":"%s","downloadDir":"%s"}\n' \
-    "$DISPLAY_NUM" "$SCREEN_W" "$SCREEN_H" "$VNC_PORT" "$NOVNC_PORT" "$CDP_PORT" "$CDP_BRIDGE_PORT" "$BROWSER_UP" "$NOVNC_UP" "$VNC_PASS" "$PROFILE_DIR" "$DOWNLOAD_DIR"
+  printf '{"ok":true,"backend":"%s","display":"%s","width":%s,"height":%s,"resolution":"%sx%s","vncPort":%s,"novncPort":%s,"cdpPort":%s,"cdpBridgePort":%s,"browserUp":%s,"novncUp":%s,"vncPassword":"%s","profileDir":"%s","downloadDir":"%s"}\n' \
+    "$VNC_BACKEND" "$DISPLAY_NUM" "$CUR_W" "$CUR_H" "$CUR_W" "$CUR_H" "$VNC_PORT" "$NOVNC_PORT" "$CDP_PORT" "$CDP_BRIDGE_PORT" "$BROWSER_UP" "$NOVNC_UP" "$VNC_PASS" "$PROFILE_DIR" "$DOWNLOAD_DIR"
 fi

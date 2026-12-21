@@ -50,6 +50,41 @@ let cdpProxyListeningPromise = null;
 const somElementsCache = new Map();
 const SOM_TTL_MS = 3 * 60 * 1000;
 
+// Cache resolusi layar dinamis per sesi (berubah saat TigerVNC resize=remote dari HP/Laptop)
+const desktopResolutionCache = new Map(); // sid -> { width, height, updatedAt }
+const RES_TTL_MS = 10_000;
+
+function setCachedResolution(sessionId, width, height) {
+  const w = Number(width);
+  const h = Number(height);
+  if (Number.isFinite(w) && Number.isFinite(h) && w >= 200 && h >= 200) {
+    desktopResolutionCache.set(resolveSid(sessionId), { width: Math.round(w), height: Math.round(h), updatedAt: Date.now() });
+  }
+}
+
+/**
+ * Membaca resolusi layar live (:99) untuk container sandbox sesi (mendukung TigerVNC resize=remote).
+ */
+function getDesktopResolution(sessionId) {
+  const sid = resolveSid(sessionId);
+  const cached = desktopResolutionCache.get(sid);
+  if (cached && Date.now() - cached.updatedAt < RES_TTL_MS) {
+    return { width: cached.width, height: cached.height };
+  }
+  try {
+    const out = runDesktopXdotool(["getdisplaygeometry"], { sessionId: sid, timeout: 2000 });
+    const m = String(out || "").trim().match(/^(\d+)\s+(\d+)/);
+    if (m) {
+      const width = Number(m[1]);
+      const height = Number(m[2]);
+      setCachedResolution(sid, width, height);
+      return { width, height };
+    }
+  } catch (_) {}
+  if (cached) return { width: cached.width, height: cached.height };
+  return { width: SCREEN_WIDTH, height: SCREEN_HEIGHT };
+}
+
 function getSomElementById(sessionId, elementId) {
   const sid = resolveSid(sessionId);
   const entry = somElementsCache.get(sid);
@@ -230,13 +265,17 @@ async function ensureDesktopServices(opts = {}) {
       parsed = JSON.parse(lastLine);
     } catch (_) {}
 
+    if (parsed.width && parsed.height) {
+      setCachedResolution(sid, parsed.width, parsed.height);
+    }
+
     return {
       ok: true,
       sessionId: sid,
       containerName: getSafeContainerName(sid),
       containerIp: getSandboxIP(sid),
       display: DISPLAY_NUM,
-      resolution: `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
+      resolution: parsed.resolution || `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
       vncPort: VNC_PORT,
       novncPort: NOVNC_PORT,
       cdpPort: CDP_PORT,
@@ -276,7 +315,7 @@ function getActiveDesktopTunnelUrl(sessionId) {
   );
   if (!hit || !hit.url) return null;
   const passwd = getVncPassword(sid);
-  return `${hit.url}/vnc.html?autoconnect=true&resize=scale&password=${encodeURIComponent(passwd)}`;
+  return `${hit.url}/vnc.html?autoconnect=true&resize=remote&password=${encodeURIComponent(passwd)}`;
 }
 
 /**
@@ -287,12 +326,13 @@ async function startDesktopTunnel(durationMinutes = 120, options = {}) {
   const info = await ensureDesktopServices({ startBrowser: true, sessionId: sid });
   const baseUrl = await startWebPreview(NOVNC_PORT, durationMinutes, { sessionId: sid });
   const passwd = info.vncPassword || getVncPassword(sid);
-  const fullUrl = `${baseUrl}/vnc.html?autoconnect=true&resize=scale&password=${encodeURIComponent(passwd)}`;
+  const fullUrl = `${baseUrl}/vnc.html?autoconnect=true&resize=remote&password=${encodeURIComponent(passwd)}`;
+  const liveRes = info.resolution || `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`;
   return {
     url: fullUrl,
     baseUrl,
     password: passwd,
-    resolution: `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
+    resolution: liveRes,
     durationMinutes,
     sessionId: sid,
     containerName: info.containerName
@@ -410,6 +450,9 @@ DISPLAY=${DISPLAY_NUM} scrot -o "${sbRawPath}" 2>/dev/null || DISPLAY=${DISPLAY_
 eval $(DISPLAY=${DISPLAY_NUM} xdotool getmouselocation --shell 2>/dev/null || echo "X=640 Y=360")
 MX=\${X:-640}
 MY=\${Y:-360}
+read -r DW DH < <(DISPLAY=${DISPLAY_NUM} xdotool getdisplaygeometry 2>/dev/null || echo "${SCREEN_WIDTH} ${SCREEN_HEIGHT}")
+DW=\${DW:-${SCREEN_WIDTH}}
+DH=\${DH:-${SCREEN_HEIGHT}}
 if [ "${withGrid ? "1" : "0"}" = "1" ]; then
   python3 - "${sbRawPath}" "${sbGridPath}" "$MX" "$MY" "${sbSomPath}" <<'PY' || cp -f "${sbRawPath}" "${sbGridPath}"
 import json, os, sys
@@ -463,15 +506,16 @@ PY
 else
   cp -f "${sbRawPath}" "${sbGridPath}"
 fi
-printf '{"x":%s,"y":%s}\n' "$MX" "$MY"
+printf '{"x":%s,"y":%s,"w":%s,"h":%s}\n' "$MX" "$MY" "$DW" "$DH"
 `;
 
   const out = await execInSandboxAsync(sid, captureScript, { timeout: 15_000 });
-  let mouse = { x: 640, y: 360 };
+  let meta = { x: 640, y: 360, w: SCREEN_WIDTH, h: SCREEN_HEIGHT };
   try {
     const last = String(out || "").trim().split("\n").pop();
-    mouse = JSON.parse(last);
+    meta = { ...meta, ...JSON.parse(last) };
   } catch (_) {}
+  setCachedResolution(sid, meta.w, meta.h);
 
   if (saveToPath) {
     try {
@@ -490,11 +534,11 @@ printf '{"x":%s,"y":%s}\n' "$MX" "$MY"
     gridBuffer: gridBuf,
     rawBase64: rawBuf.toString("base64"),
     gridBase64: gridBuf.toString("base64"),
-    mouseX: mouse.x,
-    mouseY: mouse.y,
+    mouseX: meta.x,
+    mouseY: meta.y,
     somElements,
-    width: SCREEN_WIDTH,
-    height: SCREEN_HEIGHT
+    width: meta.w || SCREEN_WIDTH,
+    height: meta.h || SCREEN_HEIGHT
   };
 }
 
@@ -828,6 +872,226 @@ async function findElementByTextViaCDP(searchText, sessionId) {
   });
 }
 
+/**
+ * Scroll halaman / modal Chromium aktif lewat CDP (`Input.dispatchMouseEvent` mouseWheel)
+ * dengan fallback cerdas ke `element.scrollBy()` pada container scrollable/modal terdekat di (x, y).
+ */
+async function scrollViaCDP({ x, y, direction = "down", amount = 4, sessionId } = {}) {
+  const sid = resolveSid(sessionId);
+  touchDesktopActivity(sid);
+
+  const tabs = await listBrowserTabs(sid);
+  if (tabs.length === 0 || !tabs[0].webSocketDebuggerUrl) {
+    return { ok: false, error: "Tidak ada tab browser aktif." };
+  }
+
+  const dir = String(direction || "down").toLowerCase();
+  const steps = Math.min(Math.max(Math.round(Number(amount) || 4), 1), 25);
+  const deltaPerStep = 120;
+  const totalDeltaY = dir === "up" ? -steps * deltaPerStep : dir === "down" ? steps * deltaPerStep : 0;
+  const totalDeltaX = dir === "left" ? -steps * deltaPerStep : dir === "right" ? steps * deltaPerStep : 0;
+  const hasExplicitCoord = x !== undefined && x !== null && y !== undefined && y !== null && Number.isFinite(Number(x)) && Number.isFinite(Number(y));
+  const rawX = hasExplicitCoord ? Number(x) : null;
+  const rawY = hasExplicitCoord ? Number(y) : null;
+
+  const wsUrl = tabs[0].webSocketDebuggerUrl;
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let nextId = 1;
+    const pending = new Map();
+    let ws = null;
+
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      for (const [, p] of pending) p.reject(new Error("CDP closed"));
+      pending.clear();
+      try { if (ws) ws.close(); } catch (_) {}
+      resolve(val);
+    };
+
+    const timer = setTimeout(() => finish({ ok: false, error: "Timeout CDP scroll." }), 5500);
+
+    const call = (method, params = {}) =>
+      new Promise((res, rej) => {
+        const id = nextId++;
+        pending.set(id, { resolve: res, reject: rej });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+
+    const evalJs = async (expression) => {
+      const r = await call("Runtime.evaluate", { expression, returnByValue: true });
+      return r?.result?.value;
+    };
+
+    const probeExpr = (applyDomDelta) => `(() => {
+      const isVert = ${JSON.stringify(dir === "up" || dir === "down")};
+      const hasExplicit = ${JSON.stringify(hasExplicitCoord)};
+      const rawX = ${JSON.stringify(rawX)};
+      const rawY = ${JSON.stringify(rawY)};
+      const chromeTop = Math.max(0, (window.outerHeight || window.innerHeight) - window.innerHeight);
+      const chromeLeft = Math.max(0, (window.outerWidth || window.innerWidth) - window.innerWidth);
+      let vpX = hasExplicit ? Math.round(rawX - (window.screenX || 0) - chromeLeft) : Math.round(window.innerWidth / 2);
+      let vpY = hasExplicit ? Math.round(rawY - (window.screenY || 0) - chromeTop) : Math.round(window.innerHeight / 2);
+      vpX = Math.max(8, Math.min(Math.max(8, window.innerWidth - 8), vpX));
+      vpY = Math.max(8, Math.min(Math.max(8, window.innerHeight - 8), vpY));
+
+      const isScrollable = (el) => {
+        if (!el || el === document || el === window) return false;
+        const st = window.getComputedStyle(el);
+        const ov = isVert ? st.overflowY : st.overflowX;
+        if (ov === 'hidden' || ov === 'clip') return false;
+        const diff = isVert ? (el.scrollHeight - el.clientHeight) : (el.scrollWidth - el.clientWidth);
+        return diff > 4;
+      };
+
+      const deepElementAt = (px, py) => {
+        let el = document.elementFromPoint(px, py);
+        let guard = 0;
+        while (el && el.shadowRoot && guard++ < 8) {
+          const inner = el.shadowRoot.elementFromPoint(px, py);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        return el;
+      };
+
+      const findScrollableFrom = (startEl) => {
+        let cur = startEl;
+        let guard = 0;
+        while (cur && guard++ < 40) {
+          if (isScrollable(cur)) return cur;
+          if (cur.parentElement) {
+            cur = cur.parentElement;
+          } else {
+            const root = cur.getRootNode && cur.getRootNode();
+            cur = root && root.host ? root.host : null;
+          }
+        }
+        return null;
+      };
+
+      let target = findScrollableFrom(deepElementAt(vpX, vpY));
+      if (!target && !hasExplicit) {
+        const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], dialog, .modal, .mdc-dialog__surface'));
+        for (let i = dialogs.length - 1; i >= 0; i--) {
+          const r = dialogs[i].getBoundingClientRect();
+          if (r.width < 120 || r.height < 120) continue;
+          const inner = Array.from(dialogs[i].querySelectorAll('*')).find(isScrollable) || (isScrollable(dialogs[i]) ? dialogs[i] : null);
+          if (inner) {
+            target = inner;
+            const ir = inner.getBoundingClientRect();
+            vpX = Math.max(8, Math.min(window.innerWidth - 8, Math.round(ir.left + ir.width / 2)));
+            vpY = Math.max(8, Math.min(window.innerHeight - 8, Math.round(ir.top + ir.height / 2)));
+            break;
+          }
+        }
+      }
+      if (!target) target = document.scrollingElement || document.documentElement || document.body;
+
+      const readState = (el) => {
+        const pos = Math.round(isVert ? (el.scrollTop || 0) : (el.scrollLeft || 0));
+        const max = Math.max(0, Math.round(isVert ? ((el.scrollHeight || 0) - (el.clientHeight || 0)) : ((el.scrollWidth || 0) - (el.clientWidth || 0))));
+        return { pos, max };
+      };
+
+      const before = readState(target);
+      if (${applyDomDelta ? "true" : "false"}) {
+        try {
+          target.scrollBy({ left: ${totalDeltaX}, top: ${totalDeltaY}, behavior: 'instant' });
+        } catch (_) {
+          if (isVert) target.scrollTop += ${totalDeltaY};
+          else target.scrollLeft += ${totalDeltaX};
+        }
+      }
+      const after = readState(target);
+      return {
+        vpX,
+        vpY,
+        beforePos: before.pos,
+        pos: after.pos,
+        max: after.max,
+        tag: (target.tagName || 'document').toLowerCase()
+      };
+    })()`;
+
+    try {
+      ws = new WebSocket(wsUrl);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data || "{}"));
+          if (msg.id && pending.has(msg.id)) {
+            const p = pending.get(msg.id);
+            pending.delete(msg.id);
+            if (msg.error) p.reject(new Error(msg.error.message || "CDP error"));
+            else p.resolve(msg.result);
+          }
+        } catch (_) {}
+      };
+      ws.onerror = (err) => finish({ ok: false, error: err?.message || "WebSocket error" });
+      ws.onopen = async () => {
+        try {
+          const pre = (await evalJs(probeExpr(false))) || { vpX: 640, vpY: 360, pos: 0, max: 0 };
+
+          // Kirim mouseWheel bertahap agar smooth & memicu lazy-load/React/modal scroll
+          const chunks = Math.min(steps, 10);
+          const chunkX = Math.round(totalDeltaX / chunks);
+          const chunkY = Math.round(totalDeltaY / chunks);
+          for (let i = 0; i < chunks; i++) {
+            await call("Input.dispatchMouseEvent", {
+              type: "mouseWheel",
+              x: pre.vpX,
+              y: pre.vpY,
+              deltaX: chunkX,
+              deltaY: chunkY
+            });
+          }
+
+          await new Promise((r) => setTimeout(r, 140));
+          const post = (await evalJs(probeExpr(false))) || pre;
+          let movedPx = Math.abs((post.pos || 0) - (pre.pos || 0));
+          let finalState = post;
+          let method = "cdp_wheel";
+
+          // Jika mouseWheel tidak menggeser (mis. event wheel dicegat atau container modal), pakai DOM scrollBy langsung
+          if (movedPx === 0 && (post.max || 0) > 0) {
+            const domRes = (await evalJs(probeExpr(true))) || post;
+            const domMoved = Math.abs((domRes.pos || 0) - (domRes.beforePos || 0));
+            if (domMoved > 0) {
+              movedPx = domMoved;
+              finalState = domRes;
+              method = "cdp_dom_scroll";
+            }
+          }
+
+          const pos = finalState.pos || 0;
+          const max = finalState.max || 0;
+          const atEdge =
+            max > 0 &&
+            ((dir === "down" || dir === "right") ? pos >= max - 2 : pos <= 2);
+
+          finish({
+            ok: true,
+            method,
+            movedPx,
+            scrollPos: pos,
+            maxScroll: max,
+            atEdge,
+            vpX: pre.vpX,
+            vpY: pre.vpY
+          });
+        } catch (err) {
+          finish({ ok: false, error: err.message });
+        }
+      };
+    } catch (err) {
+      finish({ ok: false, error: err.message });
+    }
+  });
+}
+
 async function checkSmartSleep() {
   // Browser kini berjalan terisolasi per container sandbox; biarkan sesi login hidup 24/7.
 }
@@ -842,6 +1106,7 @@ async function getDesktopStatus(sessionId) {
   const browserUp = ip ? await checkPortOpen(ip, CDP_BRIDGE_PORT) : false;
   const tunnelUrl = getActiveDesktopTunnelUrl(sid);
   const tabs = browserUp ? await listBrowserTabs(sid) : [];
+  const res = novncUp || browserUp ? getDesktopResolution(sid) : { width: SCREEN_WIDTH, height: SCREEN_HEIGHT };
   return {
     sessionId: sid,
     containerName: getSafeContainerName(sid),
@@ -851,7 +1116,7 @@ async function getDesktopStatus(sessionId) {
     novncUp,
     browserUp,
     tunnelUrl,
-    resolution: `${SCREEN_WIDTH}x${SCREEN_HEIGHT}`,
+    resolution: `${res.width}x${res.height}`,
     tabs
   };
 }
@@ -877,11 +1142,13 @@ module.exports = {
   runDesktopXdotool,
   typeDesktopTextSafe,
   getMouseLocation,
+  getDesktopResolution,
   listBrowserTabs,
   openBrowserUrl,
   activateBrowserTab,
   closeBrowserTab,
   findElementByTextViaCDP,
+  scrollViaCDP,
   collectInteractiveElementsViaCDP,
   getSomElementById,
   invalidateSomCache,
