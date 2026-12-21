@@ -201,6 +201,46 @@ async function replyText(msg, text, extraOpts = {}) {
   return await sendMessageSafe(msg.chat.id, text, options);
 }
 
+/** Konversi Rich Markdown (tabel/<details>/<footer>) ke Markdown legacy sederhana untuk fallback. */
+function richMarkdownToLegacyFallback(md) {
+  return String(md || "")
+    .replace(/<details(?:\s+open)?>\s*<summary>([\s\S]*?)<\/summary>/gi, "\n$1\n")
+    .replace(/<\/details>/gi, "")
+    .replace(/<footer>([\s\S]*?)<\/footer>/gi, "\n_$1_")
+    .replace(/^#{1,6}\s+(.+)$/gm, "*$1*")
+    .replace(/\*\*/g, "*")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+/**
+ * Balasan perintah dengan Native Telegram Rich Message (`sendRichMessage`: heading, tabel,
+ * blockquote, `<details>`, `<footer>`, serta `reply_markup` opsional) + fallback otomatis ke
+ * `sendMessageSafe` bila `USE_RICH_MESSAGE=off` atau parser menolak payload.
+ */
+async function replyRich(msg, richMarkdown, extraOpts = {}) {
+  const raw = String(richMarkdown || "").trim();
+  const threadOpt = msg && msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {};
+  const opts = { ...threadOpt, ...extraOpts };
+
+  if ((process.env.USE_RICH_MESSAGE || "on").toLowerCase() === "off") {
+    return await sendMessageSafe(msg.chat.id, richMarkdownToLegacyFallback(raw), {
+      parse_mode: "Markdown",
+      ...opts
+    });
+  }
+
+  try {
+    return await sendRichMessage(msg.chat.id, { markdown: raw }, opts);
+  } catch (err) {
+    console.warn("[ReplyRich] Fallback ke sendMessageSafe:", err.message);
+    return await sendMessageSafe(msg.chat.id, richMarkdownToLegacyFallback(raw), {
+      parse_mode: "Markdown",
+      ...opts
+    });
+  }
+}
+
 // === TELEGRAM NATIVE RICH DRAFT STREAMING (`sendRichMessageDraft`) + HERMES AI ACTION BUDGET ===
 const draftCooldowns = new Map(); // chatId -> timestamp boleh kirim lagi (fallback 429)
 const aiActionHistory = new Map(); // chatId -> number[] timestamps (Hermes `telegram_draft_budget.py`: <=20/5s & <=40/30s per peer)
@@ -354,6 +394,8 @@ module.exports = {
   sendLongMessage,
   getSendOptions,
   replyText,
+  replyRich,
+  richMarkdownToLegacyFallback,
   sendRichDraft,
   sendDraft,
   claimTelegramAiAction,

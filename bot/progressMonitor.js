@@ -155,72 +155,110 @@ function buildLiveHeartbeatStatus(snapshot) {
   return extraLines.length > 0 ? `${headline}\n${extraLines.join("\n")}` : headline;
 }
 
+function escMdCell(val, maxLen = 140) {
+  return cleanOneLine(val, maxLen)
+    .replace(/\|/g, "\\|")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escMdInline(val, maxLen = 260) {
+  return cleanOneLine(val, maxLen)
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 /**
- * Lapis 2 (0 token): menyusun pesan lengkap untuk perintah `/status` (dan `/status ai`).
+ * Lapis 2 (0 token): menyusun laporan Rich Markdown bersih untuk perintah `/status` (dan `/status ai`).
  */
 function formatInstantStatusReport(snapshot, { aiSummary = null, aiModel = null } = {}) {
-  const lines = [];
+  const sections = [];
 
   if (snapshot.active) {
     const modelLabel = formatModelLabel(snapshot.model || getConfig().model || "");
-    lines.push(
-      `🟢 *Nroz Agent AKTIF* _(jalan ${formatDuration(snapshot.totalElapsedSec)})_\n` +
-        `• *Fase sekarang:* ${cleanOneLine(snapshot.phaseLabel, 110)} _(${formatDuration(snapshot.phaseElapsedSec)})_\n` +
-        `• *Model:* \`${modelLabel}\` | *Putaran:* #${snapshot.round} | *Total Langkah:* ${snapshot.stepsCount}`
+    sections.push(
+      `### Nroz Agent AKTIF\n\n` +
+        `| Status | Detail |\n` +
+        `| :--- | :--- |\n` +
+        `| Fase | **${escMdCell(snapshot.phaseLabel, 110)}** (${formatDuration(snapshot.phaseElapsedSec)}) |\n` +
+        `| Durasi Total | ${formatDuration(snapshot.totalElapsedSec)} |\n` +
+        `| Model | \`${escMdCell(modelLabel, 80)}\` |\n` +
+        `| Progres | Putaran #${snapshot.round} · ${snapshot.stepsCount} langkah |`
     );
     if (snapshot.userRequest) {
-      lines.push(`• *Tugas:* _"${snapshot.userRequest.slice(0, 140)}"_`);
+      sections.push(`> **Tugas:** _${escMdInline(snapshot.userRequest, 160)}_`);
     }
   } else {
-    lines.push("⚪ *Nroz Agent sedang idle* _(tidak ada giliran AI yang sedang berjalan di chat ini)_");
+    sections.push(
+      `### Status Sesi\n\n` +
+        `> **Nroz Agent sedang idle** — tidak ada giliran AI yang sedang berjalan di chat ini.`
+    );
   }
 
   const narratorText = aiSummary || snapshot.lastNarratorSummary;
   if (narratorText) {
-    const badge = aiModel ? ` _(${formatModelLabel(aiModel)})_` : "";
-    lines.push(`\n💬 *Kabar Progres AI${badge}:*\n${cleanOneLine(narratorText, 260)}`);
+    const badge = aiModel ? ` (${escMdInline(formatModelLabel(aiModel), 60)})` : "";
+    sections.push(`> **Kabar Progres AI${badge}**\n> ${escMdInline(narratorText, 260)}`);
   }
 
   if (snapshot.todoSummary && snapshot.todoSummary.totalCount > 0) {
-    lines.push(
-      `\n📋 *Todo (${snapshot.todoSummary.doneCount}/${snapshot.todoSummary.totalCount} selesai):*\n` +
-        snapshot.todoSummary.lines.slice(0, 8).join("\n")
+    const todoBody = snapshot.todoSummary.lines
+      .slice(0, 8)
+      .map((l) => `- ${escMdInline(l, 140)}`)
+      .join("\n");
+    sections.push(
+      `**Rencana Tugas (${snapshot.todoSummary.doneCount}/${snapshot.todoSummary.totalCount} selesai)**\n\n${todoBody}`
     );
   }
 
   if (snapshot.active && snapshot.recentSteps.length > 0) {
-    const stepRows = snapshot.recentSteps.map(
-      (s) => `  ${s.ok ? "✅" : "❌"} #${s.n} ${s.desc}${s.result ? ` — _${s.result}_` : ""}`
+    const stepRows = snapshot.recentSteps.map((s) => {
+      const st = s.ok ? "OK" : "Gagal";
+      const detail = escMdCell(s.desc, 85) + (s.result ? ` — _${escMdCell(s.result, 60)}_` : "");
+      return `| #${s.n} | ${st} | ${detail} |`;
+    });
+    sections.push(
+      `**Langkah Terakhir**\n\n` +
+        `| # | Status | Aktivitas |\n` +
+        `| :--- | :--- | :--- |\n` +
+        stepRows.join("\n")
     );
-    lines.push(`\n🔧 *Langkah Terakhir:*\n${stepRows.join("\n")}`);
   }
 
   if (snapshot.activeJobs.length > 0) {
     const jobRows = snapshot.activeJobs.slice(0, 4).map((j) => {
-      const label = cleanOneLine(j.description || j.command, 70);
+      const label = escMdCell(j.description || j.command, 70);
       const tail = j.tailLines.length
-        ? `\n     └ \`${cleanOneLine(j.tailLines[j.tailLines.length - 1], 95).replace(/`/g, "'")}\``
+        ? ` — \`${escMdCell(j.tailLines[j.tailLines.length - 1], 80).replace(/`/g, "'")}\``
         : "";
-      return `  • \`${j.id}\` _(${formatDuration(j.elapsedSec)})_ — ${label}${tail}`;
+      return `| \`${j.id}\` | ${formatDuration(j.elapsedSec)} | ${label}${tail} |`;
     });
-    lines.push(`\n📟 *Background Job Aktif (${snapshot.activeJobs.length}):*\n${jobRows.join("\n")}`);
+    sections.push(
+      `**Background Job Aktif (${snapshot.activeJobs.length})**\n\n` +
+        `| ID | Durasi | Perintah & Log Terakhir |\n` +
+        `| :--- | :--- | :--- |\n` +
+        jobRows.join("\n")
+    );
   } else if (snapshot.jobs.length > 0 && !snapshot.active) {
     const lastJob = snapshot.jobs[0];
-    lines.push(
-      `\n📟 *Job Terakhir:* \`${lastJob.id}\` (${lastJob.killed ? "killed" : `exit ${lastJob.exitCode}`}, ${formatDuration(lastJob.elapsedSec)} lalu)`
+    const exitTxt = lastJob.killed ? "dihentikan" : `exit ${lastJob.exitCode}`;
+    sections.push(
+      `**Job Terakhir:** \`${lastJob.id}\` (${exitTxt}, ${formatDuration(lastJob.elapsedSec)} lalu)`
     );
   }
 
   if (snapshot.lspActive && snapshot.lspActive.length > 0) {
     const lspTxt = snapshot.lspActive.map((l) => `\`${l.language}\` (${l.openDocs} doc)`).join(", ");
-    lines.push(`\n🧠 *Stateful LSP Aktif:* ${lspTxt}`);
+    sections.push(`**Stateful LSP Aktif:** ${lspTxt}`);
   }
 
   if (snapshot.active && !aiSummary) {
-    lines.push(`\n_💡 Ketik \`/status ai\` untuk ringkasan progres bahasa natural, atau \`/stop\` untuk menghentikan._`);
+    sections.push(`<footer>Gunakan /status ai untuk ringkasan bahasa natural · /stop untuk menghentikan</footer>`);
+  } else if (!snapshot.active) {
+    sections.push(`<footer>Gunakan /sandbox untuk cek container · /start untuk melihat daftar perintah</footer>`);
   }
 
-  return lines.join("\n");
+  return sections.join("\n\n");
 }
 
 /**

@@ -23,7 +23,8 @@ const {
 } = require("./config");
 const { getTurnHistoryBudget } = require("./contextBudget");
 const { DSH_VERSION, dshUserAgent, resolveDshApiMode } = require("../lib/dshClient");
-const { replyText, startTyping, stopTyping } = require("./send");
+const { replyText, replyRich, startTyping, stopTyping } = require("./send");
+const { sanitizeRichMarkdown } = require("./text");
 const { turnQueue } = require("./turnQueue");
 const { runQueued } = require("./queuedTurn");
 const { getSessionId, checkUserAccess, handleAccessDenied } = require("./access");
@@ -66,54 +67,136 @@ const {
 /** URL tunnel webhook yang sedang aktif (diset /webhookurl). */
 let tunnelUrlCache = null;
 
+/** Escape teks agar aman di dalam sel tabel Rich Markdown. */
+function escRichCell(val, maxLen = 180) {
+  const s = String(val ?? "").replace(/\s+/g, " ").trim();
+  const clipped = s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
+  return clipped.replace(/\|/g, "\\|").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+/** Escape teks inline agar `<` / `>` liar tidak diparsing sebagai tag HTML Rich Markdown. */
+function escRichInline(val) {
+  return String(val ?? "").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 /**
  * Menu perintah yang tampil saat user mengetik "/" di Telegram (setMyCommands).
  * Deskripsi maksimal 256 karakter; perintah hanya huruf kecil, angka, dan garis bawah.
  */
 const PUBLIC_COMMANDS = [
-  { command: "start", description: "Menu utama dan daftar fitur" },
-  { command: "newtopic", description: "Mulai topik baru (bersihkan konteks obrolan)" },
-  { command: "status", description: "📡 Cek progres live AI (/status ai untuk ringkasan AI)" },
-  { command: "stop", description: "Hentikan pekerjaan AI yang sedang berjalan" },
-  { command: "approval", description: "🛡️ Mode konfirmasi keamanan tool (smart/strict/off)" },
-  { command: "tasks", description: "Lihat & batalkan pengingat dan pemantau web" },
-  { command: "canceltask", description: "Batalkan tugas atau pengingat berdasarkan ID" },
-  { command: "workspace", description: "Daftar file di workspace kamu" },
-  { command: "desktop", description: "🖥️ Buka Layar Komputer Virtual (Live Web Desktop)" },
-  { command: "stopdesktop", description: "🛑 Tutup link publik Live Desktop" },
-  { command: "sandbox", description: "Status container sandbox Docker kamu" },
-  { command: "resetsandbox", description: "Reset container sandbox jika error" },
-  { command: "summary", description: "Ringkasan memori percakapan" },
-  { command: "skills", description: "Katalog keahlian AI" },
+  { command: "start", description: "Panduan utama dan daftar perintah" },
+  { command: "newtopic", description: "Mulai topik baru dan kosongkan konteks obrolan" },
+  { command: "status", description: "Cek progres live AI (/status ai untuk ringkasan natural)" },
+  { command: "stop", description: "Hentikan proses AI atau antrean yang sedang berjalan" },
+  { command: "approval", description: "Atur gerbang konfirmasi aksi berisiko (smart/strict/off)" },
+  { command: "tasks", description: "Lihat dan batalkan pengingat, jadwal, atau pemantau web" },
+  { command: "canceltask", description: "Batalkan pengingat atau jadwal berdasarkan ID" },
+  { command: "workspace", description: "Daftar file dan ukuran di workspace sesi ini" },
+  { command: "desktop", description: "Buka layar komputer virtual live (noVNC)" },
+  { command: "stopdesktop", description: "Tutup tautan publik Live Desktop" },
+  { command: "sandbox", description: "Cek status container Docker sandbox sesi ini" },
+  { command: "resetsandbox", description: "Buat ulang container sandbox dari kondisi bersih" },
+  { command: "summary", description: "Baca ringkasan memori percakapan topik aktif" },
+  { command: "skills", description: "Lihat katalog keahlian AI bawaan dan kustom" },
   { command: "learn", description: "Simpan solusi terakhir sebagai keahlian baru" },
-  { command: "clean", description: "Hapus semua file di workspace kamu" },
-  { command: "whatsapp", description: "📱 Hubungkan & kelola WhatsApp AI Agent (QR / Pairing)" },
-  { command: "pause", description: "Jeda respons bot di chat ini" },
-  { command: "resume", description: "Aktifkan kembali respons bot" }
+  { command: "clean", description: "Hapus semua file di workspace sesi ini" },
+  { command: "whatsapp", description: "Hubungkan dan kelola WhatsApp AI Agent (QR/Pairing)" },
+  { command: "pause", description: "Jeda respons bot di chat atau topik ini" },
+  { command: "resume", description: "Aktifkan kembali respons bot yang dijeda" }
 ];
 
 const OWNER_COMMANDS = [
   ...PUBLIC_COMMANDS,
-  { command: "config", description: "👑 Lihat pengaturan Default & Provider Cadangan" },
-  { command: "provider", description: "👑 Kelola provider cadangan (add/fallback/del/test)" },
-  { command: "setmodel", description: "👑 Ganti model utama Default" },
-  { command: "setfallback", description: "👑 Set fallback model Default (sebelum pindah provider)" },
-  { command: "setbaseurl", description: "👑 Ganti Base URL API" },
-  { command: "setapimode", description: "👑 Ganti mode protokol wire DSH (auto/chat/anthropic/codex)" },
-  { command: "setreasoning", description: "👑 Set level reasoning DSH (auto/none/low/medium/high/max)" },
-  { command: "setapikey", description: "👑 Ganti API key" },
-  { command: "resetconfig", description: "👑 Kembalikan pengaturan ke .env" },
-  { command: "approve", description: "👑 Setujui akses user" },
-  { command: "reject", description: "👑 Tolak/cabut akses user" },
-  { command: "cleanall", description: "👑 Bersihkan workspace lama semua user" },
-  { command: "backup", description: "👑 Backup database (kirim file .sql)" },
-  { command: "backupfull", description: "👑 Backup penuh: database + workspace (.tar.gz)" },
-  { command: "restore", description: "👑 Restore database dari file .sql" },
-  { command: "hooks", description: "👑 Daftar webhook masuk" },
-  { command: "addhook", description: "👑 Buat webhook baru: /addhook nama [notify|agent]" },
-  { command: "delhook", description: "👑 Hapus webhook: /delhook nama" },
-  { command: "webhookurl", description: "👑 Buka URL publik untuk webhook" }
+  { command: "config", description: "[Owner] Lihat pengaturan Default dan Provider Cadangan" },
+  { command: "provider", description: "[Owner] Kelola provider cadangan (add/fallback/del/test)" },
+  { command: "setmodel", description: "[Owner] Ganti model AI utama Default" },
+  { command: "setfallback", description: "[Owner] Atur fallback model Default sebelum pindah provider" },
+  { command: "setbaseurl", description: "[Owner] Ganti Base URL API Default" },
+  { command: "setapimode", description: "[Owner] Ganti mode protokol wire (auto/chat/anthropic/codex)" },
+  { command: "setreasoning", description: "[Owner] Atur tingkat penalaran (auto/none/low/medium/high/max)" },
+  { command: "setapikey", description: "[Owner] Ganti API key Default" },
+  { command: "resetconfig", description: "[Owner] Kembalikan seluruh pengaturan Default ke .env" },
+  { command: "approve", description: "[Owner] Setujui akses pengguna baru berdasarkan ID" },
+  { command: "reject", description: "[Owner] Tolak atau cabut akses pengguna berdasarkan ID" },
+  { command: "cleanall", description: "[Owner] Bersihkan file workspace lama (> 3 hari) semua user" },
+  { command: "backup", description: "[Owner] Backup database PostgreSQL (.sql)" },
+  { command: "backupfull", description: "[Owner] Backup penuh database dan workspace (.tar.gz)" },
+  { command: "restore", description: "[Owner] Restore database dari file .sql" },
+  { command: "hooks", description: "[Owner] Lihat daftar endpoint webhook masuk" },
+  { command: "addhook", description: "[Owner] Buat webhook baru: /addhook nama [notify|agent]" },
+  { command: "delhook", description: "[Owner] Hapus webhook berdasarkan nama" },
+  { command: "webhookurl", description: "[Owner] Buka tautan publik HTTPS untuk webhook aktif" }
 ];
+
+/** Susun tampilan Rich Message bersih untuk perintah /start (dan alias /help). */
+function buildStartMessage({ owner = false } = {}) {
+  const parts = [
+    "> **Self-Hosted Coding & Automation Agent** di Persistent Docker Sandbox terisolasi — siap membantu diskusi, eksekusi kode, manajemen server, riset web, dan otomasi harian.",
+    "### Perintah Utama\n\n" +
+      "| Perintah | Fungsi |\n" +
+      "| :--- | :--- |\n" +
+      "| /newtopic | Mulai topik baru dan kosongkan konteks obrolan |\n" +
+      "| /status | Pantau progres live AI (`/status ai` untuk ringkasan bahasa natural) |\n" +
+      "| /stop | Hentikan proses AI atau antrean pesan yang sedang berjalan |\n" +
+      "| /desktop | Buka layar komputer virtual live (`noVNC`, adaptif HP/laptop) |\n" +
+      "| /stopdesktop | Tutup tautan publik Live Desktop (sesi browser tetap hidup) |\n" +
+      "| /sandbox | Cek status container Docker sandbox dan folder terhubung |\n" +
+      "| /resetsandbox | Buat ulang container sandbox dari kondisi bersih |\n" +
+      "| /workspace | Lihat daftar file dan ukuran di folder kerja sesi ini |\n" +
+      "| /clean | Hapus seluruh file di workspace sesi ini |\n" +
+      "| /whatsapp | Hubungkan dan kelola WhatsApp AI Agent via QR/Pairing (alias /wa) |",
+    "<details><summary>**Perintah Tambahan** — keamanan, jadwal, keahlian, memori, & jeda</summary>\n\n" +
+      "| Perintah | Fungsi |\n" +
+      "| :--- | :--- |\n" +
+      "| /approval | Atur gerbang konfirmasi aksi berisiko (`smart`, `strict`, `off`) |\n" +
+      "| /tasks | Lihat daftar pengingat, tugas agent terjadwal, dan pemantau web |\n" +
+      "| /canceltask | Batalkan jadwal atau pemantau tertentu berdasarkan ID |\n" +
+      "| /skills | Lihat katalog keahlian AI bawaan dan hasil belajarmu |\n" +
+      "| /learn | Simpan alur kerja atau solusi terakhir sebagai keahlian baru |\n" +
+      "| /summary | Baca ringkasan memori percakapan topik aktif |\n" +
+      "| /pause | Jeda respons bot di chat atau topik ini |\n" +
+      "| /resume | Aktifkan kembali respons bot yang dijeda |\n\n" +
+      "</details>",
+    "<details><summary>**Kemampuan Utama** — coding, desktop, WhatsApp, media, & pemantau</summary>\n\n" +
+      "- **Docker Sandbox & Stateful LSP** — eksekusi kode terisolasi dengan `code_intel` (TypeScript & Python), AST, dan pencarian cepat `ripgrep`.\n" +
+      "- **Live Desktop & Web Preview** — browser Chromium persisten satu jaringan dengan terminal CLI (`noVNC` + Cloudflare Tunnel HTTPS).\n" +
+      "- **WhatsApp AI Agent** — hubungkan beberapa sesi WhatsApp sekaligus via QR atau Pairing Code.\n" +
+      "- **Data, Video, & Media** — analisis data/grafik otomatis, render video React (Remotion), transkripsi pesan suara, `yt-dlp`, dan `ffmpeg`.\n" +
+      "- **Jadwal & Pemantau Server** — pengingat berulang, tugas agent terjadwal, serta *self-healing watchdog*.\n\n" +
+      "</details>"
+  ];
+
+  if (owner) {
+    parts.push(
+      "<details><summary>**Menu Khusus Owner** — model, provider, webhook, akses, & backup</summary>\n\n" +
+        "| Perintah | Fungsi |\n" +
+        "| :--- | :--- |\n" +
+        "| /config | Lihat seluruh pengaturan Default, urutan Fallback, dan Provider Cadangan |\n" +
+        "| /provider | Kelola provider cadangan lintas-URL/API Key (`add`, `fallback`, `del`, `test`) |\n" +
+        "| /setmodel | Ganti model AI utama pada konfigurasi Default |\n" +
+        "| /setfallback | Atur daftar model cadangan Default (dipakai sebelum pindah provider) |\n" +
+        "| /setbaseurl | Ganti endpoint Base URL API Default |\n" +
+        "| /setapikey | Ganti API Key Default |\n" +
+        "| /setapimode | Ganti protokol wire (`auto`, `chat_completions`, `anthropic_messages`, `codex_responses`) |\n" +
+        "| /setreasoning | Atur tingkat penalaran (`auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`) |\n" +
+        "| /resetconfig | Kembalikan seluruh pengaturan Default ke nilai `.env` |\n" +
+        "| /hooks | Lihat daftar endpoint webhook masuk yang aktif |\n" +
+        "| /addhook | Buat webhook baru (`/addhook <nama> [notify/agent]`) |\n" +
+        "| /delhook | Hapus endpoint webhook berdasarkan nama |\n" +
+        "| /webhookurl | Buka tautan publik HTTPS untuk seluruh webhook aktif |\n" +
+        "| /approve | Setujui akses pengguna baru (`/approve <user_id>`) |\n" +
+        "| /reject | Tolak atau cabut akses pengguna (`/reject <user_id>`) |\n" +
+        "| /cleanall | Bersihkan seluruh file workspace lama (lebih dari 3 hari) semua pengguna |\n" +
+        "| /backup | Kirim cadangan database PostgreSQL (`.sql`) |\n" +
+        "| /backupfull | Kirim cadangan penuh database dan workspace (`.tar.gz`) |\n" +
+        "| /restore | Pulihkan database dari file `.sql` yang dibalas atau dikirim |\n\n" +
+        "</details>"
+    );
+  }
+
+  parts.push("<footer>Ketuk langsung perintah /... untuk menjalankan · /help membuka panduan ini kapan saja</footer>");
+  return parts.join("\n\n");
+}
 
 /** Pasang menu perintah: umum untuk semua chat, versi lengkap untuk chat pribadi owner. */
 async function registerBotCommands(bot) {
@@ -128,71 +211,103 @@ async function registerBotCommands(bot) {
   }
 }
 
-/** Isi pesan /tasks plus tombol batal per tugas. */
+/** Isi pesan /tasks (legacy Markdown + Rich Markdown) plus tombol batal per tugas. */
 function buildTasksMessage(sessionId) {
   const { reminders: rList, watchdogs: wList, agentTasks: aList } = listTasks(sessionId);
   if (rList.length === 0 && wList.length === 0 && aList.length === 0) {
-    return {
-      text:
-        "⏰ *Tidak ada pengingat, pemantau, atau tugas terjadwal aktif.*\n\n" +
-        "Kamu bisa meminta AI Agent membuat pengingat (misal: _ingatkan saya 15 menit lagi untuk meeting_), " +
-        "pemantau web (misal: _pantau https://example.com tiap 10 menit_), atau tugas otonom terjadwal " +
-        "(misal: _tiap pagi jam 7 cek harga emas dan laporkan perubahannya_).",
-      keyboard: []
-    };
+    const legacy =
+      "*Tidak ada pengingat, pemantau, atau tugas terjadwal aktif.*\n\n" +
+      "Kamu bisa meminta AI membuat pengingat (misal: _ingatkan saya 15 menit lagi untuk meeting_), " +
+      "pemantau web (misal: _pantau https://example.com tiap 10 menit_), atau tugas otonom terjadwal " +
+      "(misal: _tiap pagi jam 7 cek harga emas dan laporkan perubahannya_).";
+    const richText =
+      "### Daftar Tugas & Pengingat\n\n" +
+      "> Belum ada pengingat, tugas terjadwal, atau pemantau web yang aktif pada sesi ini.\n\n" +
+      "**Contoh permintaan langsung ke AI:**\n" +
+      "- _Ingatkan saya 15 menit lagi untuk meeting_\n" +
+      "- _Pantau https://example.com tiap 10 menit_\n" +
+      "- _Tiap pagi jam 7 cek harga emas dan laporkan perubahannya_\n\n" +
+      "<footer>Gunakan /canceltask &lt;id&gt; untuk membatalkan tugas berdasarkan ID</footer>";
+    return { text: legacy, richText, keyboard: [] };
   }
 
   const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "…" : s);
   const noMd = (s) => String(s).replace(/[*_`\[\]]/g, "");
-  let text = "📋 *Daftar Tugas & Pengingat Aktif:*\n\n";
+  let text = "*Daftar Tugas & Pengingat Aktif*\n\n";
+  const richParts = ["### Daftar Tugas & Pengingat Aktif"];
   const keyboard = [];
 
   if (rList.length > 0) {
-    text += "*⏰ Pengingat:*\n";
+    text += "*Pengingat:*\n";
+    const rows = [];
     rList.forEach((r, i) => {
-      const repeat = r.repeat && r.repeat !== "none" ? ` · 🔁 ${REPEAT_LABEL[r.repeat]}` : "";
-      text += `${i + 1}. "${noMd(clip(r.message, 80))}"\n    ${formatInZone(r.targetTime, r.timezone)}${repeat}\n`;
+      const repeat = r.repeat && r.repeat !== "none" ? ` · ${REPEAT_LABEL[r.repeat]}` : "";
+      const when = `${formatInZone(r.targetTime, r.timezone)}${repeat}`;
+      text += `${i + 1}. "${noMd(clip(r.message, 80))}"\n    ${when}\n`;
+      rows.push(`| ${i + 1} | ${escRichCell(r.message, 80)} | ${escRichCell(when, 60)} |`);
       keyboard.push([
-        { text: `❌ Batalkan pengingat ${i + 1}: ${clip(r.message, 24)}`, callback_data: `task_cancel:${r.id}` }
+        { text: `Batalkan pengingat #${i + 1}: ${clip(r.message, 24)}`, callback_data: `task_cancel:${r.id}` }
       ]);
     });
     text += "\n";
+    richParts.push(
+      `**Pengingat (${rList.length})**\n\n` +
+        `| # | Pesan | Jadwal |\n| :--- | :--- | :--- |\n` +
+        rows.join("\n")
+    );
   }
 
   if (aList.length > 0) {
-    text += "*🤖 Tugas Agent Terjadwal (dikerjakan otomatis):*\n";
+    text += "*Tugas Agent Terjadwal:*\n";
+    const rows = [];
     aList.forEach((t, i) => {
-      const repeat = t.repeat && t.repeat !== "none" ? ` · 🔁 ${REPEAT_LABEL[t.repeat]}` : "";
-      text += `${i + 1}. "${noMd(clip(t.task, 80))}"\n    eksekusi: ${formatInZone(t.targetTime, t.timezone)}${repeat}\n`;
+      const repeat = t.repeat && t.repeat !== "none" ? ` · ${REPEAT_LABEL[t.repeat]}` : "";
+      const when = `${formatInZone(t.targetTime, t.timezone)}${repeat}`;
+      text += `${i + 1}. "${noMd(clip(t.task, 80))}"\n    eksekusi: ${when}\n`;
+      rows.push(`| ${i + 1} | ${escRichCell(t.task, 80)} | ${escRichCell(when, 60)} |`);
       keyboard.push([
-        { text: `❌ Batalkan tugas ${i + 1}: ${clip(t.task, 24)}`, callback_data: `task_cancel:${t.id}` }
+        { text: `Batalkan tugas #${i + 1}: ${clip(t.task, 24)}`, callback_data: `task_cancel:${t.id}` }
       ]);
     });
     text += "\n";
+    richParts.push(
+      `**Tugas Agent Terjadwal (${aList.length})**\n\n` +
+        `| # | Instruksi | Eksekusi |\n| :--- | :--- | :--- |\n` +
+        rows.join("\n")
+    );
   }
 
   if (wList.length > 0) {
-    text += "*🚨 Pemantau Web (Watchdog):*\n";
+    text += "*Pemantau Web (Watchdog):*\n";
+    const rows = [];
     wList.forEach((w, i) => {
-      const status = w.isCurrentlyDown ? "🔴 down" : w.lastChecked ? "🟢 normal" : "⏳ belum dicek";
+      const status = w.isCurrentlyDown ? "Down" : w.lastChecked ? "Normal" : "Belum dicek";
       const lastCheck = w.lastChecked ? formatInZone(w.lastChecked) : "belum";
-      const healBadge = w.autoHealTask ? " · 🔧 Self-Healing" : "";
-      text += `${i + 1}. ${noMd(w.url)}\n    tiap ${w.intervalMinutes} menit · ${status}${healBadge} · terakhir ${lastCheck}\n`;
+      const healBadge = w.autoHealTask ? " · Self-Healing" : "";
+      const meta = `Tiap ${w.intervalMinutes} menit · ${status}${healBadge} · terakhir ${lastCheck}`;
+      text += `${i + 1}. ${noMd(w.url)}\n    ${meta}\n`;
+      rows.push(`| ${i + 1} | \`${escRichCell(w.url, 70)}\` | ${escRichCell(meta, 75)} |`);
       keyboard.push([
         {
-          text: `❌ Hentikan pemantau ${i + 1}: ${clip(w.url.replace(/^https?:\/\//, ""), 24)}`,
+          text: `Hentikan pemantau #${i + 1}: ${clip(w.url.replace(/^https?:\/\//, ""), 24)}`,
           callback_data: `task_cancel:${w.id}`
         }
       ]);
     });
+    richParts.push(
+      `**Pemantau Web (${wList.length})**\n\n` +
+        `| # | Target URL | Interval & Status |\n| :--- | :--- | :--- |\n` +
+        rows.join("\n")
+    );
   }
 
-  text += `\n_💡 Ketuk tombol di bawah untuk membatalkan, atau ketik /canceltask <id>._`;
-  return { text, keyboard };
+  text += `\n_Ketuk tombol di bawah untuk membatalkan, atau ketik /canceltask <id>._`;
+  richParts.push("<footer>Ketuk tombol di bawah untuk membatalkan · atau ketik /canceltask &lt;id&gt;</footer>");
+  return { text, richText: richParts.join("\n\n"), keyboard };
 }
 
 function registerCommands(bot) {
-  bot.onText(/^\/start(?:@\w+)?$/, async (msg) => {
+  bot.onText(/^\/(?:start|help)(?:@\w+)?$/, async (msg) => {
     if (msg.from && msg.from.is_bot) return; // Cegah bot merespons bot
 
     const access = await checkUserAccess(msg);
@@ -200,13 +315,7 @@ function registerCommands(bot) {
       return handleAccessDenied(msg, access.status);
     }
 
-    let text =
-      "Halo! Saya *Nroz AI Agent* 🤖\n\nSiap membantumu berdiskusi, mengeksekusi kode, memeriksa server VPS, browsing internet, mengelola proyek coding di *Persistent Docker Sandbox* terisolasi, serta berbagai fitur canggih:\n• 🎙️ *Voice Note Transcriber* (bicara langsung via pesan suara)\n• 📊 *Data Analyst & Code Intelligence* (`code_intel` Stateful LSP TS/Python, AST, `ripgrep`, & grafik otomatis)\n• 📱 *WhatsApp AI Agent* (hubung multi-sesi WhatsApp via QR / Pairing Code)\n• 🎥 *Remotion React Video Creator* (bikin video MP4 animasi dari React)\n• 🌐 *Instant Web Preview & Live Desktop* (link publik HTTPS & `noVNC` via Cloudflare Tunnel)\n• ⏰ *Pengingat & Self-Healing Watchdog* (Reminder, Cron Agent, & Pemantau Server)\n• 🎬 *Media Downloader & Converter* (yt-dlp & ffmpeg)\n\n*Perintah Tersedia:*\n• /newtopic : Mulai obrolan / topik baru\n• /status : Cek status & progres live AI (`/status ai` untuk kabar singkat dari AI)\n• /stop : Hentikan pekerjaan AI yang sedang berjalan\n• /approval : Cek / atur mode gerbang keamanan tool (`smart`/`strict`/`off`)\n• /workspace : Cek daftar file di folder server kamu\n• /desktop & /stopdesktop : Buka / tutup layar komputer virtual live (`noVNC`)\n• /sandbox & /resetsandbox : Cek status atau reset container sandbox Docker\n• /tasks & /canceltask : Cek atau batalkan jadwal pengingat & pemantau web\n• /skills & /learn : Lihat katalog skill AI atau simpan skill baru\n• /summary : Lihat ringkasan memori percakapan\n• /clean : Hapus & bersihkan file di workspace kamu\n• /whatsapp (alias /wa) : Hubungkan & kelola WhatsApp AI Agent (QR / Pairing Code)\n• /pause & /resume : Jeda / aktifkan respon bot";
-    if (isOwner(msg)) {
-      text +=
-        "\n\n👑 *Menu Khusus Owner:*\n• /config : Cek pengaturan Default & Provider Cadangan (Model, Fallback, Base URL, API Mode, Reasoning, API Key)\n• /provider : Kelola provider cadangan lintas-URL/API Key (`add`, `fallback`, `del`, `test`)\n• /setmodel, /setfallback, /setbaseurl, /setapimode, /setreasoning, /setapikey, /resetconfig\n• /hooks, /addhook, /delhook, /webhookurl : Kelola endpoint webhook masuk\n• /cleanall : Bersihkan semua workspace > 3 hari\n• /approve <id> & /reject <id> : Izinkan / cabut akses user\n• /backup, /backupfull, & /restore : Backup & restore database/workspace";
-    }
-    await replyText(msg, text);
+    await replyRich(msg, buildStartMessage({ owner: isOwner(msg) }));
   });
 
   // --- PERINTAH CEK ISI WORKSPACE PENGGUNA ---
@@ -222,41 +331,63 @@ function registerCommands(bot) {
     const dir = getChatWorkspace(sessionId);
 
     try {
-      const items = fs.readdirSync(dir);
+      const items = fs.readdirSync(dir).sort();
       if (items.length === 0) {
-        return replyText(
+        return replyRich(
           msg,
-          "📁 *Workspace kamu masih kosong.*\n\nKirimkan file dokumen, ZIP, script, atau gambar untuk mulai bekerja dengan AI Agent!"
+          `### Isi Workspace\n\n` +
+            `> Workspace kamu masih kosong.\n\n` +
+            `Kirimkan file dokumen, arsip ZIP, script, atau gambar untuk mulai bekerja dengan AI.\n\n` +
+            `<footer>Lokasi: ${escRichInline(dir)}</footer>`
         );
       }
 
-      let fileList = [];
+      const rows = [];
       let totalBytes = 0;
+      const MAX_ROWS = 40;
 
-      for (const item of items) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
         const itemPath = path.join(dir, item);
+        let typeLabel = "File";
+        let sizeStr = "-";
         try {
           const stats = fs.statSync(itemPath);
-          totalBytes += stats.size;
-          const icon = stats.isDirectory() ? "📁" : "📄";
-          const sizeStr = stats.isDirectory() ? "" : ` (${(stats.size / 1024).toFixed(1)} KB)`;
-          fileList.push(`• ${icon} \`${item}\`${sizeStr}`);
+          if (stats.isDirectory()) {
+            typeLabel = "Folder";
+          } else {
+            totalBytes += stats.size;
+            sizeStr = stats.size >= 1024 * 1024
+              ? `${(stats.size / (1024 * 1024)).toFixed(2)} MB`
+              : `${(stats.size / 1024).toFixed(1)} KB`;
+          }
         } catch (_) {
-          fileList.push(`• ❓ \`${item}\``);
+          typeLabel = "?";
+        }
+        if (i < MAX_ROWS) {
+          rows.push(`| ${typeLabel} | \`${escRichCell(item, 60)}\` | ${sizeStr} |`);
         }
       }
 
-      const totalKb = (totalBytes / 1024).toFixed(1);
-      await replyText(
+      const totalStr =
+        totalBytes >= 1024 * 1024
+          ? `${(totalBytes / (1024 * 1024)).toFixed(2)} MB`
+          : `${(totalBytes / 1024).toFixed(1)} KB`;
+      const overflowNote =
+        items.length > MAX_ROWS ? `\n\n_… dan ${items.length - MAX_ROWS} item lainnya._` : "";
+
+      await replyRich(
         msg,
-        `📁 *Isi Workspace Server Kamu:*\n\n` +
-          `Lokasi: \`${dir}\`\n` +
-          `Total item: ${items.length} (${totalKb} KB)\n\n` +
-          fileList.join("\n") +
-          `\n\n_💡 Ketik /clean kapan saja untuk membersihkan file ini._`
+        `### Isi Workspace\n\n` +
+          `> **${items.length} item** · Total ukuran file **${totalStr}** · \`${escRichInline(dir)}\`\n\n` +
+          `| Tipe | Nama | Ukuran |\n` +
+          `| :--- | :--- | :--- |\n` +
+          rows.join("\n") +
+          overflowNote +
+          `\n\n<footer>Gunakan /clean kapan saja untuk menghapus seluruh file di workspace sesi ini</footer>`
       );
     } catch (err) {
-      await replyText(msg, `❌ Gagal membaca workspace: ${err.message}`);
+      await replyText(msg, `Gagal membaca workspace: ${err.message}`);
     }
   });
 
@@ -326,22 +457,27 @@ function registerCommands(bot) {
     const sessionId = getSessionId(msg);
     const info = getSandboxInfo(sessionId);
     if (info.exists) {
-      await replyText(
+      await replyRich(
         msg,
-        `🐳 *Status Unified Sandbox Docker Kamu (v3 Golden Image + Browser noVNC):*\n\n` +
-          `• Container: \`${info.containerName}\`\n` +
-          `• Info: \`${info.info}\`\n` +
-          `• Workspace & Downloads: \`/workspace\` & \`/workspace/Downloads\`\n` +
-          `• Browser GUI & CLI: **100% Menyatu** (\`DISPLAY=:99\`, \`CDP 127.0.0.1:9222\`, \`browser-cli\`, \`xdg-open\`)\n` +
-          `• Shared Cache & Paket: \`/opt/shared\` (terhubung lintas sesi)\n` +
-          `• Starter Templates: \`/opt/templates\` (\`fastapi-starter\`, \`node-ts-api\`, \`web-tailwind-starter\`, \`python-data-report\`)\n\n` +
-          `_💡 Ketik /desktop untuk membuka layar live noVNC atau /resetsandbox jika sistem error._`
+        `### Status Sandbox Docker\n\n` +
+          `> Unified Sandbox v3 (Golden Image + Browser noVNC satu container dengan CLI).\n\n` +
+          `| Komponen | Detail |\n` +
+          `| :--- | :--- |\n` +
+          `| Container | \`${escRichCell(info.containerName, 80)}\` |\n` +
+          `| Status | \`${escRichCell(info.info, 120)}\` |\n` +
+          `| Workspace | \`/workspace\` & \`/workspace/Downloads\` |\n` +
+          `| Browser & CLI | Menyatu (\`DISPLAY=:99\`, \`CDP 127.0.0.1:9222\`, \`browser-cli\`, \`xdg-open\`) |\n` +
+          `| Shared Cache | \`/opt/shared\` (paket & cache lintas sesi) |\n` +
+          `| Starter Templates | \`/opt/templates\` (\`fastapi-starter\`, \`node-ts-api\`, \`web-tailwind-starter\`, \`python-data-report\`) |\n\n` +
+          `<footer>Gunakan /desktop untuk membuka Live Desktop atau /resetsandbox untuk membuat ulang container</footer>`
       );
     } else {
-      await replyText(
+      await replyRich(
         msg,
-        `🐳 *Unified Sandbox Docker (v3 Golden Image + Browser noVNC):* Belum dinyalakan.\n` +
-          `Container lengkap (Python 3.12, Node 22, FFmpeg, Pandas, FastAPI, Pandoc, Blender, + \`/opt/shared\`) akan otomatis menyala dalam <1 detik begitu dibutuhkan.`
+        `### Status Sandbox Docker\n\n` +
+          `> **Belum menyala** — container akan otomatis dibuat dalam kurang dari 1 detik begitu dibutuhkan.\n\n` +
+          `Lingkungan siap pakai meliputi Python 3.12, Node.js 22, Stateful LSP (TypeScript & Python), FFmpeg, browser Chromium GUI, dan cache bersama \`/opt/shared\`.\n\n` +
+          `<footer>Gunakan /desktop untuk langsung menyalakan sandbox beserta browser live</footer>`
       );
     }
   });
@@ -378,8 +514,8 @@ function registerCommands(bot) {
       return handleAccessDenied(msg, access.status);
     }
 
-    const { text, keyboard } = buildTasksMessage(getSessionId(msg));
-    await replyText(msg, text, keyboard.length ? { reply_markup: { inline_keyboard: keyboard } } : {});
+    const { richText, keyboard } = buildTasksMessage(getSessionId(msg));
+    await replyRich(msg, richText, keyboard.length ? { reply_markup: { inline_keyboard: keyboard } } : {});
   });
 
   // --- PERINTAH BATALKAN PENGINGAT / WATCHDOG ---
@@ -421,7 +557,7 @@ function registerCommands(bot) {
 
     if (mode === "ai" || mode === "narrate" || mode === "summary") {
       if (!snap.active && snap.activeJobs.length === 0) {
-        return replyText(msg, formatInstantStatusReport(snap));
+        return replyRich(msg, formatInstantStatusReport(snap));
       }
       const aiRes = await generateReadOnlyProgressSummary(snap);
       if (aiRes.ok) {
@@ -429,15 +565,15 @@ function registerCommands(bot) {
           turnState.lastNarratorSummary = aiRes.summary;
           turnState.lastNarratorAt = Date.now();
         }
-        return replyText(msg, formatInstantStatusReport(snap, { aiSummary: aiRes.summary, aiModel: aiRes.usedModel }));
+        return replyRich(msg, formatInstantStatusReport(snap, { aiSummary: aiRes.summary, aiModel: aiRes.usedModel }));
       }
-      return replyText(
+      return replyRich(
         msg,
-        `${formatInstantStatusReport(snap)}\n\n⚠️ _Ringkasan AI sementara gagal (${aiRes.error}); status lokal tetap akurat._`
+        `${formatInstantStatusReport(snap)}\n\n> _Ringkasan AI sementara gagal (${escRichInline(aiRes.error)}); status lokal di atas tetap akurat._`
       );
     }
 
-    return replyText(msg, formatInstantStatusReport(snap));
+    return replyRich(msg, formatInstantStatusReport(snap));
   });
 
   // --- PERINTAH REM DARURAT: STOP / CANCEL PROSES MARATON AI ---
@@ -482,14 +618,17 @@ function registerCommands(bot) {
 
     if (!arg) {
       const current = getApprovalMode(sessionId);
-      await replyText(
+      await replyRich(
         msg,
-        `🛡️ *Mode PreToolUse Approval Sesi Ini:* \`${current}\`\n\n` +
-          `Gunakan \`/approval <mode>\` untuk mengubah:\n` +
-          `• \`smart\` *(default)* — coding normal bebas; hanya konfirmasi \`git push --force\`, \`rm -rf\` root workspace, \`npm/cargo publish\`, & deploy prod.\n` +
-          `• \`strict\` — konfirmasi tambahan untuk semua \`git push\`, SSH eksternal, & HTTP mutasi.\n` +
-          `• \`off\` — full-auto tanpa konfirmasi (tetap memblokir fork bomb & SSRF metadata).\n` +
-          `• \`reset\` — kembali ke nilai bawaan \`.env\` & hapus whitelist sesi.`
+        `### Gerbang Keamanan PreToolUse\n\n` +
+          `> Mode aktif sesi ini: **\`${escRichInline(current)}\`**\n\n` +
+          `| Mode | Perilaku |\n` +
+          `| :--- | :--- |\n` +
+          `| \`smart\` | **(Default)** Coding normal berjalan bebas; hanya meminta konfirmasi untuk \`git push --force\`, \`rm -rf\` root workspace, \`npm/cargo publish\`, dan deploy produksi |\n` +
+          `| \`strict\` | Konfirmasi tambahan untuk semua \`git push\`, koneksi SSH eksternal, dan permintaan HTTP mutasi |\n` +
+          `| \`off\` | Otomatis penuh tanpa konfirmasi (tetap memblokir fork bomb dan SSRF metadata; khusus Owner) |\n` +
+          `| \`reset\` | Kembalikan ke nilai bawaan \`.env\` dan hapus daftar izin sementara sesi ini |\n\n` +
+          `<footer>Ubah mode dengan /approval &lt;mode&gt;</footer>`
       );
       return;
     }
@@ -554,9 +693,19 @@ function registerCommands(bot) {
     const sessionId = getSessionId(msg);
     const state = await getChatState(sessionId);
     if (!state.summary || state.summary.trim().length === 0) {
-      return replyText(msg, "ℹ️ Belum ada ringkasan memori untuk topik ini (obrolan masih sedikit atau baru dimulai).");
+      return replyRich(
+        msg,
+        `### Ringkasan Memori Topik\n\n` +
+          `> Belum ada ringkasan memori untuk topik ini (percakapan masih singkat atau baru dimulai).\n\n` +
+          `<footer>Ringkasan dibuat otomatis saat konteks obrolan mulai panjang</footer>`
+      );
     }
-    await replyText(msg, `📝 *Ringkasan Memori Topik Saat Ini:*\n\n${state.summary}`);
+    await replyRich(
+      msg,
+      `### Ringkasan Memori Topik\n\n` +
+        `${sanitizeRichMarkdown(state.summary)}\n\n` +
+        `<footer>Gunakan /newtopic untuk memulai topik dan konteks memori baru</footer>`
+    );
   });
 
   // --- PERINTAH KATALOG SKILL AKTIF (GLOBAL & WORKSPACE) ---
@@ -573,23 +722,30 @@ function registerCommands(bot) {
     const globals = allSkills.filter((s) => s.scope !== "workspace");
     const userLearned = allSkills.filter((s) => s.scope === "workspace");
 
-    let reply = `📚 *Katalog Keahlian AI (@NrozBot)*\n\n`;
-    reply += `🌐 *Keahlian Bawaan Sistem (${globals.length}):*\n`;
-    for (const s of globals) {
-      reply += `• \`${s.name}\`: ${s.description}\n`;
-    }
+    const globalRows = globals.map((s) => `| \`${escRichCell(s.name, 40)}\` | ${escRichCell(s.description, 110)} |`);
+    const parts = [
+      `### Katalog Keahlian AI`,
+      `**Keahlian Bawaan Sistem (${globals.length})**\n\n` +
+        `| Nama | Deskripsi |\n| :--- | :--- |\n` +
+        globalRows.join("\n")
+    ];
 
-    reply += `\n👤 *Keahlian Khusus Kamu (${userLearned.length}):*\n`;
     if (userLearned.length === 0) {
-      reply += `_(Belum ada keahlian khusus yang dipelajari. Gunakan /learn [topik] untuk merekam keahlian baru.)_\n`;
+      parts.push(
+        `**Keahlian Khusus Sesi Ini (0)**\n\n` +
+          `> Belum ada keahlian khusus yang disimpan. Jalankan \`/learn [topik]\` setelah menyelesaikan tugas untuk menyimpannya sebagai resep permanen.`
+      );
     } else {
-      for (const s of userLearned) {
-        reply += `• \`${s.name}\`: ${s.description}\n`;
-      }
+      const userRows = userLearned.map((s) => `| \`${escRichCell(s.name, 40)}\` | ${escRichCell(s.description, 110)} |`);
+      parts.push(
+        `**Keahlian Khusus Sesi Ini (${userLearned.length})**\n\n` +
+          `| Nama | Deskripsi |\n| :--- | :--- |\n` +
+          userRows.join("\n")
+      );
     }
 
-    reply += `\n💡 Tips: AI membaca panduan skill secara otomatis menggunakan tool \`read_skill\`.`;
-    await replyText(msg, reply);
+    parts.push("<footer>AI membaca panduan keahlian secara otomatis lewat tool read_skill</footer>");
+    await replyRich(msg, parts.join("\n\n"));
   });
 
   // --- PERINTAH /learn (REKAM KEAHLIAN / RESEP BARU DARI PENGALAMAN) ---
@@ -694,52 +850,59 @@ function registerCommands(bot) {
         : `\`${currentConfig.apiMode}\``;
     const fbDisplay =
       currentConfig.fallbackModels && currentConfig.fallbackModels.length > 0
-        ? currentConfig.fallbackModels.map((m, idx) => `${idx + 1}. \`${m}\``).join(" → ")
-        : "`(belum diatur)`";
+        ? currentConfig.fallbackModels.map((m, idx) => `${idx + 1}. \`${escRichCell(m, 60)}\``).join(" → ")
+        : "_(belum diatur)_";
     const provs = listProviders();
-    const provDisplay =
+    const provSection =
       provs.length > 0
-        ? provs
+        ? `**Provider Cadangan (${provs.length})**\n\n` +
+          `| # | Provider | Status | Model Fallback |\n` +
+          `| :--- | :--- | :--- | :--- |\n` +
+          provs
             .map((p) => {
-              const mods = p.models.length ? p.models.map((m) => `\`${m}\``).join(", ") : "_(belum ada model)_";
-              const st = p.healthy ? "" : ` _(cooldown ${p.cooldownSec}s)_`;
-              return `  ${p.order}. *${p.name}*${st}: ${mods}`;
+              const st = p.healthy ? "Sehat" : `Cooldown ${p.cooldownSec}s`;
+              const mods = p.models.length
+                ? p.models.map((m) => `\`${escRichCell(m, 50)}\``).join(", ")
+                : "_(belum diatur)_";
+              return `| ${p.order} | **${escRichCell(p.name, 30)}** | ${st} | ${mods} |`;
             })
             .join("\n")
-        : "  _(0 provider cadangan)_";
-    const text = `⚙️ *Pengaturan Nroz AI Bot (DeepSeek Harness Wire v${DSH_VERSION})*
+        : `**Provider Cadangan (0)**\n\n> Belum ada provider cadangan. Tambahkan lewat \`/provider add\`.`;
 
-*1. Default (Utama):*
-• *Client Identity:* \`${dshUserAgent()}\` _(tanpa SDK fingerprint)_
-• *Model Utama:* \`${currentConfig.model || "(belum diatur)"}\`
-• *Fallback Default:* ${fbDisplay}
-• *Base URL:* \`${currentConfig.baseUrl || "(belum diatur)"}\`
-• *API Key:* \`${maskKey(currentConfig.apiKey)}\`
-• *API Wire Mode:* ${modeLabel}
-• *Reasoning Effort:* \`${currentConfig.reasoningEffort || "auto"}\`
+    const richText = [
+      `### Konfigurasi Sistem`,
+      `> **DeepSeek Harness Wire v${DSH_VERSION}** · Identity: \`${escRichInline(dshUserAgent())}\` _(tanpa SDK fingerprint)_`,
+      `**Konfigurasi Default (Utama)**\n\n` +
+        `| Parameter | Nilai |\n` +
+        `| :--- | :--- |\n` +
+        `| Model Utama | \`${escRichCell(currentConfig.model || "(belum diatur)", 90)}\` |\n` +
+        `| Fallback Default | ${fbDisplay} |\n` +
+        `| Base URL | \`${escRichCell(currentConfig.baseUrl || "(belum diatur)", 90)}\` |\n` +
+        `| API Key | \`${escRichCell(maskKey(currentConfig.apiKey), 60)}\` |\n` +
+        `| Wire Mode | ${modeLabel} |\n` +
+        `| Reasoning Effort | \`${escRichCell(currentConfig.reasoningEffort || "auto", 30)}\` |\n` +
+        `| PreToolUse Approval | \`${escRichCell(getApprovalMode(getSessionId(msg)), 20)}\` |\n` +
+        `| Owner ID | \`${escRichCell(OWNER_ID || "-", 30)}\` |`,
+      provSection,
+      `> **Urutan saat error:** Model Utama → Fallback Default → Provider #1 → Provider #2 → …`,
+      `<details><summary>**Perintah Pengaturan** — ubah Default, Provider, & Akses</summary>\n\n` +
+        `| Perintah | Kegunaan |\n` +
+        `| :--- | :--- |\n` +
+        `| \`/setmodel <model>\` | Ganti model utama Default |\n` +
+        `| \`/setfallback <m1> [m2]\` | Set daftar fallback model Default |\n` +
+        `| \`/setbaseurl <url>\` | Ganti Base URL Default |\n` +
+        `| \`/setapikey <key>\` | Ganti API Key Default |\n` +
+        `| \`/setapimode <mode>\` | \`auto\`, \`chat_completions\`, \`anthropic_messages\`, \`codex_responses\` |\n` +
+        `| \`/setreasoning <level>\` | \`auto\`, \`none\`, \`low\`, \`medium\`, \`high\`, \`xhigh\`, \`max\` |\n` +
+        `| /provider | Lihat & kelola seluruh provider cadangan |\n` +
+        `| \`/approval <mode>\` | \`smart\`, \`strict\`, \`off\`, atau \`reset\` |\n` +
+        `| \`/approve <id>\` · \`/reject <id>\` | Setujui atau cabut akses pengguna |\n` +
+        `| /resetconfig | Kembalikan pengaturan Default ke \`.env\` |\n\n` +
+        `</details>`,
+      `<footer>Pengaturan tersimpan otomatis di PostgreSQL · ketik /provider untuk detail tiap provider</footer>`
+    ].join("\n\n");
 
-*2. Provider Cadangan (${provs.length}):*
-${provDisplay}
-_(Urutan error: Model Utama → Fallback Default → Provider #1 → Provider #2 → ...)_
-
-• *PreToolUse Approval:* \`${getApprovalMode(getSessionId(msg))}\`
-• *Owner ID:* \`${OWNER_ID}\`
-
-*Perintah Default:*
-• \`/setmodel <model>\` | \`/setfallback <model1> [model2] ...\`
-• \`/setbaseurl <url>\` | \`/setapikey <key>\`
-• \`/setapimode <auto|chat_completions|anthropic_messages|codex_responses>\`
-• \`/setreasoning <auto|none|low|medium|high|xhigh|max>\`
-
-*Perintah Provider Cadangan:*
-• \`/provider\` — lihat daftar provider cadangan
-• \`/provider add <nama> <baseUrl> <apiKey> [apiMode] [reasoning]\`
-• \`/provider fallback <nama> <model1> [model2] ...\`
-• \`/provider del <nama>\` | \`/provider test <nama> [model]\`
-
-• \`/approval <smart|strict|off|reset>\` | \`/approve <id>\` | \`/reject <id>\` | \`/resetconfig\``;
-
-    await replyText(msg, text);
+    await replyRich(msg, richText);
   });
 
   // --- PERINTAH OWNER: KELOLA PROVIDER CADANGAN (TERPISAH DARI DEFAULT) ---
@@ -773,39 +936,57 @@ _(Urutan error: Model Utama → Fallback Default → Provider #1 → Provider #2
 
     if (sub === "list" || sub === "ls" || !raw) {
       const provs = listProviders();
-      const body =
-        provs.length === 0
-          ? "_Belum ada provider cadangan (0 provider). Saat error, bot hanya memakai Fallback Default (`/setfallback`)._"
-          : provs
-              .map((p) => {
-                const health = p.healthy ? "🟢 sehat" : `🟠 cooldown ${p.cooldownSec}s`;
-                const modeTxt = p.apiMode === "auto" ? `auto → ${p.resolvedApiMode}` : p.apiMode;
-                const modelList =
-                  p.models.length > 0
-                    ? p.models.map((m, i) => `${i + 1}. \`${m}\``).join(" → ")
-                    : "⚠️ _(belum diatur — pakai `/provider fallback " + p.name + " <model>`)_";
-                return (
-                  `*#${p.order} ${p.name}* — ${health}\n` +
-                  `   • URL: \`${p.baseUrl || "(kosong)"}\`\n` +
-                  `   • Key: \`${p.apiKeyMasked}\`\n` +
-                  `   • Mode: \`${modeTxt}\` | Reasoning: \`${p.reasoningEffort}\`\n` +
-                  `   • Fallback Models: ${modelList}`
-                );
-              })
-              .join("\n\n");
-      return replyText(
-        msg,
-        `🌐 *Provider Cadangan (${provs.length}):*\n` +
-          `_(Dipakai berurutan setelah Model Utama & Fallback Default habis)_\n\n` +
-          `${body}\n\n` +
-          `*Perintah:*\n` +
-          `• \`/provider add <nama> <baseUrl> <apiKey> [apiMode] [reasoning]\`\n` +
-          `• \`/provider fallback <nama> <model1> [model2] ...\` _(atau \`off\`)_\n` +
-          `• \`/provider key <nama> <apiKey>\` | \`/provider url <nama> <baseUrl>\`\n` +
-          `• \`/provider mode <nama> <auto|chat|anthropic|codex>\`\n` +
-          `• \`/provider reasoning <nama> <auto|none|low|medium|high|xhigh|max>\`\n` +
-          `• \`/provider del <nama>\` | \`/provider test <nama> [model]\``
+      const parts = [
+        `### Provider Cadangan (${provs.length})`,
+        `> Dipakai berurutan setelah Model Utama dan Fallback Default (\`/setfallback\`) habis.`
+      ];
+
+      if (provs.length === 0) {
+        parts.push(`_Belum ada provider cadangan terdaftar (0 provider)._`);
+      } else {
+        const mainRows = provs.map((p) => {
+          const health = p.healthy ? "Sehat" : `Cooldown ${p.cooldownSec}s`;
+          const modeTxt = p.apiMode === "auto" ? `auto → ${p.resolvedApiMode}` : p.apiMode;
+          const modelList =
+            p.models.length > 0
+              ? p.models.map((m, i) => `${i + 1}. \`${escRichCell(m, 50)}\``).join(" → ")
+              : `_Belum diatur (\`/provider fallback ${escRichCell(p.name, 25)} <model>\`)_`;
+          return `| ${p.order} | **${escRichCell(p.name, 30)}** | ${health} | \`${escRichCell(modeTxt, 35)}\` · \`${escRichCell(p.reasoningEffort, 15)}\` | ${modelList} |`;
+        });
+        parts.push(
+          `| # | Nama | Status | Wire & Reasoning | Model Fallback |\n` +
+            `| :--- | :--- | :--- | :--- | :--- |\n` +
+            mainRows.join("\n")
+        );
+
+        const endpointRows = provs.map(
+          (p) =>
+            `| **${escRichCell(p.name, 30)}** | \`${escRichCell(p.baseUrl || "(kosong)", 80)}\` | \`${escRichCell(p.apiKeyMasked, 40)}\` |`
+        );
+        parts.push(
+          `<details><summary>**Detail Endpoint & API Key**</summary>\n\n` +
+            `| Provider | Base URL | API Key |\n| :--- | :--- | :--- |\n` +
+            endpointRows.join("\n") +
+            `\n\n</details>`
+        );
+      }
+
+      parts.push(
+        `<details><summary>**Perintah Pengelolaan Provider**</summary>\n\n` +
+          `| Sintaks | Fungsi |\n` +
+          `| :--- | :--- |\n` +
+          `| \`/provider add <nama> <baseUrl> <apiKey> [mode] [reasoning]\` | Tambah atau perbarui provider cadangan |\n` +
+          `| \`/provider fallback <nama> <m1> [m2] ...\` | Set urutan model fallback provider (atau \`off\`) |\n` +
+          `| \`/provider key <nama> <apiKey>\` | Ganti API Key provider |\n` +
+          `| \`/provider url <nama> <baseUrl>\` | Ganti Base URL provider |\n` +
+          `| \`/provider mode <nama> <mode>\` | Ubah wire protokol (\`auto\`, \`chat\`, \`anthropic\`, \`codex\`) |\n` +
+          `| \`/provider reasoning <nama> <level>\` | Ubah level penalaran (\`auto\`, \`none\`, \`low\`, \`medium\`, \`high\`, \`xhigh\`, \`max\`) |\n` +
+          `| \`/provider test <nama> [model]\` | Uji koneksi dan respons model provider |\n` +
+          `| \`/provider del <nama>\` | Hapus provider dari daftar cadangan |\n\n` +
+          `</details>`
       );
+      parts.push(`<footer>Pengaturan Default (/setapikey & /setbaseurl) tetap terpisah dari daftar ini</footer>`);
+      return replyRich(msg, parts.join("\n\n"));
     }
 
     try {
@@ -1389,14 +1570,29 @@ _(Urutan error: Model Utama → Fallback Default → Provider #1 → Provider #2
 
     const hooks = webhookManager.listHooks();
     if (hooks.length === 0) {
-      return replyText(msg, "ℹ️ Belum ada webhook. Buat dengan `/addhook <nama> [notify|agent]`.");
+      return replyRich(
+        msg,
+        `### Endpoint Webhook Aktif (0)\n\n` +
+          `> Belum ada endpoint webhook masuk yang terdaftar.\n\n` +
+          `Buat baru dengan \`/addhook <nama> [notify|agent]\`:\n` +
+          `- \`notify\` — teruskan payload ke chat sebagai notifikasi\n` +
+          `- \`agent\` — bangunkan AI Agent untuk menindaklanjuti payload secara otomatis\n\n` +
+          `<footer>Setelah dibuat, buka tautan HTTPS publik lewat /webhookurl</footer>`
+      );
     }
-    const lines = hooks.map((h, i) => {
+    const rows = hooks.map((h, i) => {
       const last = h.lastFiredAt ? formatInZone(h.lastFiredAt) : "belum pernah";
-      return `${i + 1}. \`${h.name}\` (mode ${h.mode}) → chat ${h.chatId}${h.threadId ? ` topic ${h.threadId}` : ""}\n` +
-        `    ${h.fireCount} event · terakhir: ${last}`;
+      const target = `chat \`${h.chatId}\`${h.threadId ? ` · topic \`${h.threadId}\`` : ""}`;
+      return `| ${i + 1} | \`${escRichCell(h.name, 40)}\` | \`${escRichCell(h.mode, 15)}\` | ${target} | ${h.fireCount} event · terakhir ${escRichCell(last, 40)} |`;
     });
-    await replyText(msg, `🔗 *Webhook Aktif (${hooks.length}):*\n\n${lines.join("\n")}\n\n_Hapus dengan /delhook <nama>, buka URL publik dengan /webhookurl._`);
+    await replyRich(
+      msg,
+      `### Endpoint Webhook Aktif (${hooks.length})\n\n` +
+        `| # | Nama | Mode | Target | Aktivitas |\n` +
+        `| :--- | :--- | :--- | :--- | :--- |\n` +
+        rows.join("\n") +
+        `\n\n<footer>Gunakan /delhook &lt;nama&gt; untuk menghapus · /webhookurl untuk membuka tautan publik</footer>`
+    );
   });
 
   // --- PERINTAH OWNER: HAPUS WEBHOOK ---
@@ -1519,4 +1715,11 @@ _(Urutan error: Model Utama → Fallback Default → Provider #1 → Provider #2
   registerWhatsAppCommands(bot);
 }
 
-module.exports = { registerCommands, registerBotCommands, buildTasksMessage, PUBLIC_COMMANDS, OWNER_COMMANDS };
+module.exports = {
+  registerCommands,
+  registerBotCommands,
+  buildStartMessage,
+  buildTasksMessage,
+  PUBLIC_COMMANDS,
+  OWNER_COMMANDS
+};

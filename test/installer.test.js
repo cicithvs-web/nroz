@@ -195,30 +195,38 @@ ${fnMatch[0]}
   }
 });
 
-test("/start di bot/commands.js mencantumkan semua perintah PUBLIC_COMMANDS & OWNER_COMMANDS", () => {
-  const src = fs.readFileSync(path.join(ROOT, "bot/commands.js"), "utf-8");
+test("/start Rich Message mencantumkan semua perintah PUBLIC_COMMANDS & OWNER_COMMANDS secara rapi", () => {
+  const { buildStartMessage, PUBLIC_COMMANDS, OWNER_COMMANDS } = require("../bot/commands");
+  const { richMarkdownToLegacyFallback } = require("../bot/send");
 
-  const pubBlock = src.match(/const PUBLIC_COMMANDS = \[([\s\S]*?)\];/);
-  const ownerBlock = src.match(/const OWNER_COMMANDS = \[([\s\S]*?)\];/);
-  const startBlock = src.match(/bot\.onText\(\/\^\\\/start[\s\S]*?await replyText\(msg, text\);/);
-  assert.ok(pubBlock && ownerBlock && startBlock, "Blok PUBLIC_COMMANDS, OWNER_COMMANDS, & /start harus ditemukan");
-
-  const extractNames = (block) => [...block.matchAll(/command:\s*"([a-z0-9_]+)"/g)].map((m) => m[1]);
-  const allCommands = [...new Set([...extractNames(pubBlock[1]), ...extractNames(ownerBlock[1])])].filter(
-    (c) => c !== "start"
-  );
+  const allCommands = [
+    ...new Set([...PUBLIC_COMMANDS.map((c) => c.command), ...OWNER_COMMANDS.map((c) => c.command)])
+  ].filter((c) => c !== "start");
 
   assert.ok(allCommands.includes("whatsapp"), "PUBLIC_COMMANDS harus memuat whatsapp");
   assert.ok(allCommands.includes("provider"), "OWNER_COMMANDS harus memuat provider");
 
-  const startText = startBlock[0];
+  const ownerStart = buildStartMessage({ owner: true });
+  const publicStart = buildStartMessage({ owner: false });
+
+  assert.doesNotMatch(ownerStart, /Nroz AI Agent/i, "/start tidak perlu judul Nroz AI Agent");
+  assert.match(ownerStart, /^> \*\*Self-Hosted/);
+  assert.match(ownerStart, /\| Perintah \| Fungsi \|/);
+  assert.match(ownerStart, /<details><summary>\*\*Perintah Tambahan\*\*/);
+  assert.match(ownerStart, /<details><summary>\*\*Menu Khusus Owner\*\*/);
+  assert.doesNotMatch(publicStart, /Menu Khusus Owner/, "Menu Owner hanya boleh muncul untuk Owner");
+  assert.match(ownerStart, /<footer>[\s\S]+<\/footer>/);
+
   for (const cmd of allCommands) {
     assert.ok(
-      startText.includes(`/${cmd}`),
+      ownerStart.includes(`/${cmd}`),
       `Perintah /${cmd} belum tercantum di teks respons /start (bot/commands.js)`
     );
   }
-  assert.ok(startText.includes("/wa"), "Alias /wa sebaiknya tercantum di /start");
+  assert.ok(ownerStart.includes("/wa"), "Alias /wa sebaiknya tercantum di /start");
+
+  const legacy = richMarkdownToLegacyFallback(ownerStart);
+  assert.doesNotMatch(legacy, /<\/?(?:details|summary|footer)/i, "Fallback legacy harus bersih dari tag Rich HTML");
 });
 
 test("setup-vps.sh & nroz-cli.sh: tahan skenario PM2, non-root sudo, swap LXC, port 5432, & remotion update", () => {
