@@ -17,6 +17,7 @@ const path = require("path");
 const { generateSpeech, generateNarration } = require("./ttsManager.js");
 const { writeJsonAtomic, readJsonSafe } = require("./lib/atomicFile");
 const { resolveInWorkspace } = require("./lib/pathGuard");
+const { checkFeatureReady } = require("./lib/profileGuard");
 
 const REMOTION_DIR = path.join(__dirname, "remotion-engine");
 const REMOTION_PUBLIC = path.join(REMOTION_DIR, "public");
@@ -27,17 +28,7 @@ const WORKSPACE_BASE = path.join(__dirname, "workspace");
  * @returns {{ ready: boolean, reason?: string }}
  */
 function checkRemotionReady(remotionDir = REMOTION_DIR) {
-  const cliBin = path.join(remotionDir, "node_modules", ".bin", "remotion");
-  const pkgDir = path.join(remotionDir, "node_modules", "remotion");
-  if (!fs.existsSync(cliBin) && !fs.existsSync(pkgDir)) {
-    return {
-      ready: false,
-      reason:
-        "Remotion Engine belum terpasang di server ini (server kemungkinan memakai profil Lite). " +
-        "Jalankan `nroz upgrade-full` di terminal VPS (atau `cd remotion-engine && npm install && npx remotion browser ensure`) untuk mengaktifkan render video."
-    };
-  }
-  return { ready: true };
+  return checkFeatureReady("remotion", { remotionDir });
 }
 
 // Batas durasi render. Dulu dipatok 60 detik sehingga video panjang dipotong diam-diam;

@@ -39,6 +39,7 @@ const {
   pruneToolOutputsBatchCacheSafe
 } = require("../lib/toolOutputPruner");
 const { formatTodoDetailsForTelegram } = require("../tools/todo");
+const { pendingAskCount } = require("../tools/ask");
 const { ingestChatMessage } = require("./knowledge");
 const { isDraftStreaming } = require("./terminalStream");
 const { activateSessionToolsFromUserText } = require("./prompt");
@@ -364,9 +365,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     turnState.activeToolJobId = jobId ? String(jobId).trim() : null;
   };
 
-  // Di chat pribadi, push ke sendRichMessageDraft selama tidak sedang dipakai live terminal stream
+  // Di chat pribadi, push ke sendRichMessageDraft selama tidak sedang dipakai live terminal stream atau menunggu ask_user
   const pushRichDraft = (payloadOpts) => {
-    if (!isPrivate || isDraftStreaming(chatId)) return Promise.resolve(false);
+    if (!isPrivate || isDraftStreaming(chatId) || pendingAskCount(sessionId) > 0) return Promise.resolve(false);
     const md = buildRichDraftMarkdown({
       showThinking: SHOW_THINKING_ON,
       showSteps: SHOW_STEPS_ON,
@@ -795,7 +796,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           stepIndex++;
           const langkah = describeToolCall(fnName, fnArgs);
           setTurnPhase("tool", langkah, { toolName: fnName, jobId: fnArgs?.job_id || null });
-          if (isPrivate) {
+          if (isPrivate && fnName !== "ask_user") {
             const actionText =
               langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
                 ? `⚡ Sedang ${langkah}...`

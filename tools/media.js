@@ -11,6 +11,7 @@ const { startWebPreview } = require("../webPreviewManager.js");
 const { checkRemotionReady, queueRender } = require("../remotionManager.js");
 const { sessionWorkspacePath } = require("../lib/paths");
 const { assertPublicUrl, BlockedUrlError } = require("../lib/netGuard");
+const { checkFeatureReady } = require("../lib/profileGuard");
 const { truncate, resolveFilePath } = require("./common");
 
 /**
@@ -208,6 +209,11 @@ async function toolMediaDownload({ url, format = "video", sessionId }) {
     } catch (ttErr) {
       console.warn(`[TikTok Extractor] Gagal via API: ${ttErr.message}, mencoba fallback ke yt-dlp...`);
     }
+  }
+
+  const dlReady = checkFeatureReady("media_download");
+  if (!dlReady.ready) {
+    return `❌ ${dlReady.reason}`;
   }
 
   const outputTemplate = path.join(workspaceDir, "%(title).40s.%(ext)s");

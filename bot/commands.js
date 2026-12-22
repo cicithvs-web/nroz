@@ -27,6 +27,14 @@ const { DSH_VERSION, dshUserAgent, resolveDshApiMode } = require("../lib/dshClie
 const { replyText, replyRich, startTyping, stopTyping } = require("./send");
 const { sanitizeRichMarkdown } = require("./text");
 const { openFallbackManager, handleFallbackMutationCommand, handleProviderOrderCommand } = require("./fallbackUi");
+const {
+  getInstallProfile,
+  checkFeatureReady,
+  canRunUpgradeFromBot,
+  getActiveUpgradeState,
+  startFullUpgradeJob,
+  scheduleDetachedPm2Reload
+} = require("../lib/profileGuard");
 const { turnQueue } = require("./turnQueue");
 const { runQueued } = require("./queuedTurn");
 const { getSessionId, checkUserAccess, handleAccessDenied } = require("./access");
@@ -73,11 +81,19 @@ let tunnelUrlCache = null;
 const pendingBurns = new Map();
 const BURN_CONFIRM_TTL_MS = 5 * 60 * 1000;
 
+/** Permintaan konfirmasi /upgradefull yang menunggu tombol Ya/Batal (kedaluwarsa 5 menit). */
+const pendingUpgrades = new Map();
+
 function pruneExpiredBurns() {
   const now = Date.now();
   for (const [token, entry] of pendingBurns.entries()) {
     if (now - entry.createdAt > BURN_CONFIRM_TTL_MS) {
       pendingBurns.delete(token);
+    }
+  }
+  for (const [token, entry] of pendingUpgrades.entries()) {
+    if (now - entry.createdAt > BURN_CONFIRM_TTL_MS) {
+      pendingUpgrades.delete(token);
     }
   }
 }
@@ -141,11 +157,12 @@ const OWNER_COMMANDS = [
   { command: "hooks", description: "[Owner] Lihat daftar endpoint webhook masuk" },
   { command: "addhook", description: "[Owner] Buat webhook baru: /addhook nama [notify|agent]" },
   { command: "delhook", description: "[Owner] Hapus webhook berdasarkan nama" },
-  { command: "webhookurl", description: "[Owner] Buka tautan publik HTTPS untuk webhook aktif" }
+  { command: "webhookurl", description: "[Owner] Buka tautan publik HTTPS untuk webhook aktif" },
+  { command: "upgradefull", description: "[Owner] Upgrade server dari profil Lite ke Full langsung via bot" }
 ];
 
 /** Susun tampilan Rich Message bersih untuk perintah /start (dan alias /help). */
-function buildStartMessage({ owner = false } = {}) {
+function buildStartMessage({ owner = false, profile = getInstallProfile() } = {}) {
   const parts = [
     "> **Self-Hosted Coding & Automation Agent** di Persistent Docker Sandbox terisolasi — siap membantu diskusi, eksekusi kode, manajemen server, riset web, dan otomasi harian.",
     "### Perintah Utama\n\n" +
@@ -206,13 +223,135 @@ function buildStartMessage({ owner = false } = {}) {
         "| /cleanall | Bersihkan seluruh file workspace lama (lebih dari 3 hari) semua pengguna |\n" +
         "| /backup | Kirim cadangan database PostgreSQL (`.sql`) |\n" +
         "| /backupfull | Kirim cadangan penuh database dan workspace (`.tar.gz`) |\n" +
-        "| /restore | Pulihkan database dari file `.sql` yang dibalas atau dikirim |\n\n" +
+        "| /restore | Pulihkan database dari file `.sql` yang dibalas atau dikirim |\n" +
+        "| /upgradefull | Upgrade server dari profil Lite ke Full langsung lewat bot |\n\n" +
         "</details>"
+    );
+  }
+
+  if (String(profile || "").toLowerCase() === "lite") {
+    parts.push(
+      "> **Profil Server: Lite** — fitur berat (Live Desktop, Remotion, Voice, Media) belum aktif. " +
+        "Owner dapat upgrade kapan saja lewat /upgradefull atau jalankan `nroz upgrade-full` di server."
     );
   }
 
   parts.push("<footer>Ketuk langsung perintah /... untuk menjalankan · /help membuka panduan ini kapan saja</footer>");
   return parts.join("\n\n");
+}
+
+/** Susun kartu konfirmasi Rich Message + tombol Ya/Batal untuk /upgradefull (khusus Owner). */
+function buildUpgradeFullConfirmMessage(token) {
+  const richText =
+    `### Konfirmasi Upgrade ke Profil Full\n\n` +
+    `> Server akan mengunduh & memasang seluruh paket profil **Full** secara otomatis tanpa menghapus data, memori, atau \`.env\`.\n\n` +
+    `| Komponen yang Dipasang | Kegunaan |\n` +
+    `| :--- | :--- |\n` +
+    `| Live Desktop (\`TigerVNC\` + \`noVNC\` + Chromium) | Layar komputer virtual adaptif HP/laptop via /desktop |\n` +
+    `| Remotion Video Engine + Chrome Headless | Render video animasi React MP4 + narasi |\n` +
+    `| Voice TTS & Faster-Whisper (\`/opt/voice-env\`) | Transkripsi voice note & balasan suara neural |\n` +
+    `| Media & 3D (\`ffmpeg\`, \`yt-dlp\`, \`Blender\`, Sandbox Full) | Unduh/olah media & image sandbox lengkap |\n\n` +
+    `**Estimasi:** ±5–10 menit · ruang disk tambahan ±5–6 GB. Bot akan otomatis reload setelah selesai.\n\n` +
+    `<footer>Konfirmasi berlaku 5 menit · alternatif manual di server: nroz upgrade-full</footer>`;
+
+  const keyboard = [
+    [
+      { text: "Ya, Upgrade ke Full", callback_data: `upg:yes:${token}` },
+      { text: "Batal", callback_data: `upg:no:${token}` }
+    ]
+  ];
+  return { richText, keyboard };
+}
+
+/** Handler tombol konfirmasi /upgradefull (`upg:yes:<token>` / `upg:no:<token>`). */
+async function handleUpgradeFullCallback(query) {
+  const bot = ctx.bot;
+  if (!isOwner(query)) {
+    return bot.answerCallbackQuery(query.id, {
+      text: "Hanya Owner yang dapat menjalankan upgrade server.",
+      show_alert: true
+    });
+  }
+
+  pruneExpiredBurns();
+  const parts = String(query.data || "").split(":");
+  const action = parts[1];
+  const token = parts[2];
+  const chatId = query.message?.chat?.id;
+  const messageId = query.message?.message_id;
+  const entry = token ? pendingUpgrades.get(token) : null;
+
+  if (!entry) {
+    if (chatId && messageId) {
+      await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: chatId, message_id: messageId }).catch(() => {});
+    }
+    return bot.answerCallbackQuery(query.id, {
+      text: "Konfirmasi /upgradefull sudah kedaluwarsa atau sudah diproses.",
+      show_alert: true
+    });
+  }
+
+  pendingUpgrades.delete(token);
+  if (chatId && messageId) {
+    await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id: chatId, message_id: messageId }).catch(() => {});
+  }
+  const replyTarget = query.message || { chat: { id: entry.chatId }, message_thread_id: entry.threadId };
+
+  if (action === "no") {
+    await bot.answerCallbackQuery(query.id, { text: "Upgrade dibatalkan." });
+    return replyRich(
+      replyTarget,
+      `### Upgrade Dibatalkan\n\n> Server tetap berjalan pada profil **Lite**. Jalankan /upgradefull atau \`nroz upgrade-full\` di server kapan saja.`
+    );
+  }
+
+  if (action === "yes") {
+    await bot.answerCallbackQuery(query.id, { text: "Memulai upgrade ke profil Full..." });
+    let lastStageSentAt = 0;
+    const job = startFullUpgradeJob({
+      onStage: (stage) => {
+        const now = Date.now();
+        if (now - lastStageSentAt < 12_000) return;
+        lastStageSentAt = now;
+        replyText(replyTarget, `Progres upgrade Full: ${stage}`).catch(() => {});
+      },
+      onDone: async (res) => {
+        if (res.ok) {
+          await replyRich(
+            replyTarget,
+            `### Upgrade ke Profil Full Selesai\n\n` +
+              `> Selesai dalam **${res.elapsedSec} detik**. Bot akan memuat ulang otomatis dalam beberapa detik.\n\n` +
+              `- Seluruh fitur **Live Desktop (/desktop)**, **Remotion**, **Voice TTS/Whisper**, dan **Media** kini aktif.\n` +
+              `- Bila sesi ini sudah punya container sandbox Lite yang menyala, jalankan /resetsandbox sekali agar container beralih ke image Full.\n\n` +
+              `<footer>Log lengkap tersimpan di ${escRichInline(res.logPath)}</footer>`
+          ).catch(() => {});
+          scheduleDetachedPm2Reload();
+        } else {
+          const tailTxt = (res.tail || []).slice(-6).join("\n") || res.error || "Unknown error";
+          await replyRich(
+            replyTarget,
+            `### Upgrade ke Profil Full Gagal\n\n` +
+              `> Proses berhenti dengan kode \`${res.code}\` setelah ${res.elapsedSec} detik.\n\n` +
+              `\`\`\`text\n${tailTxt.slice(-1200)}\n\`\`\`\n\n` +
+              `<footer>Cek log di ${escRichInline(res.logPath)} atau jalankan nroz upgrade-full langsung di server</footer>`
+          ).catch(() => {});
+        }
+      }
+    });
+
+    if (!job.started) {
+      return replyRich(replyTarget, `### Tidak Dapat Memulai Upgrade\n\n> ${escRichInline(job.reason)}`);
+    }
+
+    return replyRich(
+      replyTarget,
+      `### Upgrade ke Profil Full Dimulai\n\n` +
+        `> Proses berjalan di latar belakang (PID \`${job.pid}\`). Bot tetap dapat digunakan selama upgrade berlangsung dan akan mengabari saat selesai.\n\n` +
+        `<footer>Pantau detail log di server: tail -f ${escRichInline(job.logPath)}</footer>`
+    );
+  }
+
+  return bot.answerCallbackQuery(query.id);
 }
 
 /** Susun kartu konfirmasi Rich Message + tombol Ya/Tidak untuk perintah /burn. */
@@ -1807,6 +1946,16 @@ function registerCommands(bot) {
     const access = await checkUserAccess(msg);
     if (!access.allowed) return handleAccessDenied(msg, access.status);
 
+    const desktopReady = checkFeatureReady("desktop");
+    if (!desktopReady.ready) {
+      return replyRich(
+        msg,
+        `### Live Desktop Belum Aktif\n\n` +
+          `> ${desktopReady.reason}\n\n` +
+          `<footer>Upgrade tidak menghapus data, memori, maupun pengaturan .env</footer>`
+      );
+    }
+
     const sessionId = getSessionId(msg);
     const duration = Math.min(Math.max(Number(match[1]) || 120, 5), 1440);
     await replyText(msg, "🖥️ Menyiapkan Layar Komputer Virtual di dalam Sandbox kamu & membuka Link Live Desktop...");
@@ -1872,6 +2021,53 @@ function registerCommands(bot) {
     );
   });
 
+  // --- PERINTAH OWNER: UPGRADE PROFIL LITE -> FULL LANGSUNG VIA BOT ---
+  bot.onText(/^\/upgradefull(?:@\w+)?$/, async (msg) => {
+    if (msg.from && msg.from.is_bot) return;
+    if (!isOwner(msg)) {
+      return replyText(msg, "Perintah ini khusus untuk Owner bot.");
+    }
+
+    const running = getActiveUpgradeState();
+    if (running) {
+      const elapsedSec = Math.round((Date.now() - running.startedAt) / 1000);
+      return replyRich(
+        msg,
+        `### Upgrade Sedang Berjalan\n\n` +
+          `> Tahap aktif: **${escRichInline(running.stage)}** (${elapsedSec} detik · PID \`${running.pid}\`).\n\n` +
+          `<footer>Tunggu hingga proses selesai; bot akan mengirim laporan otomatis</footer>`
+      );
+    }
+
+    if (getInstallProfile() === "full") {
+      return replyRich(
+        msg,
+        `### Profil Server Sudah Full\n\n` +
+          `> Server ini sudah menggunakan profil **Full** (Live Desktop, Remotion, Voice, dan Sandbox Full tersedia).\n\n` +
+          `<footer>Jalankan nroz doctor di server bila ingin memeriksa kesehatan tiap komponen</footer>`
+      );
+    }
+
+    const perm = canRunUpgradeFromBot();
+    if (!perm.allowed) {
+      return replyRich(
+        msg,
+        `### Upgrade Memerlukan Akses Server\n\n` +
+          `> ${escRichInline(perm.reason)}`
+      );
+    }
+
+    pruneExpiredBurns();
+    const token = crypto.randomBytes(4).toString("hex");
+    pendingUpgrades.set(token, {
+      chatId: msg.chat.id,
+      threadId: msg.message_thread_id || null,
+      createdAt: Date.now()
+    });
+    const { richText, keyboard } = buildUpgradeFullConfirmMessage(token);
+    return replyRich(msg, richText, { reply_markup: { inline_keyboard: keyboard } });
+  });
+
   // --- PERINTAH: KONEKTOR WHATSAPP (QR / PAIRING / KELOLA CHAT WA) ---
   const { registerWhatsAppCommands } = require("../whatsapp");
   registerWhatsAppCommands(bot);
@@ -1882,10 +2078,13 @@ module.exports = {
   registerBotCommands,
   buildStartMessage,
   buildBurnConfirmMessage,
+  buildUpgradeFullConfirmMessage,
   buildTasksMessage,
   executeBurnSession,
   handleBurnCallback,
+  handleUpgradeFullCallback,
   pendingBurns,
+  pendingUpgrades,
   PUBLIC_COMMANDS,
   OWNER_COMMANDS
 };

@@ -5,8 +5,13 @@
 
 const { execFile } = require("child_process");
 const path = require("path");
+const { checkFeatureReady } = require("./lib/profileGuard");
 
 function transcribeAudio(audioPath) {
+  const ready = checkFeatureReady("voice_transcribe");
+  if (!ready.ready) {
+    return Promise.reject(new Error(ready.reason));
+  }
   return new Promise((resolve, reject) => {
     execFile(
       "/opt/voice-env/bin/python3",

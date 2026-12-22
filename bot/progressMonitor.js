@@ -24,6 +24,7 @@ const {
   createChatCompletionWithRetry
 } = require("./config");
 const { getBackgroundJobSnapshots } = require("../tools/shell");
+const { pendingAskCount } = require("../tools/ask");
 const { formatTodoDetailsForTelegram } = require("../tools/todo");
 const { getLspStatus } = require("../lib/lspManager");
 const { redactSecrets } = require("../lib/secretRedactor");
@@ -376,6 +377,10 @@ function createTurnProgressMonitor({
 
   const tick = async () => {
     if (stopped || !turnState || turnState.cancelled || turnState.finishing) return;
+
+    // Saat agent sedang menunggu jawaban user (`ask_user` atau konfirmasi `PreToolUse`),
+    // JANGAN push draft heartbeat maupun panggil narrator agar tombol Kirim Telegram user tetap terbuka!
+    if (pendingAskCount(sessionId) > 0 || turnState.activeToolName === "ask_user") return;
 
     const now = Date.now();
     const snapshot = collectSessionProgressSnapshot(sessionId, turnState, { getJobsFn });

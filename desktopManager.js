@@ -29,6 +29,7 @@ const {
   getSandboxIP
 } = require("./sandboxManager.js");
 const { checkPortOpen, startWebPreview, stopWebPreview, listActivePreviews } = require("./webPreviewManager.js");
+const { checkFeatureReady } = require("./lib/profileGuard");
 
 const DISPLAY_NUM = ":99";
 const SCREEN_WIDTH = 1280;
@@ -234,6 +235,11 @@ async function ensureHostCdpProxy() {
  * menyala di DALAM container sandbox sesi tersebut.
  */
 async function ensureDesktopServices(opts = {}) {
+  const ready = checkFeatureReady("desktop");
+  if (!ready.ready) {
+    throw new Error(ready.reason);
+  }
+
   const startBrowser = opts.startBrowser !== false;
   const sid = resolveSid(opts);
   touchDesktopActivity(sid);

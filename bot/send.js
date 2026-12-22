@@ -10,6 +10,7 @@
  */
 
 const ctx = require("./context");
+const { hasPendingAskForChat } = require("../tools/ask");
 const {
   cleanAnswer,
   cleanFileTags,
@@ -297,6 +298,9 @@ function isGroupChatId(chatId) {
  */
 async function sendRichDraft(chatId, draftId, richMarkdown, threadId = null, extra = {}) {
   if (!chatId || !draftId || isGroupChatId(chatId)) return false;
+  // Jangan pernah mendorong draft `can_stop: true` saat chat sedang menunggu input user (ask_user / PreToolUse):
+  // di Telegram Bot API 10.3+, draft aktif mengunci tombol Kirim menjadi tombol Stop biru sehingga user tak bisa mengetik jawaban!
+  if (hasPendingAskForChat(chatId)) return false;
 
   const key = String(chatId);
   const now = Date.now();
@@ -349,6 +353,7 @@ async function sendRichDraft(chatId, draftId, richMarkdown, threadId = null, ext
  */
 async function sendDraft(chatId, draftId, text, threadId = null, extra = {}) {
   if (!chatId || !draftId || isGroupChatId(chatId)) return false;
+  if (hasPendingAskForChat(chatId)) return false;
 
   if ((process.env.USE_RICH_MESSAGE || "on").toLowerCase() === "off") {
     const key = String(chatId);

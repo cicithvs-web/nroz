@@ -109,3 +109,88 @@ test("takePendingAskMedia menangkap batch banyak foto/file sekaligus saat ask_us
   assert.match(resText, /photo_3\.jpg/);
   assert.match(resText, /tampak depan dan samping/);
 });
+
+test("anti-lock tombol Kirim: sendRichDraft & progressMonitor otomatis berhenti selama ask_user menunggu jawaban", async () => {
+  _resetForTests();
+  const { sendRichDraft } = require("../bot/send");
+  const { createTurnProgressMonitor } = require("../bot/progressMonitor");
+  const { hasPendingAskForChat } = require("../tools/ask");
+
+  const prevBot = ctx.bot;
+  const reqCalls = [];
+  ctx.bot = {
+    sendMessage: async () => ({ message_id: 10, chat: { id: 55501 } }),
+    editMessageText: async () => ({}),
+    editMessageReplyMarkup: async () => ({}),
+    _request: async (method, payload) => {
+      reqCalls.push({ method, payload });
+      return { message_id: 11 };
+    }
+  };
+
+  try {
+    const sid = "ask-draft-lock";
+    const chatId = 55501;
+
+    // 1. Panggil ask_user dengan teks mengandung underscore (`ask_user`) -> terkirim via sendRichMessage rapi
+    const answerPromise = toolAskUser({
+      question: "Nih tes ask_user — mau pilih yang mana?",
+      options: ["Opsi A", "Lainnya (ketik sendiri)"],
+      sessionId: sid,
+      chatId
+    });
+    await settle();
+
+    assert.equal(hasPendingAskForChat(chatId), true);
+    assert.ok(
+      reqCalls.some((c) => c.method === "sendRichMessage"),
+      "ask_user harus mengirim pertanyaan lewat sendRichMessage agar aman dari underscore & menghapus draft lama"
+    );
+
+    // 2. Selama ask_user menunggu, sendRichDraft WAJIB diblokir agar tombol Stop tidak mengunci tombol Kirim user
+    const draftBlocked = await sendRichDraft(chatId, 12345, "<tg-thinking>menunggu...</tg-thinking>");
+    assert.equal(draftBlocked, false, "sendRichDraft harus return false selama ask_user menunggu");
+    assert.equal(
+      reqCalls.filter((c) => c.method === "sendRichMessageDraft").length,
+      0,
+      "sendRichMessageDraft tidak boleh dipanggil ke Telegram selama ask_user aktif"
+    );
+
+    // 3. Progress monitor heartbeat juga tidak boleh memanggil onHeartbeatDraft selama ask_user menunggu
+    let hbCount = 0;
+    const mon = createTurnProgressMonitor({
+      sessionId: sid,
+      turnState: {
+        startedAt: Date.now() - 20_000,
+        phase: "tool",
+        phaseLabel: "menunggu jawaban user",
+        phaseStartedAt: Date.now() - 15_000,
+        activeToolName: "ask_user",
+        cancelled: false,
+        finishing: false,
+        steps: []
+      },
+      isPrivate: true,
+      heartbeatMs: 40,
+      narratorEnabled: false,
+      onHeartbeatDraft: async () => {
+        hbCount++;
+      }
+    });
+    await new Promise((r) => setTimeout(r, 130));
+    mon.stop();
+    assert.equal(hbCount, 0, "Heartbeat progressMonitor tidak boleh menembak saat ask_user menunggu");
+
+    // 4. Begitu user menjawab lewat teks, lock dilepas dan sendRichDraft kembali aktif
+    assert.equal(takePendingAskAnswer(sid, "Bisa coding tanpa bug"), true);
+    assert.match(await answerPromise, /Bisa coding tanpa bug/);
+    assert.equal(hasPendingAskForChat(chatId), false);
+
+    const draftAfter = await sendRichDraft(chatId, 12345, "<tg-thinking>Melanjutkan...</tg-thinking>");
+    assert.equal(draftAfter, true, "sendRichDraft harus kembali bekerja setelah user menjawab");
+    assert.equal(reqCalls.filter((c) => c.method === "sendRichMessageDraft").length, 1);
+  } finally {
+    _resetForTests();
+    ctx.bot = prevBot;
+  }
+});

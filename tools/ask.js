@@ -12,6 +12,7 @@
 
 const crypto = require("crypto");
 const ctx = require("../bot/context");
+const { sanitizeRichMarkdown } = require("../bot/text");
 const { startDesktopTunnel, captureDesktopScreenshot } = require("../desktopManager.js");
 
 const DEFAULT_TIMEOUT_MIN = Number(process.env.ASK_USER_DEFAULT_MINUTES) || 10;
@@ -22,6 +23,8 @@ const MAX_QUESTION_LEN = 1500;
 
 /** sessionId -> FIFO antrian pertanyaan yang sedang menunggu jawaban. */
 const pendingAsks = new Map();
+/** chatId -> jumlah ask_user yang sedang dalam proses pengiriman (mencegah race draft stream). */
+const sendingAskChats = new Map();
 
 function clampTimeout(minutes) {
   const n = Number(minutes);
@@ -31,6 +34,17 @@ function clampTimeout(minutes) {
 
 function entryCount(sessionId) {
   return (pendingAsks.get(String(sessionId)) || []).length;
+}
+
+/** True bila ada pertanyaan `ask_user` / konfirmasi `PreToolUse` yang sedang dikirim atau menunggu di chat ini. */
+function hasPendingAskForChat(chatId) {
+  if (chatId === undefined || chatId === null) return false;
+  const target = String(chatId);
+  if ((sendingAskChats.get(target) || 0) > 0) return true;
+  for (const list of pendingAsks.values()) {
+    if (list.some((e) => e.chatId === target)) return true;
+  }
+  return false;
 }
 
 /**
@@ -110,48 +124,91 @@ async function toolAskUser({
   const q = question.trim().slice(0, MAX_QUESTION_LEN);
   const timeoutMin = clampTimeout(timeout_minutes);
   const token = crypto.randomBytes(6).toString("hex");
+  const isQueuedAsk = entryCount(sessionId) > 0;
 
-  const header = `❓ *Pertanyaan Agent*${entryCount(sessionId) > 0 ? " (antrean)" : ""}`;
+  const header = `Pertanyaan Agent${isQueuedAsk ? " (antrean)" : ""}`;
   const desktopLine = desktopUrl
-    ? `\n\n🖥️ *Live Komputer (Klik untuk buka layar):*\n${desktopUrl}`
+    ? `\n\nLive Komputer (Klik untuk buka layar):\n${desktopUrl}`
     : "";
-  const hint = cleanOptions.length
-    ? `\n\n_Ketuk tombol di bawah, atau langsung balas dengan teks / kode OTP / foto / file di chat._`
-    : `\n\n_Balas langsung dengan mengetik jawaban / kode OTP, atau kirim foto/file di chat._`;
+  const hintText = cleanOptions.length
+    ? "Ketuk tombol di bawah, atau langsung balas dengan teks / kode OTP / foto / file di chat."
+    : "Balas langsung dengan mengetik jawaban / kode OTP, atau kirim foto/file di chat.";
 
   const inlineRows = [];
   if (desktopUrl) {
-    inlineRows.push([{ text: "🖥️ Buka Layar Komputer (Live)", url: desktopUrl }]);
+    inlineRows.push([{ text: "Buka Layar Komputer (Live)", url: desktopUrl }]);
   }
   for (let i = 0; i < cleanOptions.length; i++) {
     inlineRows.push([{ text: cleanOptions[i], callback_data: `ask:${token}:${i}` }]);
   }
 
+  // Kunci sementara draft stream untuk chat ini SEBELUM mengirim pesan pertanyaan
+  // agar progressMonitor / terminalStream tidak bisa me-respawn draft `can_stop: true` di saat bersamaan.
+  sendingAskChats.set(chatIdStr, (sendingAskChats.get(chatIdStr) || 0) + 1);
+
   let sent;
+  let sentAsRich = false;
   try {
-    sent = await activeBot.sendMessage(
-      chatIdStr,
-      `${header}\n\n${q}${desktopLine}${hint}`,
-      {
-        ...sendOpts,
-        parse_mode: "Markdown",
-        ...(inlineRows.length ? { reply_markup: { inline_keyboard: inlineRows } } : {})
+    const canUseRich =
+      typeof activeBot._request === "function" &&
+      (process.env.USE_RICH_MESSAGE || "on").toLowerCase() !== "off";
+
+    if (canUseRich) {
+      const richParts = [
+        `### ${header}`,
+        sanitizeRichMarkdown(q)
+      ];
+      if (desktopUrl) {
+        richParts.push(`> **Live Komputer:** ${desktopUrl}`);
       }
-    );
-  } catch (err) {
-    // Markdown bisa ditolak karena karakter aneh di pertanyaan — coba tanpa format.
-    try {
-      sent = await activeBot.sendMessage(
-        chatIdStr,
-        `${header}\n\n${q}${desktopLine}${hint}`,
-        {
-          ...sendOpts,
-          ...(inlineRows.length ? { reply_markup: { inline_keyboard: inlineRows } } : {})
-        }
-      );
-    } catch (err2) {
-      return `❌ Gagal mengirim pertanyaan ke user: ${err2.message}`;
+      richParts.push(`<footer>${hintText}</footer>`);
+      const form = {
+        chat_id: chatIdStr,
+        rich_message: JSON.stringify({ markdown: richParts.join("\n\n") })
+      };
+      if (threadId) form.message_thread_id = threadId;
+      if (inlineRows.length) {
+        form.reply_markup = JSON.stringify({ inline_keyboard: inlineRows });
+      }
+      try {
+        sent = await activeBot._request("sendRichMessage", { form });
+        sentAsRich = true;
+      } catch (richErr) {
+        console.warn("[AskUser] Fallback ke sendMessage:", richErr.message);
+      }
     }
+
+    if (!sent) {
+      try {
+        sent = await activeBot.sendMessage(
+          chatIdStr,
+          `*${header}*\n\n${q}${desktopLine}\n\n_${hintText}_`,
+          {
+            ...sendOpts,
+            parse_mode: "Markdown",
+            ...(inlineRows.length ? { reply_markup: { inline_keyboard: inlineRows } } : {})
+          }
+        );
+      } catch (err) {
+        // Markdown bisa ditolak karena karakter aneh di pertanyaan (mis. underscore) — coba tanpa format.
+        try {
+          sent = await activeBot.sendMessage(
+            chatIdStr,
+            `${header}\n\n${q}${desktopLine}\n\n${hintText}`,
+            {
+              ...sendOpts,
+              ...(inlineRows.length ? { reply_markup: { inline_keyboard: inlineRows } } : {})
+            }
+          );
+        } catch (err2) {
+          return `❌ Gagal mengirim pertanyaan ke user: ${err2.message}`;
+        }
+      }
+    }
+  } finally {
+    const rem = (sendingAskChats.get(chatIdStr) || 1) - 1;
+    if (rem <= 0) sendingAskChats.delete(chatIdStr);
+    else sendingAskChats.set(chatIdStr, rem);
   }
 
   return await new Promise((resolve) => {
@@ -164,6 +221,7 @@ async function toolAskUser({
       question: q,
       options: cleanOptions,
       includeDesktop: Boolean(include_desktop),
+      sentAsRich,
       resolve,
       messageId: sent?.message_id || null,
       timer: null
@@ -197,19 +255,37 @@ function removeEntry(entry) {
   if (list.length === 0) pendingAsks.delete(entry.sessionId);
 }
 
-/** Edit pesan pertanyaan: tambahkan baris status dan hapus tombolnya. */
+/** Edit pesan pertanyaan: hapus tombolnya (dan tambahkan baris status bila bukan Rich Message). */
 async function markQuestionClosed(entry, suffix, fallbackNote) {
   const targetBot = entry.bot || ctx.bot;
-  if (!entry.messageId || !targetBot || typeof targetBot.editMessageText !== "function") return;
-  try {
-    await targetBot.editMessageText(`${entry.question}${suffix}`, {
-      chat_id: entry.chatId,
-      message_id: entry.messageId,
-      ...(entry.threadId ? { message_thread_id: entry.threadId } : {}),
-      reply_markup: { inline_keyboard: [] }
-    });
-  } catch (_) {
-    // Pesan mungkin sudah dihapus manual; tidak fatal.
+  if (!entry.messageId || !targetBot) return;
+  if (entry.sentAsRich && typeof targetBot.editMessageReplyMarkup === "function") {
+    try {
+      await targetBot.editMessageReplyMarkup(
+        { inline_keyboard: [] },
+        { chat_id: entry.chatId, message_id: entry.messageId }
+      );
+      return;
+    } catch (_) {}
+  }
+  if (typeof targetBot.editMessageText === "function") {
+    try {
+      await targetBot.editMessageText(`${entry.question}${suffix}`, {
+        chat_id: entry.chatId,
+        message_id: entry.messageId,
+        ...(entry.threadId ? { message_thread_id: entry.threadId } : {}),
+        reply_markup: { inline_keyboard: [] }
+      });
+      return;
+    } catch (_) {}
+  }
+  if (typeof targetBot.editMessageReplyMarkup === "function") {
+    try {
+      await targetBot.editMessageReplyMarkup(
+        { inline_keyboard: [] },
+        { chat_id: entry.chatId, message_id: entry.messageId }
+      );
+    } catch (_) {}
   }
   void fallbackNote;
 }
@@ -349,5 +425,9 @@ module.exports = {
   takePendingAskMedia,
   cancelPendingAsks,
   pendingAskCount: entryCount,
-  _resetForTests: () => pendingAsks.clear()
+  hasPendingAskForChat,
+  _resetForTests: () => {
+    pendingAsks.clear();
+    sendingAskChats.clear();
+  }
 };

@@ -6,6 +6,7 @@
 const { execFile, execFileSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
+const { checkFeatureReady } = require("./lib/profileGuard");
 
 const VOICE_ENV_DIR = "/opt/voice-env";
 const EDGE_TTS_BIN = path.join(VOICE_ENV_DIR, "bin", "edge-tts");
@@ -44,6 +45,10 @@ async function probeDuration(file) {
 let voiceEnvPromise = null;
 
 function ensureVoiceEnv() {
+  const ready = checkFeatureReady("voice_tts");
+  if (!ready.ready) {
+    return Promise.reject(new Error(ready.reason));
+  }
   if (!voiceEnvPromise) {
     voiceEnvPromise = new Promise((resolve, reject) => {
       if (fs.existsSync(EDGE_TTS_BIN)) return resolve();

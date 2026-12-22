@@ -322,6 +322,110 @@ test("/burn: terdaftar di Perintah Utama, kartu konfirmasi Ya/Tidak, & validasi 
 
   const cbSrc = fs.readFileSync(path.join(ROOT, "bot/callbacks.js"), "utf-8");
   assert.match(cbSrc, /query\.data\.startsWith\("burn:"\)/);
+  assert.match(cbSrc, /query\.data\.startsWith\("upg:"\)/);
+});
+
+test("Profile Guard (Lite vs Full): guard ramah semua fitur Full-only, /start Lite notice, & /upgradefull konfirmasi", async () => {
+  const { checkFeatureReady, formatLiteUpgradeNotice, getInstallProfile } = require("../lib/profileGuard");
+  const {
+    buildStartMessage,
+    buildUpgradeFullConfirmMessage,
+    handleUpgradeFullCallback,
+    pendingUpgrades,
+    OWNER_COMMANDS
+  } = require("../bot/commands");
+  const ctx = require("../bot/context");
+  const { OWNER_ID } = require("../bot/config");
+
+  assert.ok(OWNER_COMMANDS.some((c) => c.command === "upgradefull"), "/upgradefull wajib ada di OWNER_COMMANDS");
+
+  // 1. Pesan seragam menyertakan `nroz upgrade-full` di server & `/upgradefull`
+  const sampleMsg = formatLiteUpgradeNotice("Live Desktop");
+  assert.match(sampleMsg, /nroz upgrade-full` di server/);
+  assert.match(sampleMsg, /\/upgradefull/);
+
+  // 2. Semua 5 fitur Full-only mengembalikan guard ramah saat mode Lite / binary absen
+  const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "nroz-lite-guard-"));
+  try {
+    fs.writeFileSync(path.join(emptyDir, ".nroz-profile"), "lite\n");
+    assert.equal(getInstallProfile({ rootDir: emptyDir }), "lite");
+
+    const dRes = checkFeatureReady("desktop", { rootDir: emptyDir, sandboxImageLite: true });
+    assert.equal(dRes.ready, false);
+    assert.match(dRes.reason, /Live Desktop/);
+    assert.match(dRes.reason, /nroz upgrade-full` di server/);
+
+    const rRes = checkFeatureReady("remotion", { rootDir: emptyDir, remotionDir: emptyDir });
+    assert.equal(rRes.ready, false);
+    assert.match(rRes.reason, /Remotion/);
+
+    const vRes = checkFeatureReady("voice_transcribe", { rootDir: emptyDir, voicePythonBin: path.join(emptyDir, "missing") });
+    assert.equal(vRes.ready, false);
+    assert.match(vRes.reason, /Voice Note Transcriber/);
+
+    const tRes = checkFeatureReady("voice_tts", { rootDir: emptyDir, edgeTtsBin: path.join(emptyDir, "missing"), hasFfmpeg: false });
+    assert.equal(tRes.ready, false);
+    assert.match(tRes.reason, /Voice Note TTS/);
+
+    const mRes = checkFeatureReady("media_download", { rootDir: emptyDir, hasYtDlp: false });
+    assert.equal(mRes.ready, false);
+    assert.match(mRes.reason, /Media Downloader/);
+  } finally {
+    fs.rmSync(emptyDir, { recursive: true, force: true });
+  }
+
+  // 3. `/start` menampilkan catatan Profil Server: Lite HANYA pada mode Lite
+  const startLite = buildStartMessage({ owner: true, profile: "lite" });
+  const startFull = buildStartMessage({ owner: true, profile: "full" });
+  assert.match(startLite, /Profil Server: Lite/);
+  assert.match(startLite, /\/upgradefull/);
+  assert.match(startLite, /nroz upgrade-full` di server/);
+  assert.doesNotMatch(startFull, /Profil Server: Lite/);
+
+  // 4. Kartu konfirmasi `/upgradefull` & handler tombol Batal + proteksi non-owner
+  const upgView = buildUpgradeFullConfirmMessage("u1234567");
+  assert.match(upgView.richText, /Konfirmasi Upgrade ke Profil Full/);
+  assert.equal(upgView.keyboard[0][0].callback_data, "upg:yes:u1234567");
+  assert.equal(upgView.keyboard[0][1].callback_data, "upg:no:u1234567");
+
+  if (OWNER_ID) {
+    const prevBot = ctx.bot;
+    const answers = [];
+    const sent = [];
+    ctx.bot = {
+      answerCallbackQuery: async (id, opts) => answers.push({ id, opts }),
+      editMessageReplyMarkup: async () => {},
+      _request: async (method, payload) => { sent.push({ method, payload }); return { message_id: 77 }; },
+      sendMessage: async (chatId, text) => { sent.push({ chatId, text }); return { message_id: 77 }; }
+    };
+    const ownerNum = Number(OWNER_ID);
+    try {
+      pendingUpgrades.set("u1234567", { chatId: ownerNum, threadId: null, createdAt: Date.now() });
+      // Non-owner ditolak
+      await handleUpgradeFullCallback({
+        id: "uq1",
+        data: "upg:yes:u1234567",
+        from: { id: ownerNum + 555 },
+        message: { chat: { id: ownerNum, type: "private" }, message_id: 80 }
+      });
+      assert.ok(pendingUpgrades.has("u1234567"));
+      assert.equal(answers[0].opts.show_alert, true);
+
+      // Owner klik Batal
+      await handleUpgradeFullCallback({
+        id: "uq2",
+        data: "upg:no:u1234567",
+        from: { id: ownerNum },
+        message: { chat: { id: ownerNum, type: "private" }, message_id: 80 }
+      });
+      assert.equal(pendingUpgrades.has("u1234567"), false);
+      assert.equal(answers[1].opts.text, "Upgrade dibatalkan.");
+      assert.ok(sent.length >= 1);
+    } finally {
+      pendingUpgrades.delete("u1234567");
+      ctx.bot = prevBot;
+    }
+  }
 });
 
 test("setup-vps.sh & nroz-cli.sh: tahan skenario PM2, non-root sudo, swap LXC, port 5432, & remotion update", () => {

@@ -18,7 +18,7 @@ curl -fsSL https://raw.githubusercontent.com/cicithvs-web/nroz/main/install.sh |
 | **Full** | ~6–10 menit | Semua fitur Lite + Remotion Video Engine, Live Desktop TigerVNC/noVNC, Voice TTS/Whisper, & Blender (`ghcr.io/cicithvs-web/nroz-sandbox:latest`) |
 
 - **Fail-fast Docker pre-flight:** jika VPS tidak mendukung Docker (mis. OpenVZ/Virtuozzo atau LXC tanpa `nesting=1`), instalasi **otomatis batal bersih** sebelum mengunduh atau mengubah sistem.
-- **Upgrade kapan saja:** dari Lite ke Full cukup jalankan `nroz upgrade-full`.
+- **Upgrade kapan saja:** dari Lite ke Full cukup jalankan `nroz upgrade-full` di server, atau langsung dari Telegram lewat `/upgradefull` (khusus Owner).
 - **Opsi kustom:**
   ```bash
   # Pilih profil & direktori kustom
@@ -266,6 +266,7 @@ Seluruh variabel tersedia di [.env.example](.env.example):
 | `/approve <id>` · `/reject <id>` | Setujui atau cabut akses pengguna berdasarkan Telegram User ID |
 | `/cleanall` | Bersihkan seluruh file workspace lama (> 3 hari) di semua sesi |
 | `/backup` · `/backupfull` · `/restore` | Backup database `.sql`, backup penuh `.tar.gz`, & restore langsung via Telegram |
+| `/upgradefull` | Upgrade server dari profil Lite ke Full langsung lewat bot (konfirmasi tombol + auto-reload) |
 
 ---
 
