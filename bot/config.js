@@ -419,6 +419,91 @@ function removeProvider(rawName) {
   return { removed: name };
 }
 
+/**
+ * Memindahkan satu provider cadangan ke posisi baru (1-based, atau "top"/"bottom"/"up"/"down").
+ * Urutan key di `currentConfig.providers` langsung menentukan urutan kaskade fallback `getModelChain()`.
+ */
+function moveProviderOrder(rawName, targetPos) {
+  const name = normalizeProviderName(rawName);
+  const keys = Object.keys(currentConfig.providers || {});
+  const fromIdx = name ? keys.indexOf(name) : -1;
+  if (fromIdx === -1) {
+    throw new Error(`Provider '${rawName}' tidak ditemukan.`);
+  }
+  if (keys.length <= 1) {
+    return { name, fromOrder: 1, toOrder: 1, order: keys };
+  }
+
+  const posRaw = String(targetPos ?? "").trim().toLowerCase();
+  let toIdx;
+  if (posRaw === "top" || posRaw === "first" || posRaw === "atas") {
+    toIdx = 0;
+  } else if (posRaw === "bottom" || posRaw === "last" || posRaw === "bawah") {
+    toIdx = keys.length - 1;
+  } else if (posRaw === "up" || posRaw === "naik") {
+    toIdx = Math.max(0, fromIdx - 1);
+  } else if (posRaw === "down" || posRaw === "turun") {
+    toIdx = Math.min(keys.length - 1, fromIdx + 1);
+  } else {
+    const num = Number(posRaw);
+    if (!Number.isInteger(num) || num < 1 || num > keys.length) {
+      throw new Error(`Posisi harus angka 1..${keys.length} (atau top/bottom/up/down).`);
+    }
+    toIdx = num - 1;
+  }
+
+  const nextKeys = [...keys];
+  const [picked] = nextKeys.splice(fromIdx, 1);
+  nextKeys.splice(toIdx, 0, picked);
+
+  const nextProviders = {};
+  for (const k of nextKeys) {
+    nextProviders[k] = currentConfig.providers[k];
+  }
+  updateConfig({ providers: nextProviders });
+  return {
+    name,
+    fromOrder: fromIdx + 1,
+    toOrder: toIdx + 1,
+    order: nextKeys
+  };
+}
+
+/**
+ * Menyusun ulang urutan provider sesuai array nama yang diberikan.
+ * Provider lain yang tidak disebut tetap dipertahankan di bagian belakang sesuai urutan sebelumnya.
+ */
+function reorderProviders(orderedNames = []) {
+  const keys = Object.keys(currentConfig.providers || {});
+  if (keys.length === 0) {
+    throw new Error("Belum ada provider cadangan yang terdaftar.");
+  }
+
+  const seen = new Set();
+  const front = [];
+  for (const raw of orderedNames) {
+    const clean = normalizeProviderName(raw);
+    if (!clean || !currentConfig.providers[clean]) {
+      throw new Error(`Provider '${raw}' tidak ditemukan.`);
+    }
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      front.push(clean);
+    }
+  }
+  if (front.length === 0) {
+    throw new Error("Berikan minimal 1 nama provider untuk diurutkan.");
+  }
+
+  const nextKeys = [...front, ...keys.filter((k) => !seen.has(k))];
+  const nextProviders = {};
+  for (const k of nextKeys) {
+    nextProviders[k] = currentConfig.providers[k];
+  }
+  updateConfig({ providers: nextProviders });
+  return { order: nextKeys };
+}
+
 function listProviders() {
   const now = Date.now();
   return Object.entries(currentConfig.providers || {}).map(([name, entry], idx) => {
@@ -674,6 +759,8 @@ module.exports = {
   upsertProvider,
   setProviderFallbackModels,
   removeProvider,
+  moveProviderOrder,
+  reorderProviders,
   updateConfig,
   resetConfig,
   syncConfigFromDb,

@@ -26,7 +26,7 @@ const { getTurnHistoryBudget } = require("./contextBudget");
 const { DSH_VERSION, dshUserAgent, resolveDshApiMode } = require("../lib/dshClient");
 const { replyText, replyRich, startTyping, stopTyping } = require("./send");
 const { sanitizeRichMarkdown } = require("./text");
-const { openFallbackManager, handleFallbackMutationCommand } = require("./fallbackUi");
+const { openFallbackManager, handleFallbackMutationCommand, handleProviderOrderCommand } = require("./fallbackUi");
 const { turnQueue } = require("./turnQueue");
 const { runQueued } = require("./queuedTurn");
 const { getSessionId, checkUserAccess, handleAccessDenied } = require("./access");
@@ -1202,6 +1202,7 @@ function registerCommands(bot) {
           `| :--- | :--- |\n` +
           `| \`/provider add <nama> <baseUrl> <apiKey> [mode] [reasoning]\` | Tambah atau perbarui provider cadangan |\n` +
           `| \`/provider fallback [nama] [model...]\` | Kelola via tombol (pilih provider/hapus) atau tambah +1 model fallback |\n` +
+          `| \`/provider order\` · \`/provider move <nama> <pos>\` | Ubah urutan prioritas provider via tombol ▲/▼ atau langsung pindah posisi |\n` +
           `| \`/provider key <nama> <apiKey>\` | Ganti API Key provider |\n` +
           `| \`/provider url <nama> <baseUrl>\` | Ganti Base URL provider |\n` +
           `| \`/provider mode <nama> <mode>\` | Ubah wire protokol (\`auto\`, \`chat\`, \`anthropic\`, \`codex\`) |\n` +
@@ -1211,7 +1212,7 @@ function registerCommands(bot) {
           `</details>`
       );
       parts.push(
-        `<footer>Ketik /provider fallback (tanpa argumen) untuk pilih provider & hapus model via tombol · pengaturan Default (/setapikey & /setbaseurl) tetap terpisah</footer>`
+        `<footer>Ketik /provider fallback (tanpa argumen) untuk hapus model via tombol · /provider order untuk ubah urutan provider · Default (/setapikey) tetap terpisah</footer>`
       );
       return replyRich(msg, parts.join("\n\n"));
     }
@@ -1275,6 +1276,10 @@ function registerCommands(bot) {
         }
         const rawModels = tokens.slice(2).join(" ").trim();
         return await handleFallbackMutationCommand(msg, "provider", name, rawModels);
+      }
+
+      if (sub === "order" || sub === "reorder" || sub === "move" || sub === "mv" || sub === "pos") {
+        return await handleProviderOrderCommand(msg, tokens.slice(1));
       }
 
       if (sub === "key" || sub === "setkey") {

@@ -18,6 +18,8 @@ const {
   parseFallbackModels,
   listProviders,
   setProviderFallbackModels,
+  moveProviderOrder,
+  reorderProviders,
   isOwner
 } = require("./config");
 const { saveBotConfig } = require("../dbHelper.js");
@@ -443,6 +445,109 @@ async function handleFallbackMutationCommand(msg, scope, providerName, rawArg) {
   return replyRich(msg, view.richText, { reply_markup: { inline_keyboard: view.keyboard } });
 }
 
+function buildProviderOrderView(token, notice = "") {
+  const provs = listProviders();
+  const parts = [`### Urutan Prioritas Provider (${provs.length})`];
+
+  if (provs.length === 0) {
+    parts.push(`> Belum ada provider cadangan terdaftar.`);
+    parts.push(`Tambahkan provider dulu dengan \`/provider add <nama> <baseUrl> <apiKey>\`.`);
+    return { richText: parts.join("\n\n"), keyboard: [] };
+  }
+
+  parts.push(
+    notice
+      ? `> ${notice}`
+      : `> Urutan saat error: **Default → Fallback Default → #1 → #2 → …**`
+  );
+
+  const rows = provs.map((p) => {
+    const st = p.healthy ? "Sehat" : `Cooldown ${p.cooldownSec}s`;
+    const mods = p.models.length
+      ? p.models.map((m, i) => `${i + 1}. \`${escCell(m, 40)}\``).join(" → ")
+      : "_(belum ada model)_";
+    return `| ${p.order} | **${escCell(p.name, 25)}** | ${st} | ${mods} |`;
+  });
+  parts.push(`| # | Provider | Status | Model Fallback |\n| :--- | :--- | :--- | :--- |\n${rows.join("\n")}`);
+
+  if (provs.length < 2) {
+    parts.push(`_Minimal 2 provider untuk mengubah urutan._`);
+    return { richText: parts.join("\n\n"), keyboard: [] };
+  }
+
+  parts.push(
+    `**Cara cepat via teks:** \`/provider move <nama> <posisi>\` _(contoh: \`/provider move ${provs[provs.length - 1].name} 1\`)_`
+  );
+  parts.push(`<footer>Ketuk ▲ / ▼ di bawah untuk menggeser urutan provider · perubahan tersimpan otomatis</footer>`);
+
+  const keyboard = provs.map((p, idx) => [
+    { text: `#${p.order} ${clipBtn(p.name, 20)}`, callback_data: `fb:ordnop:${token}` },
+    idx > 0
+      ? { text: "▲", callback_data: `fb:ordup:${token}:${p.name}` }
+      : { text: "·", callback_data: `fb:ordnop:${token}` },
+    idx < provs.length - 1
+      ? { text: "▼", callback_data: `fb:orddn:${token}:${p.name}` }
+      : { text: "·", callback_data: `fb:ordnop:${token}` }
+  ]);
+  keyboard.push([{ text: "Selesai", callback_data: `fb:done:${token}` }]);
+
+  return { richText: parts.join("\n\n"), keyboard };
+}
+
+async function openProviderOrderManager(msg, notice = "") {
+  pruneExpiredFallbackStates();
+  const token = crypto.randomBytes(4).toString("hex");
+  const state = {
+    scope: "order",
+    providerName: null,
+    selected: new Set(),
+    chatId: msg.chat.id,
+    threadId: msg.message_thread_id || null,
+    createdAt: Date.now()
+  };
+  const view = buildProviderOrderView(token, notice);
+  if (view.keyboard.length > 0) {
+    pendingManagers.set(token, state);
+  }
+  return replyRich(msg, view.richText, view.keyboard.length ? { reply_markup: { inline_keyboard: view.keyboard } } : {});
+}
+
+/**
+ * Menangani `/provider order` & `/provider move`:
+ * - Tanpa argumen: buka panel tombol ▲ / ▼ interaktif.
+ * - `/provider move <nama> <posisi|top|bottom|up|down>`: pindahkan 1 provider langsung.
+ * - `/provider order <nama1> <nama2> ...`: atur urutan sekaligus sesuai daftar nama.
+ */
+async function handleProviderOrderCommand(msg, args = []) {
+  const cleanArgs = (args || []).map((a) => String(a || "").trim()).filter(Boolean);
+  if (cleanArgs.length === 0) {
+    return openProviderOrderManager(msg);
+  }
+
+  try {
+    const posKeywordRe = /^(?:\d+|top|first|atas|bottom|last|bawah|up|naik|down|turun)$/i;
+    let notice = "";
+    if (cleanArgs.length === 2 && posKeywordRe.test(cleanArgs[1])) {
+      const res = moveProviderOrder(cleanArgs[0], cleanArgs[1]);
+      notice =
+        res.fromOrder === res.toOrder
+          ? `Provider **${escCell(res.name, 30)}** sudah berada di posisi **#${res.toOrder}**.`
+          : `Provider **${escCell(res.name, 30)}** dipindah dari **#${res.fromOrder}** ke **#${res.toOrder}**.`;
+    } else {
+      const res = reorderProviders(cleanArgs);
+      notice = `Urutan provider diperbarui: ${res.order.map((n, i) => `**#${i + 1}** \`${escCell(n, 25)}\``).join(" → ")}.`;
+    }
+    try {
+      await saveBotConfig(getConfig());
+    } catch (err) {
+      console.warn("[FallbackUI] Gagal simpan urutan provider ke PostgreSQL:", err.message);
+    }
+    return openProviderOrderManager(msg, notice);
+  } catch (err) {
+    return replyText(msg, `Gagal mengubah urutan provider: ${err.message}`);
+  }
+}
+
 async function replacePanelMessage(query, richText, keyboard) {
   const bot = ctx.bot;
   const chatId = query.message?.chat?.id;
@@ -619,16 +724,46 @@ async function handleFallbackCallback(query) {
     return replacePanelMessage(query, view.richText, view.keyboard);
   }
 
+  if (action === "ordnop") {
+    return bot.answerCallbackQuery(query.id);
+  }
+
+  if (action === "ordup" || action === "orddn") {
+    const provName = String(extra || "").trim().toLowerCase();
+    const dir = action === "ordup" ? "up" : "down";
+    try {
+      const res = moveProviderOrder(provName, dir);
+      try {
+        await saveBotConfig(getConfig());
+      } catch (err) {
+        console.warn("[FallbackUI] Gagal simpan urutan provider ke PostgreSQL:", err.message);
+      }
+      await bot.answerCallbackQuery(query.id, {
+        text: `${res.name}: #${res.fromOrder} → #${res.toOrder}`
+      });
+      const view = buildProviderOrderView(
+        token,
+        `Provider **${escCell(res.name, 30)}** dipindah dari **#${res.fromOrder}** ke **#${res.toOrder}**.`
+      );
+      return replacePanelMessage(query, view.richText, view.keyboard);
+    } catch (err) {
+      return bot.answerCallbackQuery(query.id, { text: err.message, show_alert: true });
+    }
+  }
+
   return bot.answerCallbackQuery(query.id);
 }
 
 module.exports = {
   openFallbackManager,
+  openProviderOrderManager,
   handleFallbackMutationCommand,
+  handleProviderOrderCommand,
   handleFallbackCallback,
   analyzeFallbackAddition,
   computeNextFallbackList,
   buildManagerView,
+  buildProviderOrderView,
   buildDuplicatePromptView,
   pendingManagers,
   pendingAdds

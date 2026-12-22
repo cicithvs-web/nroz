@@ -15,14 +15,19 @@ const ctx = require("../bot/context");
 const {
   OWNER_ID,
   getConfig,
+  getModelChain,
   updateConfig,
   upsertProvider,
   setProviderFallbackModels,
+  moveProviderOrder,
+  reorderProviders,
   clearModelHealthState
 } = require("../bot/config");
 const {
   openFallbackManager,
+  openProviderOrderManager,
   handleFallbackMutationCommand,
+  handleProviderOrderCommand,
   handleFallbackCallback,
   analyzeFallbackAddition,
   pendingManagers,
@@ -228,6 +233,67 @@ test("Fallback UI: pilih provider & hapus multi-select via tombol inline ([ ] ->
     const afterDel = getLastSentPayload(events);
     assert.match(afterDel.markdown, /Berhasil menghapus \*\*2 model\*\*/);
     assert.ok(savedDbCount > 0, "Perubahan harus menyimpan ke saveBotConfig");
+  } finally {
+    pendingAdds.clear();
+    pendingManagers.clear();
+    ctx.bot = prevBot;
+    restoreConfig(snap);
+  }
+});
+
+test("Provider Order: pindah posisi via /provider move, /provider order, tombol ▲/▼, & sinkron ke getModelChain()", async () => {
+  const snap = snapshotConfig();
+  const prevBot = ctx.bot;
+  const { bot, events } = makeMockBot();
+  ctx.bot = bot;
+
+  const ownerNum = Number(OWNER_ID) || 123456;
+  const fakeMsg = { chat: { id: ownerNum, type: "private" }, from: { id: ownerNum } };
+
+  try {
+    updateConfig({ model: "main-m", fallbackModels: ["def-fb"], providers: {} });
+    upsertProvider("p1", { baseUrl: "https://p1.example/v1", apiKey: "sk-p1-1234567890" });
+    setProviderFallbackModels("p1", ["m1"]);
+    upsertProvider("p2", { baseUrl: "https://p2.example/v1", apiKey: "sk-p2-1234567890" });
+    setProviderFallbackModels("p2", ["m2"]);
+    upsertProvider("p3", { baseUrl: "https://p3.example/v1", apiKey: "sk-p3-1234567890" });
+    setProviderFallbackModels("p3", ["m3"]);
+
+    assert.deepEqual(getModelChain(), ["main-m", "def-fb", "p1:m1", "p2:m2", "p3:m3"]);
+
+    // 1. Pindah prov #3 (p3) ke posisi #1 langsung
+    const mv = moveProviderOrder("p3", 1);
+    assert.equal(mv.fromOrder, 3);
+    assert.equal(mv.toOrder, 1);
+    assert.deepEqual(Object.keys(getConfig().providers), ["p3", "p1", "p2"]);
+    assert.deepEqual(getModelChain(), ["main-m", "def-fb", "p3:m3", "p1:m1", "p2:m2"]);
+
+    // 2. Susun urutan penuh via reorderProviders (provider tak disebut tetap di belakang)
+    reorderProviders(["p2"]);
+    assert.deepEqual(Object.keys(getConfig().providers), ["p2", "p3", "p1"]);
+
+    // 3. Perintah teks `/provider move p1 1`
+    await handleProviderOrderCommand(fakeMsg, ["p1", "1"]);
+    assert.deepEqual(Object.keys(getConfig().providers), ["p1", "p2", "p3"]);
+
+    // 4. Panel tombol ▲ / ▼ interaktif
+    await openProviderOrderManager(fakeMsg);
+    const panel = getLastSentPayload(events);
+    assert.match(panel.markdown, /Urutan Prioritas Provider \(3\)/);
+    // Baris p3 (index 2) tombol kolom 1 adalah ▲ (`fb:ordup:<token>:p3`)
+    const upP3Btn = panel.keyboard[2][1];
+    assert.match(upP3Btn.callback_data, /^fb:ordup:[^:]+:p3$/);
+
+    if (OWNER_ID) {
+      await handleFallbackCallback({
+        id: "q-ordup",
+        data: upP3Btn.callback_data,
+        from: { id: ownerNum },
+        message: { chat: { id: ownerNum, type: "private" }, message_id: 401 }
+      });
+      assert.deepEqual(Object.keys(getConfig().providers), ["p1", "p3", "p2"]);
+      assert.deepEqual(getModelChain(), ["main-m", "def-fb", "p1:m1", "p3:m3", "p2:m2"]);
+    }
   } finally {
     pendingAdds.clear();
     pendingManagers.clear();
