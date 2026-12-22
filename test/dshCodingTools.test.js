@@ -317,8 +317,8 @@ test("4. LSP / code_intel Alias, Cursor Position Symbol Lookup, Deferred Tools A
     );
     assert.match(lspDiag, /0 error tipe\/kompilasi/);
 
-    // b) Default tool definitions ramping (~27 builtin core tools), tool berat ditunda hingga relevan
-    assert.ok(CORE_TOOL_DEFINITIONS.length <= 30);
+    // b) Default tool definitions tetap ramping (termasuk tool kontrol Subagent v3), tool berat ditunda hingga relevan
+    assert.ok(CORE_TOOL_DEFINITIONS.length <= 36);
     assert.ok(DEFERRED_TOOL_DEFINITIONS.length >= 18);
 
     const leanNames = new Set(getAllToolDefinitions(sid).map((t) => t.function.name));
