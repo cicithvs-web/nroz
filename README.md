@@ -73,8 +73,12 @@ curl -fsSL https://raw.githubusercontent.com/cicithvs-web/nroz/main/install.sh |
 - Hubungkan beberapa akun WhatsApp sekaligus lewat **QR Code** maupun **Pairing Code** langsung dari Telegram.
 - Setiap chat WhatsApp mendapat isolasi sesi, workspace, memori, dan antrean giliran AI Agent penuh layaknya Telegram.
 
-### 6. Resumable Subagent, Git Worktree Swarm, & Programmatic Tool Calling (`subagentManager.js`, `tools/codeRpc.js`, `tools/processSession.js`)
-- **Resumable Subagents (`resume_id`)**: revisi lanjutan tanpa mengulang konteks dari nol.
+### 6. Subagent v3: DeepSeek Harness Control Plane, Live Swarm Bus, & Git Worktree (`subagentManager.js`, `lib/swarmBoard.js`, `tools/codeRpc.js`)
+- **Dynamic Live Capacity (`MAX_ACTIVE_SUBAGENTS`, default `8` / `0` = unlimited)**: subagent tidak lagi terkunci di angka 4 dan tanpa antrean tersembunyi — bila slot penuh ditolak eksplisit dengan `ACTIVATION_LIMIT_REACHED`.
+- **Async Background Spawn (`background: true`) + 4 Control Tools (`list_agents`, `send_message`, `wait_agent`, `interrupt_agent`)**: luncurkan subagent non-blocking, kirim arahan langsung mid-turn (`<direct-message>`) atau bangunkan subagent idle otomatis, tunggu hasil mode `any`/`all`, dan hentikan 1 subagent selektif tanpa mengganggu saudara lain.
+- **Live Swarm Message Bus (`swarm_post` & `swarm_read` + Auto-Injection `<swarm-updates>`)**: subagent paralel tidak lagi buta satu sama lain — setiap perubahan endpoint/schema (`artifact`), keputusan (`decision`), pertanyaan, atau `blocker` otomatis disuntikkan ke ronde berikutnya subagent saudara!
+- **Unlimited Adaptive Loop + Self-Verification Gate (`verify_command`)**: subagent bebas self-correction panjang (dijaga *Smart Doom-Loop Guard*), dan sebelum pulang otomatis menjalankan `verify_command` — bila gagal, traceback disuapkan balik untuk auto-fix hingga 3× sampai hijau.
+- **Role `planner` & `reviewer` + Compact Resumable Subagents (`resume_id`)**: peran khusus perencana kontrak & auditor lintas-subagent, serta pemangkasan output lama otomatis saat `resume_id` agar lanjutan lebih cepat & hemat token.
 - **Isolated Git Worktree Swarm (`use_worktree: true` + `manage_worktree`)**: branch & worktree paralel di `/workspace/.worktrees/<agentId>` untuk multi-agent coding bebas konflik file.
 - **Mid-Turn Live Steering (`LIVE_STEERING=on`)**: sisipkan arahan baru di tengah giliran maraton tanpa `/stop`.
 - **Interactive PTY (`process_session`) & Programmatic RPC (`execute_code_rpc`)**: eksekusi terminal interaktif (deteksi `[y/N]`, OTP) serta pemanggilan puluhan tool paralel dalam 1 ronde LLM.
@@ -110,6 +114,8 @@ nroz/
 │   ├── dshClient.js                 # Native DeepSeek Harness HTTP/SSE Transport (Messages, Chat, Responses)
 │   ├── v4aPatch.js                  # Parser & executor apply_patch V4A multi-file atomik
 │   ├── toolHooks.js                 # Deterministic PreToolUse / PostToolUse hooks & approval gate
+│   ├── swarmBoard.js                # Live Swarm Message Bus & auto-injection <swarm-updates> antar subagent
+│   ├── profileGuard.js              # Detektor profil Lite/Full, guard fitur Full-only, & runner /upgradefull
 │   ├── pathGuard.js & netGuard.js   # Isolasi path /workspace & proteksi anti-SSRF
 │   └── atomicFile.js, mediaBatcher.js, secretRedactor.js
 ├── bot/

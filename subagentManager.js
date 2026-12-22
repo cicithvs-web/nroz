@@ -1,15 +1,12 @@
 /**
- * subagentManager.js — Sistem Orchestrasi Subagent Mandiri Generasi v2 (Hermes × Antigravity)
+ * subagentManager.js — Sistem Orchestrasi Subagent Mandiri Generasi v3 (DeepSeek Harness `dsh-subagent` × Hermes)
  *
  * Fitur:
- * - Resumable Subagent (`agent_id` / `resume_id` ala Hermes `delegate_tool_resumable.py`):
- *   Lead Agent dapat melanjutkan percakapan/revisi ke subagent yang sama tanpa mengulang konteks dari nol!
- * - Full V4A Coding Tools: Subagent kini memiliki akses penuh ke `apply_patch`, `todo_list`, `process_session`,
- *   `vision_analyze`, dan `extract_document`.
- * - Model Routing (`model_override`): Lead Agent dapat memilih model spesifik per subagent bila diinginkan.
- * - Isolated Git Worktree Swarm (`use_worktree: true` ala Hermes `subagent_worktree.py`):
- *   Membuat branch & git worktree terisolasi (`/workspace/.worktrees/<agent_id>`) agar banyak subagent coder paralel
- *   tidak pernah saling menimpa file!
+ * - Dynamic Live Capacity (`MAX_ACTIVE_SUBAGENTS`, default 8, 0 = unlimited) dengan penolakan eksplisit `ACTIVATION_LIMIT_REACHED`.
+ * - Async / Non-Blocking Background Spawn (`background: true`) + 4 Tool Kontrol Hidup ala `tool-subagent-control`:
+ *   `list_agents`, `send_message` (direct mid-turn `<direct-message>` + auto-wake idle), `wait_agent` (`any`|`all`), `interrupt_agent`.
+ * - Live Swarm Message Bus (`swarm_post`/`swarm_read` + auto-injection `<swarm-updates>`) & Self-Verification Gate (`verify_command`).
+ * - Resumable Subagent (`agent_id` / `resume_id`), Full Coding/LSP Tools, Model Routing, & Isolated Git Worktree Swarm.
  */
 
 const path = require("path");
@@ -25,6 +22,13 @@ const { createContextTracker } = require("./bot/contextBudget");
 const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./bot/midTurnCompressor");
 const { discoverRepoInstructions } = require("./workspaceMemoryManager");
 const { writeTextAtomic } = require("./lib/atomicFile");
+const {
+  registerSwarmMember,
+  updateSwarmMember,
+  finishSwarmMember,
+  getLatestSwarmSeq,
+  formatSwarmDeltaForAgent
+} = require("./lib/swarmBoard");
 
 const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   // DeepSeek Harness Coding Tools
@@ -41,6 +45,11 @@ const SUBAGENT_ALLOWED_TOOL_NAMES = new Set([
   "job_kill",
   "todo_write",
   "tool_search",
+  // Live Swarm Message Bus & Direct Agent Messaging (komunikasi antar-subagent & Lead)
+  "swarm_post",
+  "swarm_read",
+  "list_agents",
+  "send_message",
   // Backward-compatible & Specialist Subagent Tools
   "run_command",
   "check_command_output",
@@ -83,6 +92,8 @@ const SUBAGENT_PARALLEL_SAFE_TOOLS = new Set([
   "lsp",
   "job_list",
   "tool_search",
+  "swarm_read",
+  "list_agents",
   "file_read",
   "file_list",
   "code_search",
@@ -99,11 +110,93 @@ const SUBAGENT_PARALLEL_SAFE_TOOLS = new Set([
 
 /** Penyimpanan riwayat subagent yang bisa di-resume: agentId -> state */
 const resumableSubagents = new Map();
+/** Registry live handle subagent ala DeepSeek Harness (`dsh-subagent`): agentId -> handle */
+const liveSubagents = new Map();
 /** Kunci konkurensi agar resume_id yang sama tidak dieksekusi paralel bersamaan. */
 const activeSubagentIds = new Set();
 const MAX_STORED_SUBAGENTS = 40;
 const SUBAGENT_TTL_MS = 6 * 3600 * 1000;
-const DEFAULT_SUBAGENT_TIMEOUT_MS = Number(process.env.SUBAGENT_TIMEOUT_MS) || 10 * 60 * 1000;
+const DEFAULT_MAX_ACTIVE_SUBAGENTS = 8;
+const DEFAULT_SUBAGENT_TIMEOUT_MS = Number(process.env.SUBAGENT_TIMEOUT_MS) || 15 * 60 * 1000;
+const DEFAULT_SUBAGENT_MAX_ROUNDS =
+  process.env.SUBAGENT_MAX_ROUNDS !== undefined && process.env.SUBAGENT_MAX_ROUNDS !== ""
+    ? Number(process.env.SUBAGENT_MAX_ROUNDS)
+    : 0; // 0 = unlimited adaptif (dikendalikan Doom-Loop Guard + timeout)
+const MAX_VERIFY_RETRIES = 3;
+
+/**
+ * Kapasitas maksimal subagent aktif bersamaan per sesi (ala DeepSeek Harness `maxActiveSubagents: 8`).
+ * Dapat dikonfigurasi lewat env `MAX_ACTIVE_SUBAGENTS` (`0` / `unlimited` = tanpa batas).
+ */
+function getMaxActiveSubagents() {
+  const raw = process.env.MAX_ACTIVE_SUBAGENTS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_MAX_ACTIVE_SUBAGENTS;
+  }
+  const lower = String(raw).trim().toLowerCase();
+  if (lower === "0" || lower === "unlimited" || lower === "infinity" || lower === "inf") {
+    return Infinity;
+  }
+  const n = Number(lower);
+  if (!Number.isFinite(n)) return DEFAULT_MAX_ACTIVE_SUBAGENTS;
+  if (n <= 0) return Infinity;
+  return Math.max(1, Math.floor(n));
+}
+
+function formatMaxActiveLabel(maxActive = getMaxActiveSubagents()) {
+  return Number.isFinite(maxActive) ? String(maxActive) : "unlimited";
+}
+
+function pruneLiveSubagents() {
+  const now = Date.now();
+  for (const [id, h] of liveSubagents.entries()) {
+    if (h.status !== "running" && now - (h.finishedAt || h.updatedAt || h.startedAt) > SUBAGENT_TTL_MS) {
+      liveSubagents.delete(id);
+    }
+  }
+  const maxEntries = MAX_STORED_SUBAGENTS * 2;
+  if (liveSubagents.size > maxEntries) {
+    for (const [id, h] of liveSubagents.entries()) {
+      if (liveSubagents.size <= maxEntries) break;
+      if (h.status !== "running") liveSubagents.delete(id);
+    }
+  }
+}
+
+function countActiveSubagents(sessionId) {
+  const sid = String(sessionId || "default");
+  let count = 0;
+  for (const h of liveSubagents.values()) {
+    if (String(h.sessionId) === sid && h.status === "running" && !h.interruptedByLead) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function formatDurationShort(ms) {
+  const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m${s ? `${s}s` : ""}`;
+}
+
+function formatDirectInboxBlock(inboxItems = []) {
+  if (!Array.isArray(inboxItems) || inboxItems.length === 0) return "";
+  const lines = inboxItems.map((item) => {
+    const sender = item.fromRole && item.fromId && item.fromId !== item.fromRole
+      ? `${item.fromRole} (${item.fromId})`
+      : item.fromRole || item.fromId || "lead";
+    return `- [dari ${sender}]: ${item.message}`;
+  });
+  return (
+    `<direct-message>\n` +
+    `[Pesan langsung masuk saat kamu sedang bekerja — perhatikan dan ikuti instruksi ini pada langkahmu sekarang:]\n` +
+    `${lines.join("\n")}\n` +
+    `</direct-message>`
+  );
+}
 
 function getSubagentDiskPath(sessionId, agentId) {
   const g = resolveInWorkspace(`/workspace/.memory/subagents/${agentId}.json`, sessionId);
@@ -817,10 +910,33 @@ function getSubagentSystemPrompt(role, roleDescription = null, worktreeInfo = nu
     wtBlock +
     "\nATURAN MUTLAK:\n" +
     "1. Kerjakan tugas secara mandiri dan tuntas menggunakan tools DeepSeek Harness (glob/grep/code_intel untuk eksplorasi, read sebelum mengedit, edit / apply_patch untuk bedah kode, bash + job_output untuk eksekusi & tes, serta todo_list untuk tugas multi-langkah).\n" +
-    "2. Jangan pernah menulis placeholder seperti '// TODO' atau '// tambahkan di sini'. Tulis kode/konten yang lengkap dan jalankan code_intel(diagnostics) / bash test sebelum melapor.\n" +
-    "3. Setelah tugas selesai tuntas, berikan laporan akhir yang padat, jelas, dan faktual tentang apa yang telah kamu kerjakan (file yang dibuat, status pengujian, dan instruksi selanjutnya untuk Lead Agent).\n";
+    "2. KOORDINASI SWARM & PESAN LANGSUNG (`swarm_post`, `swarm_read`, `list_agents`, `send_message`): Kamu TIDAK bekerja sendiri secara buta. Jika kamu membuat/mengubah endpoint, tipe/schema, export penting, keputusan arsitektur, atau menemukan blocker yang relevan bagi subagent lain / Lead, SEGERA umumkan lewat `swarm_post` (`kind: 'artifact' | 'decision' | 'question' | 'blocker'`) atau kirim langsung ke saudara tertentu lewat `send_message`. Jika blok `<swarm-updates>` atau `<direct-message>` muncul di percakapanmu, SEGERA ikuti pembaruan/arahan tersebut!\n" +
+    "3. Jangan pernah menulis placeholder seperti '// TODO' atau '// tambahkan di sini'. Tulis kode/konten lengkap, jalankan `code_intel(diagnostics)` & tes nyata (unit test / smoke test runtime), dan perbaiki sendiri bila masih ada error sebelum melapor.\n" +
+    "4. Setelah tugas benar-benar tuntas dan terverifikasi, berikan laporan akhir yang padat, jelas, dan faktual (file diubah, hasil pengujian/verifikasi, serta catatan antarmuka/tindak lanjut untuk Lead Agent).\n";
 
   const lower = cleanRole.toLowerCase();
+
+  if (lower === "planner" || lower === "architect") {
+    return (
+      base +
+      "\nPeran Spesialis: PLANNER / ARCHITECT (Deep Planning & Contract Designer)\n" +
+      "Fokus utamamu adalah membedah struktur kode aktual di repo terlebih dahulu (JANGAN berasumsi tanpa baca file!), " +
+      "memetakan dependensi, merancang kontrak antarmuka (schema, endpoint, nama simbol, file ownership) yang anti-konflik, " +
+      "memposting kontrak kunci ke `swarm_post(kind='decision')`, dan menyusun rencana bertahap lengkap dengan `verify_command` terukur untuk setiap sub-tugas." +
+      (roleDescription ? `\n\nInstruksi Khusus Peran:\n${roleDescription.trim()}` : "")
+    );
+  }
+
+  if (lower === "reviewer" || lower === "code_reviewer") {
+    return (
+      base +
+      "\nPeran Spesialis: REVIEWER (Cross-Agent Code & Contract Auditor)\n" +
+      "Fokus utamamu adalah memeriksa diff, membaca `swarm_read` untuk mencocokkan antarmuka lintas-subagent, " +
+      "menjalankan `code_intel(diagnostics)` & tes integrasi, menemukan bug/edge-case/mismatch nama field, " +
+      "dan melaporkan temuan spesifik lengkap dengan baris kode serta perbaikan konkret (atau memposting `blocker` ke `swarm_post`)." +
+      (roleDescription ? `\n\nInstruksi Khusus Peran:\n${roleDescription.trim()}` : "")
+    );
+  }
 
   if (lower === "coder" || lower === "builder" || lower === "programmer" || lower === "software engineer") {
     return (
@@ -901,24 +1017,30 @@ async function runSubagent({
   modelOverride = null,
   useWorktree = false,
   worktreeRepo = "/workspace/work",
+  verifyCommand = null,
+  verifyCwd = null,
+  swarmId = null,
   sessionId = "default",
   chatId = null,
   threadId = null,
   bot = null,
-  maxRounds = 50,
+  maxRounds = DEFAULT_SUBAGENT_MAX_ROUNDS,
   timeoutMs = DEFAULT_SUBAGENT_TIMEOUT_MS,
   client,
   model,
   onProgress,
   shouldAbort = null,
   executeTool,
-  allToolDefinitions = []
+  allToolDefinitions = [],
+  background = false,
+  _preallocatedHandle = null
 }) {
   if (!task || typeof task !== "string" || !task.trim()) {
     throw new Error("Instruksi tugas (task) untuk subagent wajib diisi.");
   }
 
   pruneResumableSubagents();
+  pruneLiveSubagents();
 
   let activeClient = client;
   let activeModel = (modelOverride && String(modelOverride).trim()) || model;
@@ -928,12 +1050,36 @@ async function runSubagent({
     activeModel = activeModel || fallback.model;
   }
 
+  let cleanRole = String(role || "general").trim();
+
+  // DeepSeek Harness `dsh-subagent` Live Active-Slot Enforcement (tolak eksplisit tanpa hidden queue)
+  if (!_preallocatedHandle) {
+    const maxActive = getMaxActiveSubagents();
+    const activeNow = countActiveSubagents(sessionId);
+    if (activeNow >= maxActive) {
+      return {
+        success: false,
+        code: "ACTIVATION_LIMIT_REACHED",
+        agentId: null,
+        resumed: false,
+        role: cleanRole,
+        model: activeModel,
+        activeCount: activeNow,
+        maxActive,
+        report:
+          `❌ ACTIVATION_LIMIT_REACHED: Slot subagent aktif penuh (${activeNow}/${formatMaxActiveLabel(maxActive)}). ` +
+          `Gunakan \`list_agents\` untuk memeriksa agen aktif, \`wait_agent\` untuk menunggu yang selesai, ` +
+          `atau \`interrupt_agent\` untuk menghentikan agen yang tidak lagi diperlukan.`,
+        roundsUsed: 0
+      };
+    }
+  }
+
   const allowedTools = allToolDefinitions.filter(
     (t) => t.type === "function" && SUBAGENT_ALLOWED_TOOL_NAMES.has(t.function?.name)
   );
 
   let agentId = null;
-  let cleanRole = String(role || "general").trim();
   let currentMessages = [];
   let worktreeInfo = null;
   let resumed = false;
@@ -947,7 +1093,7 @@ async function runSubagent({
       if (saved) resumableSubagents.set(cleanResumeId, saved);
     }
     if (saved && String(saved.sessionId) === String(sessionId)) {
-      if (activeSubagentIds.has(saved.agentId)) {
+      if (activeSubagentIds.has(saved.agentId) && (!_preallocatedHandle || _preallocatedHandle.agentId !== saved.agentId)) {
         return {
           success: false,
           agentId: saved.agentId,
@@ -955,7 +1101,7 @@ async function runSubagent({
           role: saved.role || cleanRole,
           model: activeModel,
           worktree: saved.worktreeInfo ? saved.worktreeInfo.sandboxWorktreePath : null,
-          report: `❌ Subagent '${saved.agentId}' sedang aktif berjalan di tugas lain. Tunggu selesai sebelum melakukan resume_id yang sama.`,
+          report: `❌ Subagent '${saved.agentId}' sedang aktif berjalan di tugas lain. Gunakan \`send_message\` untuk mengirim arahan langsung saat berjalan, atau tunggu selesai sebelum melakukan resume_id yang sama.`,
           roundsUsed: 0
         };
       }
@@ -969,12 +1115,14 @@ async function runSubagent({
         ...saved.messages,
         { role: "user", content: `Instruksi lanjutan / revisi:\n\n${task.trim()}` }
       ];
+      // Compact Resume: pangkas output tool lama yang gemuk agar resume cepat & hemat token
+      pruneToolOutputsBatchCacheSafe(currentMessages);
       resumed = true;
     }
   }
 
   if (!agentId) {
-    agentId = `sub_${crypto.randomBytes(3).toString("hex")}`;
+    agentId = _preallocatedHandle?.agentId || `sub_${crypto.randomBytes(3).toString("hex")}`;
     if (useWorktree) {
       worktreeInfo = prepareIsolatedWorktree(sessionId, agentId, worktreeRepo);
     }
@@ -991,24 +1139,99 @@ async function runSubagent({
   }
 
   const parsedMax = Number(maxRounds);
-  const safeMaxRounds = parsedMax === 0 ? Infinity : Math.max(1, Math.min(parsedMax || 50, 300));
+  const safeMaxRounds =
+    maxRounds === undefined || maxRounds === null || parsedMax === 0
+      ? Infinity
+      : Math.max(1, Math.min(parsedMax, 300));
+  const cleanVerifyCmd = verifyCommand ? String(verifyCommand).trim() : "";
+  const effectiveVerifyCwd =
+    verifyCwd || (worktreeInfo ? worktreeInfo.sandboxWorktreePath : worktreeRepo || "/workspace/work");
+  let verifyAttempts = 0;
+  let verifySummary = "";
+  let lastSwarmSeq = swarmId ? 0 : getLatestSwarmSeq(sessionId);
+
   const subDoomGuard = createDoomLoopTracker({ warnThreshold: 3, abortThreshold: 6 });
   const contextTracker = createContextTracker(activeModel);
   let finalReport = "";
   let roundsUsed = 0;
 
   console.log(
-    `[Subagent: ${cleanRole} (${agentId}${resumed ? ", RESUMED" : ""})] Memulai tugas untuk sesi ${sessionId} (model: ${activeModel}, maks ${Number.isFinite(safeMaxRounds) ? safeMaxRounds : "unlimited"} langkah)...`
+    `[Subagent: ${cleanRole} (${agentId}${resumed ? ", RESUMED" : ""}${background ? ", BG" : ""})] Memulai tugas untuk sesi ${sessionId} (model: ${activeModel}, maks ${Number.isFinite(safeMaxRounds) ? safeMaxRounds : "unlimited"} langkah${cleanVerifyCmd ? `, verify: ${cleanVerifyCmd.slice(0, 60)}` : ""})...`
   );
 
   const subSessionScope = `${sessionId}__${agentId}`;
   activeSubagentIds.add(agentId);
 
-  const subAbort = new AbortController();
+  const subAbort = _preallocatedHandle?.abortController || new AbortController();
+  const handle = _preallocatedHandle || {
+    agentId,
+    sessionId: String(sessionId),
+    role: cleanRole,
+    roleDescription,
+    taskPreview: String(task || "").replace(/\s+/g, " ").trim().slice(0, 140),
+    swarmId: swarmId || null,
+    model: activeModel,
+    worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
+    status: "running",
+    background: Boolean(background),
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    finishedAt: null,
+    roundsUsed: 0,
+    currentStep: "starting",
+    inbox: [],
+    abortController: subAbort,
+    interruptedByLead: false,
+    interruptReason: "",
+    promise: null,
+    result: null,
+    lastCtx: null
+  };
+  handle.agentId = agentId;
+  handle.sessionId = String(sessionId);
+  handle.role = cleanRole;
+  handle.roleDescription = roleDescription || handle.roleDescription || null;
+  handle.taskPreview = String(task || "").replace(/\s+/g, " ").trim().slice(0, 140);
+  handle.swarmId = swarmId || handle.swarmId || null;
+  handle.model = activeModel;
+  handle.worktree = worktreeInfo ? worktreeInfo.sandboxWorktreePath : null;
+  handle.status = "running";
+  handle.background = Boolean(background);
+  handle.updatedAt = Date.now();
+  handle.finishedAt = null;
+  handle.result = null;
+  handle.lastCtx = {
+    chatId,
+    threadId,
+    bot,
+    client: activeClient,
+    model: activeModel,
+    shouldAbort,
+    onProgress,
+    executeTool,
+    allToolDefinitions,
+    worktreeRepo,
+    verifyCommand: cleanVerifyCmd || null,
+    verifyCwd: verifyCwd || null
+  };
+  liveSubagents.set(agentId, handle);
+
+  registerSwarmMember(sessionId, {
+    agentId,
+    role: cleanRole,
+    swarmId,
+    worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
+    taskPreview: task
+  });
+
   let abortedByTimeout = false;
   let abortedByDoomLoop = false;
   let doomLoopReason = "";
-  const isAborted = () => subAbort.signal.aborted || (typeof shouldAbort === "function" && Boolean(shouldAbort()));
+  let finalResult = null;
+  const isAborted = () =>
+    subAbort.signal.aborted ||
+    Boolean(handle.interruptedByLead) ||
+    (typeof shouldAbort === "function" && Boolean(shouldAbort()));
 
   const wallTimer =
     Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
@@ -1031,6 +1254,21 @@ async function runSubagent({
         }, 250)
       : null;
 
+  const persistSubagentState = () => {
+    const savedState = {
+      agentId,
+      sessionId: String(sessionId),
+      role: cleanRole,
+      roleDescription,
+      messages: currentMessages,
+      originalToolOutputs,
+      worktreeInfo,
+      updatedAt: Date.now()
+    };
+    resumableSubagents.set(agentId, savedState);
+    saveSubagentStateToDisk(savedState);
+  };
+
   try {
   for (let round = 1; round <= safeMaxRounds; round++) {
     if (isAborted()) {
@@ -1038,8 +1276,28 @@ async function runSubagent({
         console.warn(`[Subagent: ${cleanRole} (${agentId})] Melebihi batas waktu (${Math.round(Number(timeoutMs) / 1000)}s).`);
         break;
       }
+      if (handle.interruptedByLead) {
+        const reason = handle.interruptReason || "dihentikan oleh Lead Agent";
+        console.log(`[Subagent: ${cleanRole} (${agentId})] Dihentikan secara selektif (interrupt_agent): ${reason}`);
+        persistSubagentState();
+        finishSwarmMember(sessionId, agentId, { status: "aborted", summary: `Interrupted: ${reason}`.slice(0, 140) });
+        finalResult = {
+          success: false,
+          interrupted: true,
+          agentId,
+          resumed,
+          role: cleanRole,
+          model: activeModel,
+          worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
+          report: `🛑 Subagent ${cleanRole} (${agentId}) dihentikan oleh Lead Agent (${reason}).`,
+          roundsUsed
+        };
+        return finalResult;
+      }
       console.log(`[Subagent: ${cleanRole} (${agentId})] Dihentikan karena giliran utama dibatalkan (/stop).`);
-      return {
+      persistSubagentState();
+      finishSwarmMember(sessionId, agentId, { status: "aborted", summary: "Dibatalkan pengguna (/stop)" });
+      finalResult = {
         success: false,
         cancelled: true,
         agentId,
@@ -1050,9 +1308,33 @@ async function runSubagent({
         report: `🛑 Subagent ${cleanRole} (${agentId}) dihentikan karena tugas utama dibatalkan pengguna.`,
         roundsUsed
       };
+      return finalResult;
     }
 
     roundsUsed = round;
+    handle.roundsUsed = round;
+    handle.updatedAt = Date.now();
+
+    // Direct Inbox Mid-Turn Delivery (`send_message` -> `<direct-message>`)
+    if (handle.inbox.length > 0) {
+      const queued = handle.inbox.splice(0, handle.inbox.length);
+      const directBlock = formatDirectInboxBlock(queued);
+      if (directBlock) {
+        currentMessages.push({ role: "user", content: directBlock });
+      }
+    }
+
+    // Live Swarm Auto-Injection: suntikkan pembaruan baru dari saudara/Lead sebelum ronde LLM ini
+    const swarmDelta = formatSwarmDeltaForAgent(sessionId, {
+      sinceId: lastSwarmSeq,
+      selfAgentId: agentId,
+      selfRole: cleanRole
+    });
+    if (swarmDelta.count > 0 && swarmDelta.block) {
+      lastSwarmSeq = swarmDelta.nextSeq;
+      currentMessages.push({ role: "user", content: swarmDelta.block });
+    }
+
     contextTracker.setModel(resolveModelTarget(activeModel).modelName || activeModel);
     contextTracker.noteRequest(estimateMessagesChars(currentMessages));
 
@@ -1080,14 +1362,55 @@ async function runSubagent({
       );
       if (res && res._usedModel) {
         activeModel = res._usedModel;
+        handle.model = activeModel;
         contextTracker.setModel(resolveModelTarget(activeModel).modelName || activeModel);
       }
       if (res && res.usage) {
         contextTracker.noteUsage(res.usage);
       }
     } catch (apiErr) {
+      if (handle.interruptedByLead) {
+        const reason = handle.interruptReason || "dihentikan oleh Lead Agent";
+        console.log(`[Subagent: ${cleanRole} (${agentId})] Dihentikan saat menunggu LLM (interrupt_agent): ${reason}`);
+        persistSubagentState();
+        finishSwarmMember(sessionId, agentId, { status: "aborted", summary: `Interrupted: ${reason}`.slice(0, 140) });
+        finalResult = {
+          success: false,
+          interrupted: true,
+          agentId,
+          resumed,
+          role: cleanRole,
+          model: activeModel,
+          worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
+          report: `🛑 Subagent ${cleanRole} (${agentId}) dihentikan oleh Lead Agent (${reason}).`,
+          roundsUsed
+        };
+        return finalResult;
+      }
+      if (abortedByTimeout) {
+        console.warn(`[Subagent: ${cleanRole} (${agentId})] Timeout saat menunggu LLM.`);
+        break;
+      }
+      if (isAborted()) {
+        persistSubagentState();
+        finishSwarmMember(sessionId, agentId, { status: "aborted", summary: "Dibatalkan pengguna (/stop)" });
+        finalResult = {
+          success: false,
+          cancelled: true,
+          agentId,
+          resumed,
+          role: cleanRole,
+          model: activeModel,
+          worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
+          report: `🛑 Subagent ${cleanRole} (${agentId}) dihentikan karena tugas utama dibatalkan pengguna.`,
+          roundsUsed
+        };
+        return finalResult;
+      }
       console.error(`[Subagent: ${cleanRole}] Gagal memanggil LLM pada langkah ${round}:`, apiErr.message);
-      return {
+      persistSubagentState();
+      finishSwarmMember(sessionId, agentId, { status: "aborted", summary: `API Error: ${apiErr.message}`.slice(0, 140) });
+      finalResult = {
         success: false,
         agentId,
         resumed,
@@ -1096,6 +1419,7 @@ async function runSubagent({
         report: `❌ Subagent ${cleanRole} (${agentId}) mengalami kendala API LLM: ${apiErr.message}`,
         roundsUsed
       };
+      return finalResult;
     }
 
     const choice = res.choices[0];
@@ -1107,13 +1431,75 @@ async function runSubagent({
     const toolCalls = message?.tool_calls || [];
 
     if (!toolCalls || toolCalls.length === 0) {
-      finalReport = assistantContent || "(Subagent menyelesaikan tugas tanpa catatan teks tambahan)";
+      const candidateReport = assistantContent || "(Subagent menyelesaikan tugas tanpa catatan teks tambahan)";
       currentMessages.push({
         role: "assistant",
-        content: finalReport,
+        content: candidateReport,
         ...(assistantReasoning ? { reasoning_content: assistantReasoning } : {}),
         ...(assistantReasoningSignature ? { reasoning_signature: assistantReasoningSignature } : {})
       });
+
+      // Jika ada direct message baru masuk saat LLM menyusun jawaban akhir, lanjutkan 1 ronde agar tidak terlewat!
+      if (handle.inbox.length > 0 && !isAborted()) {
+        continue;
+      }
+
+      // Self-Verification Gate: jalankan `verify_command` otomatis sebelum subagent diizinkan pulang!
+      if (cleanVerifyCmd && verifyAttempts < MAX_VERIFY_RETRIES && !isAborted()) {
+        verifyAttempts++;
+        handle.currentStep = `verifikasi otomatis #${verifyAttempts}: ${cleanVerifyCmd.slice(0, 80)}`;
+        handle.updatedAt = Date.now();
+        updateSwarmMember(sessionId, agentId, {
+          currentStep: handle.currentStep
+        });
+        let verifyOut = "";
+        let verifyPassed = false;
+        try {
+          const vArgs = worktreeInfo
+            ? scopeToolArgsToWorktree("bash", { command: cleanVerifyCmd, workdir: effectiveVerifyCwd, description: `Auto-verify #${verifyAttempts}` }, worktreeInfo)
+            : { command: cleanVerifyCmd, workdir: effectiveVerifyCwd, description: `Auto-verify #${verifyAttempts}` };
+          verifyOut = String(
+            await executeTool("bash", vArgs, {
+              sessionId,
+              chatId,
+              threadId,
+              bot,
+              client: activeClient,
+              model: activeModel,
+              subagentId: agentId,
+              subagentRole: cleanRole,
+              swarmId,
+              shouldAbort: isAborted
+            })
+          );
+          const exitMatch = verifyOut.match(/\[exit code:\s*(\d+)\]/i);
+          const exitCode = exitMatch ? Number(exitMatch[1]) : null;
+          verifyPassed = !isSubagentFailedResult(verifyOut) && (exitCode === null || exitCode === 0);
+        } catch (vErr) {
+          verifyOut = `❌ Error menjalankan verify_command: ${vErr.message}`;
+          verifyPassed = false;
+        }
+
+        if (!verifyPassed) {
+          console.warn(
+            `[Subagent Verify Gate: ${cleanRole} (${agentId})] Percobaan ${verifyAttempts}/${MAX_VERIFY_RETRIES} GAGAL — memicu self-correction...`
+          );
+          currentMessages.push({
+            role: "user",
+            content:
+              `[AUTO-VERIFICATION GATE GAGAL — Percobaan ${verifyAttempts}/${MAX_VERIFY_RETRIES}]\n` +
+              `Perintah verifikasi \`${cleanVerifyCmd}\` di \`${effectiveVerifyCwd}\` GAGAL sebelum kamu pulang:\n\n` +
+              `${verifyOut.slice(0, 3500)}\n\n` +
+              `JANGAN melapor selesai dulu! Baca akar error/traceback di atas, perbaiki bug di kodemu sekarang, lalu uji ulang sampai hijau.`
+          });
+          continue;
+        }
+
+        verifySummary = `\n\n✅ **Auto-Verify Lulus** (\`${cleanVerifyCmd}\`, percobaan #${verifyAttempts})`;
+        console.log(`[Subagent Verify Gate: ${cleanRole} (${agentId})] ✅ LULUS pada percobaan #${verifyAttempts}!`);
+      }
+
+      finalReport = candidateReport;
       console.log(`[Subagent: ${cleanRole} (${agentId})] ✅ Tugas selesai pada langkah ${round}!`);
       break;
     }
@@ -1176,6 +1562,16 @@ async function runSubagent({
       try {
         // Isolasi todo_list / todo_write subagent agar tidak menimpa todo_list Lead Agent
         const effectiveSid = fnName === "todo_list" || fnName === "todo_write" ? subSessionScope : sessionId;
+        const touchedPath = fnArgs?.file_path || fnArgs?.filePath || fnArgs?.path || null;
+        const stepLabel = `${fnName}${touchedPath ? ` (${String(touchedPath).slice(0, 60)})` : ""}`;
+        handle.currentStep = stepLabel;
+        handle.updatedAt = Date.now();
+        updateSwarmMember(sessionId, agentId, {
+          currentStep: stepLabel,
+          ...(touchedPath && ["write", "edit", "file_write", "file_edit", "apply_patch"].includes(fnName)
+            ? { fileTouched: touchedPath }
+            : {})
+        });
         toolResult = await executeTool(fnName, fnArgs, {
           sessionId: effectiveSid,
           chatId,
@@ -1183,6 +1579,9 @@ async function runSubagent({
           bot,
           client: activeClient,
           model: activeModel,
+          subagentId: agentId,
+          subagentRole: cleanRole,
+          swarmId,
           shouldAbort: isAborted
         });
       } catch (execErr) {
@@ -1293,22 +1692,15 @@ async function runSubagent({
     }
   }
 
-  const savedState = {
-    agentId,
-    sessionId: String(sessionId),
-    role: cleanRole,
-    roleDescription,
-    messages: currentMessages,
-    originalToolOutputs,
-    worktreeInfo,
-    updatedAt: Date.now()
-  };
-  resumableSubagents.set(agentId, savedState);
-  saveSubagentStateToDisk(savedState);
+  persistSubagentState();
 
   const wtSummary = summarizeWorktreeStatus(worktreeInfo);
+  finishSwarmMember(sessionId, agentId, {
+    status: !abortedByDoomLoop && !abortedByTimeout ? "done" : "aborted",
+    summary: finalReport.slice(0, 140)
+  });
 
-  return {
+  finalResult = {
     success: !abortedByDoomLoop && !abortedByTimeout,
     doomLooped: abortedByDoomLoop,
     timedOut: abortedByTimeout,
@@ -1317,22 +1709,185 @@ async function runSubagent({
     role: cleanRole,
     model: activeModel,
     worktree: worktreeInfo ? worktreeInfo.sandboxWorktreePath : null,
-    report: `${finalReport}${wtSummary}`,
+    verifyAttempts,
+    report: `${finalReport}${verifySummary}${wtSummary}`,
     roundsUsed
   };
+  return finalResult;
   } finally {
     if (wallTimer) clearTimeout(wallTimer);
     if (abortPollTimer) clearInterval(abortPollTimer);
     activeSubagentIds.delete(agentId);
+    handle.finishedAt = Date.now();
+    handle.updatedAt = handle.finishedAt;
+    handle.roundsUsed = roundsUsed;
+    handle.result = finalResult;
+    if (handle.interruptedByLead || finalResult?.interrupted) {
+      handle.status = "interrupted";
+      handle.currentStep = "interrupted";
+    } else if (finalResult?.cancelled) {
+      handle.status = "cancelled";
+      handle.currentStep = "cancelled";
+    } else if (abortedByTimeout || finalResult?.timedOut) {
+      handle.status = "timed_out";
+      handle.currentStep = "timed_out";
+    } else if (abortedByDoomLoop || finalResult?.doomLooped) {
+      handle.status = "doom_looped";
+      handle.currentStep = "doom_looped";
+    } else if (finalResult && finalResult.success) {
+      handle.status = "done";
+      handle.currentStep = "done";
+    } else {
+      handle.status = "error";
+      handle.currentStep = "error";
+    }
   }
 }
 
-const MAX_PARALLEL_SUBAGENTS = 4;
+const MAX_PARALLEL_SUBAGENTS = DEFAULT_MAX_ACTIVE_SUBAGENTS;
+
+/**
+ * Meluncurkan subagent secara non-blocking (background) ala DeepSeek Harness `dsh-subagent`.
+ * Slot kapasitas dicadangkan sinkron sebelum fungsi kembali sehingga panggilan beruntun tetap aman.
+ */
+function spawnBackgroundSubagent(opts = {}) {
+  const sessionId = String(opts.sessionId || "default");
+  const cleanRole = String(opts.role || "general").trim();
+  if (!opts.task || typeof opts.task !== "string" || !opts.task.trim()) {
+    return {
+      ok: false,
+      code: "INVALID_TASK",
+      error: "Instruksi tugas (task) untuk subagent wajib diisi."
+    };
+  }
+
+  pruneResumableSubagents();
+  pruneLiveSubagents();
+
+  const maxActive = getMaxActiveSubagents();
+  const activeNow = countActiveSubagents(sessionId);
+  if (activeNow >= maxActive) {
+    return {
+      ok: false,
+      code: "ACTIVATION_LIMIT_REACHED",
+      activeCount: activeNow,
+      maxActive,
+      error:
+        `ACTIVATION_LIMIT_REACHED: Slot subagent aktif penuh (${activeNow}/${formatMaxActiveLabel(maxActive)}). ` +
+        `Gunakan \`list_agents\`, \`wait_agent\`, atau \`interrupt_agent\` terlebih dahulu.`
+    };
+  }
+
+  let agentId = null;
+  let effectiveRole = cleanRole;
+  let resumed = false;
+  const cleanResumeId = opts.resumeId ? String(opts.resumeId).trim() : "";
+  if (cleanResumeId) {
+    let saved = resumableSubagents.get(cleanResumeId);
+    if (!saved) {
+      saved = loadSubagentStateFromDisk(sessionId, cleanResumeId);
+      if (saved) resumableSubagents.set(cleanResumeId, saved);
+    }
+    if (saved && String(saved.sessionId) === sessionId) {
+      if (activeSubagentIds.has(saved.agentId)) {
+        return {
+          ok: false,
+          code: "AGENT_ALREADY_RUNNING",
+          agentId: saved.agentId,
+          error: `Subagent '${saved.agentId}' sedang aktif berjalan. Gunakan \`send_message\` untuk mengirim arahan langsung.`
+        };
+      }
+      agentId = saved.agentId;
+      effectiveRole = saved.role || cleanRole;
+      resumed = true;
+    }
+  }
+
+  if (!agentId) {
+    agentId = `sub_${crypto.randomBytes(3).toString("hex")}`;
+  }
+
+  const subAbort = new AbortController();
+  const handle = {
+    agentId,
+    sessionId,
+    role: effectiveRole,
+    roleDescription: opts.roleDescription || null,
+    taskPreview: String(opts.task || "").replace(/\s+/g, " ").trim().slice(0, 140),
+    swarmId: opts.swarmId || null,
+    model: opts.modelOverride || opts.model || null,
+    worktree: null,
+    status: "running",
+    background: true,
+    startedAt: Date.now(),
+    updatedAt: Date.now(),
+    finishedAt: null,
+    roundsUsed: 0,
+    currentStep: "starting",
+    inbox: [],
+    abortController: subAbort,
+    interruptedByLead: false,
+    interruptReason: "",
+    promise: null,
+    result: null,
+    lastCtx: null
+  };
+
+  liveSubagents.set(agentId, handle);
+  activeSubagentIds.add(agentId);
+
+  const runPromise = Promise.resolve()
+    .then(() =>
+      runSubagent({
+        ...opts,
+        role: effectiveRole,
+        sessionId,
+        background: true,
+        _preallocatedHandle: handle
+      })
+    )
+    .catch((err) => {
+      const errRes = {
+        success: false,
+        agentId,
+        resumed,
+        role: effectiveRole,
+        model: handle.model,
+        worktree: handle.worktree,
+        report: `❌ Subagent ${effectiveRole} (${agentId}) gagal dieksekusi: ${err?.message || err}`,
+        roundsUsed: handle.roundsUsed || 0
+      };
+      handle.result = errRes;
+      if (handle.status === "running") {
+        handle.status = "error";
+        handle.currentStep = "error";
+        handle.finishedAt = Date.now();
+        handle.updatedAt = handle.finishedAt;
+      }
+      activeSubagentIds.delete(agentId);
+      return errRes;
+    });
+
+  handle.promise = runPromise;
+
+  return {
+    ok: true,
+    started: true,
+    agentId,
+    resumed,
+    role: effectiveRole,
+    activeCount: countActiveSubagents(sessionId),
+    maxActive,
+    handle
+  };
+}
 
 async function runParallelSubagents({
   tasks = [],
   useWorktree = false,
   worktreeRepo = "/workspace/work",
+  verifyCommand = null,
+  background = false,
   sessionId = "default",
   chatId = null,
   threadId = null,
@@ -1347,8 +1902,17 @@ async function runParallelSubagents({
   if (!Array.isArray(tasks) || tasks.length === 0) {
     throw new Error("Parameter 'tasks' harus berupa array minimal 1 tugas subagent.");
   }
-  if (tasks.length > MAX_PARALLEL_SUBAGENTS) {
-    throw new Error(`Maksimal ${MAX_PARALLEL_SUBAGENTS} subagent paralel dalam satu panggilan.`);
+
+  const maxActive = getMaxActiveSubagents();
+  const activeNow = countActiveSubagents(sessionId);
+  if (activeNow + tasks.length > maxActive) {
+    const remaining = Math.max(0, maxActive - activeNow);
+    const err = new Error(
+      `ACTIVATION_LIMIT_REACHED: Diminta ${tasks.length} subagent paralel, tetapi slot aktif saat ini ${activeNow}/${formatMaxActiveLabel(maxActive)} (sisa ${remaining} slot). ` +
+        `Tunggu sebagian selesai lewat \`wait_agent\`, hentikan yang tidak perlu lewat \`interrupt_agent\`, atau ubah MAX_ACTIVE_SUBAGENTS di .env.`
+    );
+    err.code = "ACTIVATION_LIMIT_REACHED";
+    throw err;
   }
 
   for (let i = 0; i < tasks.length; i++) {
@@ -1356,6 +1920,41 @@ async function runParallelSubagents({
     if (!item || typeof item !== "object" || !item.task || !String(item.task).trim()) {
       throw new Error(`Tugas subagent ke-${i + 1} wajib memiliki properti 'task' yang tidak kosong.`);
     }
+  }
+
+  const swarmId = `swarm_${crypto.randomBytes(3).toString("hex")}`;
+
+  if (background) {
+    return tasks.map((item, idx) => {
+      const cleanRole = String(item.role || "general").trim();
+      const label = `${cleanRole}#${idx + 1}`;
+      return spawnBackgroundSubagent({
+        role: cleanRole,
+        roleDescription: item.role_description || null,
+        task: String(item.task),
+        resumeId: item.resume_id || null,
+        modelOverride: item.model || null,
+        useWorktree: Boolean(item.use_worktree ?? useWorktree),
+        worktreeRepo: item.worktree_repo || worktreeRepo,
+        verifyCommand: item.verify_command ?? verifyCommand ?? null,
+        verifyCwd: item.verify_cwd || null,
+        swarmId,
+        sessionId,
+        chatId,
+        threadId,
+        bot,
+        maxRounds: item.max_rounds ?? DEFAULT_SUBAGENT_MAX_ROUNDS,
+        client,
+        model,
+        shouldAbort,
+        onProgress:
+          typeof onProgress === "function"
+            ? (prog) => onProgress({ ...prog, role: label })
+            : undefined,
+        executeTool,
+        allToolDefinitions
+      });
+    });
   }
 
   const settled = await Promise.allSettled(
@@ -1370,11 +1969,14 @@ async function runParallelSubagents({
         modelOverride: item.model || null,
         useWorktree: Boolean(item.use_worktree ?? useWorktree),
         worktreeRepo: item.worktree_repo || worktreeRepo,
+        verifyCommand: item.verify_command ?? verifyCommand ?? null,
+        verifyCwd: item.verify_cwd || null,
+        swarmId,
         sessionId,
         chatId,
         threadId,
         bot,
-        maxRounds: item.max_rounds ?? 50,
+        maxRounds: item.max_rounds ?? DEFAULT_SUBAGENT_MAX_ROUNDS,
         client,
         model,
         shouldAbort,
@@ -1403,13 +2005,526 @@ async function runParallelSubagents({
   });
 }
 
+// ============================================================
+// DEEPSEEK HARNESS CONTROL PLANE (`tool-subagent-control`):
+// list_agents | send_message | wait_agent | interrupt_agent
+// ============================================================
+
+function listLiveSubagents(sessionId, { includeFinished = true } = {}) {
+  const sid = String(sessionId || "default");
+  pruneLiveSubagents();
+  pruneResumableSubagents();
+
+  const seen = new Set();
+  const running = [];
+  const inactive = [];
+
+  for (const h of liveSubagents.values()) {
+    if (String(h.sessionId) !== sid) continue;
+    seen.add(h.agentId);
+    const entry = {
+      agentId: h.agentId,
+      role: h.role,
+      status: h.status,
+      background: Boolean(h.background),
+      roundsUsed: h.roundsUsed || 0,
+      currentStep: h.currentStep || h.status,
+      worktree: h.worktree || null,
+      inboxCount: Array.isArray(h.inbox) ? h.inbox.length : 0,
+      taskPreview: h.taskPreview || "",
+      startedAt: h.startedAt,
+      finishedAt: h.finishedAt,
+      elapsedMs: (h.finishedAt || Date.now()) - (h.startedAt || Date.now())
+    };
+    if (h.status === "running" && !h.interruptedByLead) running.push(entry);
+    else if (includeFinished) inactive.push(entry);
+  }
+
+  if (includeFinished) {
+    for (const st of resumableSubagents.values()) {
+      if (String(st.sessionId) !== sid || seen.has(st.agentId)) continue;
+      seen.add(st.agentId);
+      inactive.push({
+        agentId: st.agentId,
+        role: st.role || "general",
+        status: "idle",
+        background: false,
+        roundsUsed: 0,
+        currentStep: "resumable",
+        worktree: st.worktreeInfo ? st.worktreeInfo.sandboxWorktreePath : null,
+        inboxCount: 0,
+        taskPreview: "",
+        startedAt: st.updatedAt || Date.now(),
+        finishedAt: st.updatedAt || Date.now(),
+        elapsedMs: 0
+      });
+    }
+  }
+
+  running.sort((a, b) => a.startedAt - b.startedAt);
+  inactive.sort((a, b) => (b.finishedAt || b.startedAt) - (a.finishedAt || a.startedAt));
+
+  return {
+    activeCount: running.length,
+    maxActive: getMaxActiveSubagents(),
+    running,
+    inactive,
+    agents: [...running, ...inactive]
+  };
+}
+
+function sendMessageToSubagent(
+  sessionId,
+  {
+    agentId,
+    message,
+    fromRole = "lead",
+    fromId = "lead",
+    wakeIfIdle = true,
+    runtimeCtx = null
+  } = {}
+) {
+  const sid = String(sessionId || "default");
+  const cleanId = String(agentId || "").trim();
+  const cleanMsg = String(message || "").trim();
+  if (!cleanId) return { ok: false, code: "INVALID_AGENT_ID", error: "Parameter 'agent_id' wajib diisi." };
+  if (!cleanMsg) return { ok: false, code: "EMPTY_MESSAGE", error: "Parameter 'message' tidak boleh kosong." };
+
+  const handle = liveSubagents.get(cleanId);
+  if (handle && String(handle.sessionId) === sid && handle.status === "running" && !handle.interruptedByLead) {
+    const item = {
+      id: `dm_${crypto.randomBytes(3).toString("hex")}`,
+      fromRole: String(fromRole || "lead"),
+      fromId: String(fromId || fromRole || "lead"),
+      message: cleanMsg.slice(0, 3000),
+      ts: Date.now()
+    };
+    handle.inbox.push(item);
+    handle.updatedAt = Date.now();
+    return {
+      ok: true,
+      mode: "delivered_live",
+      agentId: cleanId,
+      role: handle.role,
+      queueLength: handle.inbox.length
+    };
+  }
+
+  // Agen tidak sedang berjalan: cek apakah ada di liveSubagents / resumableSubagents / disk untuk dibangunkan (wake_if_idle)
+  let saved = resumableSubagents.get(cleanId);
+  if (!saved) {
+    saved = loadSubagentStateFromDisk(sid, cleanId);
+    if (saved) resumableSubagents.set(cleanId, saved);
+  }
+  const belongsToSession =
+    (handle && String(handle.sessionId) === sid) || (saved && String(saved.sessionId) === sid);
+  if (!belongsToSession) {
+    return {
+      ok: false,
+      code: "AGENT_NOT_FOUND",
+      error: `Subagent '${cleanId}' tidak ditemukan di sesi ini. Panggil \`list_agents\` untuk melihat ID yang tersedia.`
+    };
+  }
+
+  if (!wakeIfIdle) {
+    return {
+      ok: false,
+      code: "AGENT_NOT_RUNNING",
+      agentId: cleanId,
+      status: handle?.status || "idle",
+      error: `Subagent '${cleanId}' saat ini tidak berjalan (status: ${handle?.status || "idle"}) dan wake_if_idle=false.`
+    };
+  }
+
+  const prevCtx = handle?.lastCtx || {};
+  const mergedCtx = {
+    chatId: runtimeCtx?.chatId ?? prevCtx.chatId ?? null,
+    threadId: runtimeCtx?.threadId ?? prevCtx.threadId ?? null,
+    bot: runtimeCtx?.bot ?? prevCtx.bot ?? null,
+    client: runtimeCtx?.client || prevCtx.client,
+    model: runtimeCtx?.model || prevCtx.model,
+    shouldAbort: runtimeCtx?.shouldAbort || prevCtx.shouldAbort || null,
+    onProgress: runtimeCtx?.onProgress || prevCtx.onProgress,
+    executeTool: runtimeCtx?.executeTool || prevCtx.executeTool,
+    allToolDefinitions: runtimeCtx?.allToolDefinitions?.length
+      ? runtimeCtx.allToolDefinitions
+      : prevCtx.allToolDefinitions || [],
+    worktreeRepo: prevCtx.worktreeRepo || "/workspace/work",
+    verifyCommand: prevCtx.verifyCommand || null,
+    verifyCwd: prevCtx.verifyCwd || null
+  };
+
+  if (typeof mergedCtx.executeTool !== "function") {
+    return {
+      ok: false,
+      code: "MISSING_RUNTIME_CONTEXT",
+      error: `Tidak dapat membangunkan subagent '${cleanId}' karena runtime context belum tersedia.`
+    };
+  }
+
+  const senderLabel =
+    fromRole && fromId && fromId !== fromRole ? `${fromRole} (${fromId})` : fromRole || fromId || "lead";
+  const woke = spawnBackgroundSubagent({
+    role: saved?.role || handle?.role || "general",
+    roleDescription: saved?.roleDescription || handle?.roleDescription || null,
+    task: `[Pesan langsung dari ${senderLabel}]:\n${cleanMsg}`,
+    resumeId: cleanId,
+    sessionId: sid,
+    ...mergedCtx
+  });
+
+  if (!woke.ok) {
+    return woke;
+  }
+
+  return {
+    ok: true,
+    mode: "woken_in_background",
+    agentId: woke.agentId,
+    role: woke.role,
+    activeCount: woke.activeCount,
+    maxActive: woke.maxActive
+  };
+}
+
+async function waitForSubagents(
+  sessionId,
+  { agentIds = null, mode = "all", timeoutSeconds = 180, shouldAbort = null } = {}
+) {
+  const sid = String(sessionId || "default");
+  const cleanMode = String(mode || "all").trim().toLowerCase() === "any" ? "any" : "all";
+  const clampedSec = Math.max(1, Math.min(Number(timeoutSeconds) || 180, 900));
+  const timeoutMs = clampedSec * 1000;
+
+  let targets = [];
+  const missingIds = [];
+
+  if (Array.isArray(agentIds) && agentIds.length > 0) {
+    const uniq = [...new Set(agentIds.map((x) => String(x || "").trim()).filter(Boolean))];
+    for (const id of uniq) {
+      const h = liveSubagents.get(id);
+      if (h && String(h.sessionId) === sid) targets.push(h);
+      else missingIds.push(id);
+    }
+  } else {
+    for (const h of liveSubagents.values()) {
+      if (String(h.sessionId) === sid && h.status === "running" && !h.interruptedByLead) {
+        targets.push(h);
+      }
+    }
+  }
+
+  if (targets.length === 0) {
+    return {
+      ok: true,
+      mode: cleanMode,
+      timedOut: false,
+      aborted: false,
+      completed: [],
+      stillRunning: [],
+      missingIds
+    };
+  }
+
+  const snapshotHandle = (h) => ({
+    agentId: h.agentId,
+    role: h.role,
+    status: h.status,
+    roundsUsed: h.roundsUsed || 0,
+    currentStep: h.currentStep || h.status,
+    elapsedMs: (h.finishedAt || Date.now()) - (h.startedAt || Date.now()),
+    result: h.result
+  });
+
+  const alreadyFinished = targets.filter((h) => h.status !== "running");
+  const runningTargets = targets.filter((h) => h.status === "running" && h.promise);
+
+  if (runningTargets.length === 0 || (cleanMode === "any" && alreadyFinished.length > 0)) {
+    return {
+      ok: true,
+      mode: cleanMode,
+      timedOut: false,
+      aborted: false,
+      completed: alreadyFinished.map(snapshotHandle),
+      stillRunning: runningTargets.map(snapshotHandle),
+      missingIds
+    };
+  }
+
+  let timedOut = false;
+  let aborted = false;
+  let timer = null;
+  let poll = null;
+
+  const stopSentinel = new Promise((resolve) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      resolve("timeout");
+    }, timeoutMs);
+    if (typeof shouldAbort === "function") {
+      poll = setInterval(() => {
+        if (shouldAbort()) {
+          aborted = true;
+          resolve("abort");
+        }
+      }, 200);
+    }
+  });
+
+  try {
+    if (cleanMode === "any") {
+      await Promise.race([
+        ...runningTargets.map((h) => Promise.resolve(h.promise).then(() => h.agentId)),
+        stopSentinel
+      ]);
+    } else {
+      await Promise.race([
+        Promise.allSettled(runningTargets.map((h) => h.promise)),
+        stopSentinel
+      ]);
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (poll) clearInterval(poll);
+  }
+
+  const completed = targets.filter((h) => h.status !== "running").map(snapshotHandle);
+  const stillRunning = targets.filter((h) => h.status === "running").map(snapshotHandle);
+
+  return {
+    ok: true,
+    mode: cleanMode,
+    timedOut,
+    aborted,
+    completed,
+    stillRunning,
+    missingIds
+  };
+}
+
+function interruptSubagent(sessionId, agentId, reason = "dihentikan oleh Lead Agent") {
+  const sid = String(sessionId || "default");
+  const cleanId = String(agentId || "").trim();
+  if (!cleanId) return { ok: false, code: "INVALID_AGENT_ID", error: "Parameter 'agent_id' wajib diisi." };
+
+  const handle = liveSubagents.get(cleanId);
+  if (!handle || String(handle.sessionId) !== sid) {
+    return {
+      ok: false,
+      code: "AGENT_NOT_FOUND",
+      error: `Subagent '${cleanId}' tidak ditemukan di sesi ini.`
+    };
+  }
+
+  if (handle.status !== "running" || handle.interruptedByLead) {
+    return {
+      ok: false,
+      code: "NOT_RUNNING",
+      agentId: cleanId,
+      status: handle.status,
+      error: `Subagent '${cleanId}' tidak sedang berjalan (status saat ini: ${handle.status}).`
+    };
+  }
+
+  const cleanReason = String(reason || "dihentikan oleh Lead Agent").trim().slice(0, 200);
+  handle.interruptedByLead = true;
+  handle.interruptReason = cleanReason;
+  handle.updatedAt = Date.now();
+  try {
+    handle.abortController.abort(new Error(cleanReason));
+  } catch (_) {}
+
+  return {
+    ok: true,
+    agentId: cleanId,
+    role: handle.role,
+    reason: cleanReason,
+    activeCount: countActiveSubagents(sid),
+    maxActive: getMaxActiveSubagents()
+  };
+}
+
+function interruptSessionSubagents(sessionId, reason = "sesi dihentikan") {
+  const sid = String(sessionId || "default");
+  let count = 0;
+  for (const h of liveSubagents.values()) {
+    if (String(h.sessionId) === sid && h.status === "running" && !h.interruptedByLead) {
+      h.interruptedByLead = true;
+      h.interruptReason = reason;
+      h.updatedAt = Date.now();
+      try {
+        h.abortController.abort(new Error(reason));
+      } catch (_) {}
+      count++;
+    }
+  }
+  return count;
+}
+
+async function toolListAgents(args = {}) {
+  const sid = String(args.sessionId || "default");
+  const includeFinished = args.include_finished !== false;
+  const snap = listLiveSubagents(sid, { includeFinished });
+  const header = `🤖 **Daftar Subagent Sesi** (slot aktif: **${snap.activeCount}/${formatMaxActiveLabel(snap.maxActive)}**)`;
+
+  if (snap.agents.length === 0) {
+    return `${header}\n\n_(Belum ada subagent yang berjalan atau tercatat di sesi ini.)_`;
+  }
+
+  const formatRow = (a) => {
+    const icon =
+      a.status === "running"
+        ? "🟢"
+        : a.status === "done"
+        ? "✅"
+        : a.status === "interrupted" || a.status === "cancelled"
+        ? "🛑"
+        : a.status === "idle"
+        ? "💤"
+        : "⚠️";
+    const meta = [
+      `status: \`${a.status}\``,
+      `ronde: ${a.roundsUsed}`,
+      a.elapsedMs > 0 ? `durasi: ${formatDurationShort(a.elapsedMs)}` : null,
+      a.worktree ? `worktree: \`${a.worktree}\`` : null,
+      a.inboxCount ? `inbox: ${a.inboxCount}` : null
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const stepStr = a.currentStep ? `\n  Langkah: ${a.currentStep}` : "";
+    const taskStr = a.taskPreview ? `\n  Tugas: ${a.taskPreview}` : "";
+    return `${icon} **\`${a.agentId}\`** (${a.role}) — ${meta}${stepStr}${taskStr}`;
+  };
+
+  const parts = [header];
+  if (snap.running.length > 0) {
+    parts.push(`\n**Sedang Berjalan (${snap.running.length}):**\n${snap.running.map(formatRow).join("\n")}`);
+  }
+  if (snap.inactive.length > 0) {
+    parts.push(`\n**Selesai / Idle (${snap.inactive.length}):**\n${snap.inactive.slice(0, 20).map(formatRow).join("\n")}`);
+  }
+  return parts.join("\n");
+}
+
+async function toolSendMessage(args = {}) {
+  const sid = String(args.sessionId || "default");
+  const res = sendMessageToSubagent(sid, {
+    agentId: args.agent_id,
+    message: args.message,
+    fromRole: args.subagentRole || "lead",
+    fromId: args.subagentId || "lead",
+    wakeIfIdle: args.wake_if_idle !== false,
+    runtimeCtx: {
+      chatId: args.chatId,
+      threadId: args.threadId,
+      bot: args.bot,
+      client: args.client,
+      model: args.model,
+      shouldAbort: args.shouldAbort,
+      onProgress: args.onSubagentProgress,
+      executeTool: args._executeTool,
+      allToolDefinitions: args._allToolDefinitions
+    }
+  });
+
+  if (!res.ok) {
+    return `❌ ${res.error}`;
+  }
+  if (res.mode === "delivered_live") {
+    return (
+      `📨 Pesan berhasil masuk ke inbox langsung subagent \`${res.agentId}\` (${res.role}, antrean inbox: ${res.queueLength}). ` +
+      `Akan otomatis dibaca sebagai \`<direct-message>\` sebelum langkah LLM berikutnya.`
+    );
+  }
+  return (
+    `⚡ Subagent \`${res.agentId}\` (${res.role}) yang sedang idle telah dibangunkan kembali di background dengan pesanmu ` +
+    `(slot aktif: ${res.activeCount}/${formatMaxActiveLabel(res.maxActive)}). Gunakan \`wait_agent\` saat siap mengambil hasilnya.`
+  );
+}
+
+async function toolWaitAgent(args = {}) {
+  const sid = String(args.sessionId || "default");
+  const agentIds = Array.isArray(args.agent_ids)
+    ? args.agent_ids
+    : args.agent_id
+    ? [args.agent_id]
+    : null;
+  const res = await waitForSubagents(sid, {
+    agentIds,
+    mode: args.mode || "all",
+    timeoutSeconds: args.timeout_seconds ?? 180,
+    shouldAbort: args.shouldAbort
+  });
+
+  const lines = [];
+  if (res.missingIds.length > 0) {
+    lines.push(`⚠️ ID tidak ditemukan di sesi ini: ${res.missingIds.map((id) => `\`${id}\``).join(", ")}`);
+  }
+
+  if (res.completed.length === 0 && res.stillRunning.length === 0) {
+    return lines.length
+      ? `${lines.join("\n")}\nℹ️ Tidak ada subagent target yang sedang berjalan.`
+      : "ℹ️ Tidak ada subagent yang sedang berjalan di sesi ini.";
+  }
+
+  const stateTag = res.aborted
+    ? "🛑 Dibatalkan"
+    : res.timedOut
+    ? "⏱️ Timeout Tunggu (agen lain tetap berjalan)"
+    : `✅ Mode \`${res.mode}\` Terpenuhi`;
+  lines.push(`⏳ **[wait_agent — ${stateTag}]** (${res.completed.length} selesai, ${res.stillRunning.length} masih berjalan)`);
+
+  if (res.completed.length > 0) {
+    const blocks = res.completed.map((c) => {
+      const icon = c.result?.success ? "🤖" : c.status === "interrupted" ? "🛑" : "⚠️";
+      const report = c.result?.report || `(Status: ${c.status})`;
+      return `${icon} **[\`${c.agentId}\` · ${String(c.role || "general").toUpperCase()}]** (${c.roundsUsed} langkah, ${formatDurationShort(c.elapsedMs)}):\n${report}`;
+    });
+    lines.push(blocks.join("\n\n---\n\n"));
+  }
+
+  if (res.stillRunning.length > 0) {
+    const runningStr = res.stillRunning
+      .map(
+        (r) =>
+          `• 🟢 \`${r.agentId}\` (${r.role}) — ronde ${r.roundsUsed}, durasi ${formatDurationShort(r.elapsedMs)}, langkah: ${r.currentStep}`
+      )
+      .join("\n");
+    lines.push(`**Masih Berjalan di Background:**\n${runningStr}`);
+  }
+
+  return lines.join("\n\n");
+}
+
+async function toolInterruptAgent(args = {}) {
+  const sid = String(args.sessionId || "default");
+  const res = interruptSubagent(sid, args.agent_id, args.reason);
+  if (!res.ok) return `❌ ${res.error}`;
+  return (
+    `🛑 Subagent \`${res.agentId}\` (${res.role}) berhasil dihentikan (${res.reason}). ` +
+    `Slot kapasitas langsung dibebaskan (aktif sekarang: ${res.activeCount}/${formatMaxActiveLabel(res.maxActive)}).`
+  );
+}
+
 function getResumableSubagentState(agentId) {
   return resumableSubagents.get(agentId) || null;
 }
 
 module.exports = {
   runSubagent,
+  spawnBackgroundSubagent,
   runParallelSubagents,
+  listLiveSubagents,
+  sendMessageToSubagent,
+  waitForSubagents,
+  interruptSubagent,
+  interruptSessionSubagents,
+  toolListAgents,
+  toolSendMessage,
+  toolWaitAgent,
+  toolInterruptAgent,
+  getMaxActiveSubagents,
+  countActiveSubagents,
   prepareIsolatedWorktree,
   resolveSessionWorktree,
   listSessionWorktrees,

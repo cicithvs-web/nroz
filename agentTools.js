@@ -26,7 +26,16 @@
  */
 
 const mcpManager = require("./mcpManager.js");
-const { runSubagent, runParallelSubagents, toolManageWorktree } = require("./subagentManager.js");
+const {
+  runSubagent,
+  spawnBackgroundSubagent,
+  runParallelSubagents,
+  toolManageWorktree,
+  toolListAgents,
+  toolSendMessage,
+  toolWaitAgent,
+  toolInterruptAgent
+} = require("./subagentManager.js");
 const {
   TOOL_DEFINITIONS,
   CORE_TOOL_DEFINITIONS,
@@ -58,14 +67,18 @@ const todo = require("./tools/todo");
 const ctx = require("./bot/context");
 const { runPreToolUseHooks, runPostToolUseHooks } = require("./lib/toolHooks");
 const { redactSecrets } = require("./lib/secretRedactor");
+const { toolSwarmPost, toolSwarmRead } = require("./lib/swarmBoard");
 
 /**
- * Tool: delegate_task (Resumable Subagent + Model Routing + Git Worktree Isolation)
+ * Tool: delegate_task (DeepSeek Harness `dsh-subagent` + Async Background + Verify Gate + Live Swarm Bus + Git Worktree Isolation)
  */
 async function toolDelegateTask({
   role,
   role_description,
   task,
+  background,
+  verify_command,
+  verify_cwd,
   resume_id,
   model_override,
   use_worktree,
@@ -87,27 +100,46 @@ async function toolDelegateTask({
   if (act.mcpServers.length > 0 && typeof mcpManager.activateMcpServerForSession === "function") {
     for (const s of act.mcpServers) mcpManager.activateMcpServerForSession(sid, s);
   }
+  const commonOpts = {
+    role: safeRole,
+    roleDescription: role_description,
+    task,
+    verifyCommand: verify_command || null,
+    verifyCwd: verify_cwd || null,
+    resumeId: resume_id || null,
+    modelOverride: model_override || null,
+    useWorktree: Boolean(use_worktree),
+    worktreeRepo: worktree_repo || "/workspace/work",
+    sessionId: sid,
+    chatId,
+    threadId,
+    bot,
+    maxRounds: max_rounds,
+    client,
+    model,
+    shouldAbort,
+    onProgress: onSubagentProgress,
+    executeTool,
+    allToolDefinitions: getAllToolDefinitions(sid)
+  };
   try {
-    const res = await runSubagent({
-      role: safeRole,
-      roleDescription: role_description,
-      task,
-      resumeId: resume_id || null,
-      modelOverride: model_override || null,
-      useWorktree: Boolean(use_worktree),
-      worktreeRepo: worktree_repo || "/workspace/work",
-      sessionId: sid,
-      chatId,
-      threadId,
-      bot,
-      maxRounds: max_rounds ?? 50,
-      client,
-      model,
-      shouldAbort,
-      onProgress: onSubagentProgress,
-      executeTool,
-      allToolDefinitions: getAllToolDefinitions(sid)
-    });
+    if (background) {
+      const started = spawnBackgroundSubagent(commonOpts);
+      if (!started.ok) {
+        return `❌ ${started.error}`;
+      }
+      const capLabel = Number.isFinite(started.maxActive) ? String(started.maxActive) : "unlimited";
+      return (
+        `🚀 Subagent **${started.role.toUpperCase()}** diluncurkan di background [ID: \`${started.agentId}\`${started.resumed ? " · dilanjutkan" : ""}] ` +
+        `(slot aktif: ${started.activeCount}/${capLabel}).\n` +
+        `Gunakan \`list_agents\` untuk memantau, \`send_message\` untuk mengirim arahan mid-turn, \`wait_agent\` untuk menunggu hasil, atau \`interrupt_agent\` untuk menghentikan.`
+      );
+    }
+
+    const res = await runSubagent(commonOpts);
+    if (res.code === "ACTIVATION_LIMIT_REACHED") {
+      return res.report;
+    }
 
     const resumeTag = res.agentId ? ` [ID: ${res.agentId}${res.resumed ? " · dilanjutkan" : " · bisa dilanjutkan via resume_id"}]` : "";
     return (
@@ -120,12 +152,14 @@ async function toolDelegateTask({
 }
 
 /**
- * Tool: delegate_parallel_tasks (Parallel Swarm + Optional Isolated Git Worktrees)
+ * Tool: delegate_parallel_tasks (Parallel Swarm v3 + Async Background + Live Swarm Bus + Verify Gate + Git Worktrees)
  */
 async function toolDelegateParallelTasks({
   tasks,
+  background,
   use_worktree,
   worktree_repo,
+  verify_command,
   sessionId,
   chatId,
   threadId,
@@ -147,8 +181,10 @@ async function toolDelegateParallelTasks({
   try {
     const results = await runParallelSubagents({
       tasks,
+      background: Boolean(background),
       useWorktree: Boolean(use_worktree),
       worktreeRepo: worktree_repo || "/workspace/work",
+      verifyCommand: verify_command || null,
       sessionId: sid,
       chatId,
       threadId,
@@ -160,6 +196,23 @@ async function toolDelegateParallelTasks({
       executeTool,
       allToolDefinitions: getAllToolDefinitions(sid)
     });
+
+    if (background) {
+      const rows = results.map((r, idx) =>
+        r.ok
+          ? `• 🟢 **#${idx + 1} ${String(r.role || "general").toUpperCase()}** — ID: \`${r.agentId}\``
+          : `• ❌ **#${idx + 1}** gagal diluncurkan: ${r.error}`
+      );
+      const lastOk = [...results].reverse().find((r) => r.ok);
+      const capInfo = lastOk
+        ? ` (slot aktif: ${lastOk.activeCount}/${Number.isFinite(lastOk.maxActive) ? lastOk.maxActive : "unlimited"})`
+        : "";
+      return (
+        `🚀 **[Swarm Background Diluncurkan: ${results.filter((r) => r.ok).length}/${results.length} Subagent]**${capInfo}\n\n` +
+        `${rows.join("\n")}\n\n` +
+        `Gunakan \`wait_agent\` (\`mode: "any"\` atau \`"all"\`), \`list_agents\`, \`send_message\`, atau \`interrupt_agent\` untuk mengendalikannya.`
+      );
+    }
 
     const blocks = results.map((res, idx) => {
       const icon = res.success !== false ? "🤖" : "⚠️";
@@ -237,7 +290,18 @@ const TOOL_HANDLERS = {
   search_raw_memory: memory.toolSearchRawMemory,
   delegate_task: toolDelegateTask,
   delegate_parallel_tasks: toolDelegateParallelTasks,
+  list_agents: toolListAgents,
+  send_message: (args) =>
+    toolSendMessage({
+      ...args,
+      _executeTool: executeTool,
+      _allToolDefinitions: getAllToolDefinitions(args.sessionId || "default")
+    }),
+  wait_agent: toolWaitAgent,
+  interrupt_agent: toolInterruptAgent,
   manage_worktree: toolManageWorktree,
+  swarm_post: toolSwarmPost,
+  swarm_read: toolSwarmRead,
   send_photo: files.toolSendPhoto,
   send_file: files.toolSendFile,
   read_skill: skills.toolReadSkill,
@@ -256,6 +320,9 @@ const CONTEXT_KEYS = [
   "client",
   "model",
   "bot",
+  "subagentId",
+  "subagentRole",
+  "swarmId",
   "shouldAbort",
   "onMediaSent",
   "onSubagentProgress"

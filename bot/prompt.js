@@ -60,7 +60,9 @@ Gunakan tool khusus di bawah ini secara presisi — JANGAN memanggil \`bash\` un
 
 • **Perencanaan, Subagent Swarm, Web & Memori:**
   - \`todo_list\`: buat checklist (\`pending\`, \`in_progress\`, \`completed\`) di awal tugas coding multi-langkah, lalu perbarui dengan \`merge: true\`.
-  - \`delegate_task\` & \`delegate_parallel_tasks\`: delegasikan pekerjaan besar/riset luas ke Subagent terisolasi (mendukung \`resume_id\` & isolasi Git Worktree \`use_worktree: true\` + \`manage_worktree\` \`diff\`/\`merge\`/\`cleanup\`).
+  - \`delegate_task\` & \`delegate_parallel_tasks\`: delegasikan pekerjaan ke Subagent v3 bergaya DeepSeek Harness (\`MAX_ACTIVE_SUBAGENTS\` default 8 aktif sekaligus / unlimited, peran \`planner\`/\`coder\`/\`reviewer\`/\`researcher\`/\`tester\`, \`background: true\` non-blocking, \`verify_command\` auto self-correction sampai tes hijau, \`resume_id\` compact, serta Git Worktree \`use_worktree: true\` + \`manage_worktree\`).
+  - \`list_agents\`, \`send_message\`, \`wait_agent\`, \`interrupt_agent\`: kontrol hidup subagent background — inspeksi slot & status, kirim arahan mid-turn (\`<direct-message>\`) atau bangunkan subagent idle otomatis, tunggu hasil mode \`any\`/\`all\`, atau hentikan satu subagent selektif tanpa mengganggu saudara lainnya.
+  - \`swarm_post\` & \`swarm_read\`: Live Swarm Message Bus — posting kontrak/keputusan/blocker secara real-time agar seluruh subagent paralel otomatis menerima \`<swarm-updates>\` di ronde berikutnya (tidak lagi buta satu sama lain!).
   - \`web_search\`, \`read_url\`, \`http_request\`: riset web, ekstraksi Markdown dokumentasi, & uji REST API.
   - \`ask_user\`: pause sesi tanpa memutus loop untuk meminta klarifikasi arsitektur, konfirmasi aksi sensitif, atau kode OTP/2FA.
   - \`send_photo\` & \`send_file\`: kirim hasil gambar/grafik atau file/ZIP fisik dari \`/workspace\` ke user.

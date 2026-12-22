@@ -204,12 +204,22 @@ function describeToolCall(name, args = {}) {
     case "search_raw_memory":
       return `mencari arsip obrolan "${oneLine(args.query, 40)}"`;
     case "delegate_task":
-      return `mendelegasikan ke subagent ${oneLine(args.role || "coder", 12)}: "${oneLine(args.task, 50)}"`;
+      return `mendelegasikan ke subagent ${oneLine(args.role || "coder", 12)}${args.background ? " (background)" : ""}: "${oneLine(args.task, 50)}"`;
     case "delegate_parallel_tasks": {
       const list = Array.isArray(args.tasks) ? args.tasks : [];
       const roles = list.map((t) => oneLine(t?.role || "agent", 12)).join(", ");
-      return `menjalankan ${list.length} subagent paralel (${roles || "swarm"})`;
+      return `menjalankan ${list.length} subagent paralel${args.background ? " (background)" : ""} (${roles || "swarm"})`;
     }
+    case "list_agents":
+      return "memeriksa daftar subagent aktif & kapasitas slot";
+    case "send_message":
+      return `mengirim arahan ke subagent ${oneLine(args.agent_id, 16, "?")}: "${oneLine(args.message, 45)}"`;
+    case "wait_agent": {
+      const ids = Array.isArray(args.agent_ids) && args.agent_ids.length ? args.agent_ids.join(", ") : "semua subagent aktif";
+      return `menunggu subagent (${oneLine(args.mode || "all", 5)}): ${oneLine(ids, 40)}`;
+    }
+    case "interrupt_agent":
+      return `menghentikan subagent ${oneLine(args.agent_id, 16, "?")}${args.reason ? ` (${oneLine(args.reason, 30)})` : ""}`;
     case "manage_worktree": {
       const act = String(args.action || "list").toLowerCase();
       const target = oneLine(args.agent_id || args.worktree_id || "semua", 20);
@@ -218,6 +228,10 @@ function describeToolCall(name, args = {}) {
       if (act === "cleanup") return `membersihkan worktree ${target}`;
       return "memeriksa daftar Git worktree aktif";
     }
+    case "swarm_post":
+      return `memposting [${oneLine(args.kind || "status", 10)}] ke Swarm Board: "${oneLine(args.message, 45)}"`;
+    case "swarm_read":
+      return "membaca pembaruan & status subagent di Swarm Board";
     case "send_photo":
       return `mengirim foto ${oneLine(path.basename(args.file_path || ""), 30)} ke Telegram`;
     case "send_file":

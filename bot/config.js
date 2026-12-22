@@ -706,6 +706,12 @@ async function createChatCompletionWithRetry(
     }
 
     for (let attempt = 1; attempt <= attemptsForModel; attempt++) {
+      if (reqOpts?.signal?.aborted) {
+        const abortErr = reqOpts.signal.reason instanceof Error
+          ? reqOpts.signal.reason
+          : Object.assign(new Error("Request aborted"), { name: "AbortError" });
+        throw abortErr;
+      }
       try {
         const res = await invoke({ ...params, model: target.modelName });
         recordModelSuccess(candidateSpec);
@@ -718,6 +724,9 @@ async function createChatCompletionWithRetry(
         }
         return res;
       } catch (err) {
+        if (reqOpts?.signal?.aborted || err?.name === "AbortError") {
+          throw err;
+        }
         lastErr = err;
         if (attempt < attemptsForModel && isTransientApiError(err)) {
           const retryHeaderWait = Number(err?.retryAfterMs || 0);

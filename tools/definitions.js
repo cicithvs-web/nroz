@@ -521,14 +521,14 @@ const CORE_TOOL_DEFINITIONS = [
     function: {
       name: "delegate_task",
       description:
-        "Mendelegasikan sub-tugas kompleks/riset panjang ke Subagent Mandiri dengan jendela konteks terisolasi (dilengkapi akses read, write, edit, apply_patch, glob, grep, bash, code_intel, dsb). " +
-        "Mendukung 'resume_id' untuk melanjutkan subagent sebelumnya dan 'use_worktree': true untuk isolasi Git Worktree.",
+        "Mendelegasikan sub-tugas kompleks/riset panjang ke Subagent Mandiri v3 (gaya DeepSeek Harness `dsh-subagent`: kapasitas dinamis hingga MAX_ACTIVE_SUBAGENTS default 8 / unlimited, unlimited adaptif dengan Doom-Loop Guard, Live Swarm Message Bus `swarm_post`/`swarm_read`, & akses penuh coding/LSP tools). " +
+        "Mendukung 'role' ('planner', 'coder', 'reviewer', 'researcher', 'tester', atau kustom), 'background': true (non-blocking — langsung kembali dengan agent_id untuk dikontrol via list_agents/send_message/wait_agent/interrupt_agent!), 'verify_command' (auto self-correction sebelum pulang), 'resume_id', dan 'use_worktree': true.",
       parameters: {
         type: "object",
         properties: {
           role: {
             type: "string",
-            description: "Peran subagent ('coder', 'researcher', 'tester', atau peran kustom).",
+            description: "Peran subagent ('planner', 'coder', 'reviewer', 'researcher', 'tester', atau peran kustom).",
           },
           role_description: {
             type: "string",
@@ -538,9 +538,23 @@ const CORE_TOOL_DEFINITIONS = [
             type: "string",
             description: "Instruksi tugas spesifik dan mandiri.",
           },
+          background: {
+            type: "boolean",
+            description:
+              "Opsional (default: false). Set true untuk meluncurkan subagent di latar belakang secara non-blocking — tool langsung mengembalikan agent_id sehingga kamu bisa terus bekerja, meluncurkan subagent lain, mengirim arahan mid-turn (`send_message`), atau menunggu hasil dengan `wait_agent`.",
+          },
+          verify_command: {
+            type: "string",
+            description:
+              "Opsional (sangat disarankan untuk coding/runtime). Perintah Bash verifikasi (mis. 'npm test' atau 'node --check app.js && pytest'). Jika gagal saat subagent hendak melapor selesai, error/traceback otomatis disuapkan balik agar subagent memperbaiki sendiri (hingga 3x) sampai lulus!",
+          },
+          verify_cwd: {
+            type: "string",
+            description: "Opsional. Direktori kerja khusus untuk menjalankan verify_command.",
+          },
           resume_id: {
             type: "string",
-            description: "Opsional. ID subagent sebelumnya (misal 'sub_a1b2c3') untuk melanjutkan konteksnya.",
+            description: "Opsional. ID subagent sebelumnya (misal 'sub_a1b2c3') untuk melanjutkan konteksnya secara cepat (compact resume).",
           },
           model_override: {
             type: "string",
@@ -556,7 +570,7 @@ const CORE_TOOL_DEFINITIONS = [
           },
           max_rounds: {
             type: "number",
-            description: "Batas langkah subagent (default: 50, maks: 300, atau 0 untuk unlimited).",
+            description: "Batas langkah subagent (default: 0 = unlimited adaptif dengan Doom-Loop Guard; bisa diisi 1..300).",
           },
         },
         required: ["task"],
@@ -569,10 +583,14 @@ const CORE_TOOL_DEFINITIONS = [
     function: {
       name: "delegate_parallel_tasks",
       description:
-        "Menjalankan 2 hingga 4 Subagent Mandiri SECARA PARALEL BERSAMAAN. Aktifkan 'use_worktree': true bila >=2 subagent coder mengedit repo yang sama agar bebas konflik file.",
+        "Menjalankan beberapa Subagent Mandiri SECARA PARALEL BERSAMAAN sesuai kapasitas slot aktif (default hingga 8 subagent aktif sekaligus, atau unlimited jika MAX_ACTIVE_SUBAGENTS=0) dengan Live Swarm Message Bus (`swarm_post` / `swarm_read` + auto-injection `<swarm-updates>`). Set 'background': true untuk meluncurkan semua non-blocking lalu kendalikan lewat `list_agents` / `send_message` / `wait_agent` / `interrupt_agent`. Aktifkan 'use_worktree': true bila >=2 subagent coder mengedit repo yang sama agar bebas konflik file.",
       parameters: {
         type: "object",
         properties: {
+          background: {
+            type: "boolean",
+            description: "Opsional (default: false). Jika true, luncurkan seluruh subagent di latar belakang secara non-blocking lalu kembali segera dengan daftar agent_id.",
+          },
           use_worktree: {
             type: "boolean",
             description: "Jika true, setiap subagent mendapat Git Worktree terisolasi masing-masing.",
@@ -581,25 +599,187 @@ const CORE_TOOL_DEFINITIONS = [
             type: "string",
             description: "Opsional. Path repo utama untuk worktree (default: '/workspace/work').",
           },
+          verify_command: {
+            type: "string",
+            description: "Opsional. Perintah verifikasi default untuk setiap subagent (bisa di-override per item).",
+          },
           tasks: {
             type: "array",
-            description: "Daftar 2–4 tugas subagent paralel.",
+            description: "Daftar tugas subagent paralel (jumlah sesuai kebutuhan hingga kapasitas slot aktif MAX_ACTIVE_SUBAGENTS, default 8).",
             items: {
               type: "object",
               properties: {
-                role: { type: "string", description: "Peran subagent." },
+                role: { type: "string", description: "Peran subagent ('planner', 'coder', 'reviewer', 'researcher', 'tester', dll)." },
                 role_description: { type: "string", description: "Opsional. Deskripsi spesialisasi." },
                 task: { type: "string", description: "Instruksi tugas spesifik." },
+                verify_command: { type: "string", description: "Opsional. Perintah auto-verifikasi sebelum subagent ini pulang." },
+                verify_cwd: { type: "string", description: "Opsional. Direktori kerja untuk verify_command item ini." },
                 resume_id: { type: "string", description: "Opsional. ID subagent yang dilanjutkan." },
                 model: { type: "string", description: "Opsional. Model khusus item ini." },
                 use_worktree: { type: "boolean", description: "Opsional. Override worktree item ini." },
-                max_rounds: { type: "number", description: "Batas langkah (default: 50)." },
+                max_rounds: { type: "number", description: "Batas langkah (default: 0 = unlimited adaptif)." },
               },
               required: ["role", "task"],
             },
           },
         },
         required: ["tasks"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "list_agents",
+      description:
+        "Menampilkan daftar subagent sesi ini (yang sedang berjalan di background maupun yang sudah selesai/idle/dihentikan), lengkap dengan agent_id, peran, status, ronde, durasi, langkah aktif, worktree, dan sisa slot kapasitas aktif (`X/8`).",
+      parameters: {
+        type: "object",
+        properties: {
+          include_finished: {
+            type: "boolean",
+            description: "Jika true (default), tampilkan juga subagent yang sudah selesai/idle agar bisa dibangunkan lagi lewat send_message atau resume_id.",
+          },
+        },
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "send_message",
+      description:
+        "Mengirim pesan/instruksi langsung ke subagent tertentu berdasarkan `agent_id`. Jika subagent sedang berjalan, pesan otomatis disisipkan sebagai `<direct-message>` sebelum langkah LLM berikutnya (mid-turn steering). Jika subagent sudah selesai/idle dan `wake_if_idle` true (default), subagent otomatis dibangunkan kembali di background dengan pesan tersebut!",
+      parameters: {
+        type: "object",
+        properties: {
+          agent_id: {
+            type: "string",
+            description: "ID subagent tujuan (misal 'sub_a1b2c3').",
+          },
+          message: {
+            type: "string",
+            description: "Isi instruksi, koreksi arah, revisi, atau info kontrak yang ingin dikirim langsung ke subagent tersebut.",
+          },
+          wake_if_idle: {
+            type: "boolean",
+            description: "Default: true. Jika true dan subagent sudah selesai/idle, bangunkan kembali di background untuk menangani pesan ini.",
+          },
+        },
+        required: ["agent_id", "message"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "wait_agent",
+      description:
+        "Menunggu satu, beberapa, atau seluruh subagent background hingga selesai dan mengembalikan laporan hasil kerjanya. Mendukung mode 'any' (kembali segera begitu subagent pertama selesai agar kamu bisa langsung memproses hasilnya sementara yang lain lanjut bekerja) atau 'all' (tunggu semua target selesai).",
+      parameters: {
+        type: "object",
+        properties: {
+          agent_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "Opsional. Daftar agent_id yang ingin ditunggu. Jika dikosongkan, menunggu seluruh subagent yang sedang berjalan di sesi ini.",
+          },
+          mode: {
+            type: "string",
+            enum: ["all", "any"],
+            description: "Mode tunggu: 'all' (default, tunggu semua target selesai) atau 'any' (kembali begitu salah satu target selesai lebih dulu).",
+          },
+          timeout_seconds: {
+            type: "number",
+            description: "Batas waktu tunggu dalam detik (default: 180, maks: 900). Bila timeout, subagent yang masih berjalan TIDAK dibunuh.",
+          },
+        },
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "interrupt_agent",
+      description:
+        "Menghentikan SATU subagent tertentu yang sedang berjalan secara selektif (tanpa mengganggu saudara lain) dan langsung membebaskan slot kapasitas aktifnya.",
+      parameters: {
+        type: "object",
+        properties: {
+          agent_id: {
+            type: "string",
+            description: "ID subagent yang ingin dihentikan (misal 'sub_a1b2c3').",
+          },
+          reason: {
+            type: "string",
+            description: "Opsional. Alasan penghentian (misal 'pendekatan diganti', 'tugas sudah tidak diperlukan').",
+          },
+        },
+        required: ["agent_id"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "swarm_post",
+      description:
+        "Memposting kabar koordinasi real-time ke Live Swarm Board (perubahan endpoint/schema/export, keputusan desain, pertanyaan, atau blocker) agar seluruh subagent paralel & Lead langsung menerimanya otomatis di ronde berikutnya.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["artifact", "decision", "question", "blocker", "status"],
+            description: "Jenis kabar: 'artifact' (endpoint/schema/file jadi), 'decision', 'question', 'blocker', atau 'status'.",
+          },
+          message: {
+            type: "string",
+            description: "Isi kabar singkat, padat, dan teknis (maks 1200 karakter).",
+          },
+          to: {
+            type: "string",
+            description: "Opsional. Target peran atau agent_id (mis. 'frontend', 'reviewer', 'lead').",
+          },
+          files: {
+            type: "array",
+            items: { type: "string" },
+            description: "Opsional. Daftar path file terkait.",
+          },
+        },
+        required: ["message"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "swarm_read",
+      description:
+        "Membaca status seluruh subagent aktif (file yang disentuh, worktree, langkah aktif) serta seluruh pesan terbaru di Live Swarm Board sesi ini.",
+      parameters: {
+        type: "object",
+        properties: {
+          kind: {
+            type: "string",
+            enum: ["artifact", "decision", "question", "blocker", "status"],
+            description: "Opsional. Saring berdasarkan jenis kabar.",
+          },
+          since_id: {
+            type: "number",
+            description: "Opsional. Hanya ambil pesan dengan nomor ID > since_id.",
+          },
+          limit: {
+            type: "number",
+            description: "Jumlah pesan maksimal yang ditampilkan (default: 25, maks: 60).",
+          },
+        },
       },
     },
   },

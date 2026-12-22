@@ -65,6 +65,8 @@ const skillsManager = require("../skillsManager.js");
 const webhookManager = require("../webhookManager.js");
 const { cancelPendingAsks } = require("../tools/ask");
 const { clearSessionTodos } = require("../tools/todo");
+const { clearSwarmBoard } = require("../lib/swarmBoard");
+const { interruptSessionSubagents } = require("../subagentManager.js");
 const { invalidateMemorySnapshot, clearTurnTraces } = require("../workspaceMemoryManager.js");
 const { getApprovalMode, setSessionApprovalMode, clearSessionApprovals } = require("../lib/toolHooks");
 const {
@@ -400,6 +402,7 @@ async function executeBurnSession(sessionId, { chatId = null } = {}) {
   let stoppedTurn = false;
   const droppedQueue = turnQueue.cancelPending(sessionId);
   cancelPendingAsks(sessionId, "dibatalkan oleh /burn");
+  interruptSessionSubagents(sessionId, "dihentikan oleh /burn");
   if (activeTurnSessions.has(sessionId)) {
     const ts = activeTurnSessions.get(sessionId);
     ts.cancelled = true;
@@ -430,6 +433,7 @@ async function executeBurnSession(sessionId, { chatId = null } = {}) {
 
   await newTopic(sessionId);
   clearSessionTodos(sessionId);
+  clearSwarmBoard(sessionId);
   clearTurnTraces(sessionId);
   clearSessionApprovals(sessionId);
   invalidateMemorySnapshot(sessionId);
@@ -952,6 +956,7 @@ function registerCommands(bot) {
     const sessionId = getSessionId(msg);
     const dropped = turnQueue.cancelPending(sessionId);
     const askedDropped = cancelPendingAsks(sessionId, "dihentikan lewat /stop");
+    const subagentsStopped = interruptSessionSubagents(sessionId, "dihentikan lewat /stop");
     if (activeTurnSessions.has(sessionId)) {
       const ts = activeTurnSessions.get(sessionId);
       ts.cancelled = true;
@@ -959,10 +964,14 @@ function registerCommands(bot) {
       await replyText(
         msg,
         "🛑 Menghentikan proses AI yang sedang berjalan..." +
+          (subagentsStopped ? `\n${subagentsStopped} subagent background juga dihentikan.` : "") +
           (dropped ? `\n${dropped} pesan yang menunggu di antrean juga dibatalkan.` : "")
       );
-    } else if (dropped) {
-      await replyText(msg, `🛑 ${dropped} pesan yang menunggu di antrean dibatalkan.`);
+    } else if (subagentsStopped || dropped) {
+      const parts = [];
+      if (subagentsStopped) parts.push(`${subagentsStopped} subagent background dihentikan`);
+      if (dropped) parts.push(`${dropped} pesan antrean dibatalkan`);
+      await replyText(msg, `🛑 ${parts.join(" & ")}.`);
     } else {
       await replyText(msg, "ℹ Tidak ada proses AI maraton yang sedang berjalan di sesi ini.");
     }
@@ -1022,8 +1031,10 @@ function registerCommands(bot) {
     }
 
     const sessionId = getSessionId(msg);
+    interruptSessionSubagents(sessionId, "dihentikan oleh /newtopic");
     await newTopic(sessionId);
     clearSessionTodos(sessionId);
+    clearSwarmBoard(sessionId);
     clearTurnTraces(sessionId);
     clearSessionApprovals(sessionId);
     invalidateMemorySnapshot(sessionId);
