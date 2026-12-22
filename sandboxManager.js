@@ -51,12 +51,15 @@ const SHARED_SUBDIRS = [
   "apt/deb-pool"
 ];
 
+let sharedDirsInitialized = false;
 function ensureSharedDirs() {
+  if (sharedDirsInitialized && fs.existsSync(SHARED_PACKAGES_DIR)) return;
   for (const sub of SHARED_SUBDIRS) {
     fs.mkdirSync(path.join(SHARED_PACKAGES_DIR, sub), { recursive: true });
   }
   fs.mkdirSync(BROWSER_PROFILES_BASE, { recursive: true });
   fs.mkdirSync(HOMES_BASE, { recursive: true });
+  sharedDirsInitialized = true;
 }
 
 function execFileP(cmd, args, opts = {}) {
@@ -158,6 +161,40 @@ const lastUsed = new Map(); // safeSessionId -> timestamp ms
 const sandboxPending = new Map(); // safeSessionId -> Promise<containerName>
 const syncedAptMtime = new Map(); // containerName -> mtimeMs
 let imageBuildPromise = null;
+/** TTL cache status container running agar setiap tool `bash` tidak memicu `docker inspect` ulang (default 5 menit). */
+const SANDBOX_VERIFY_TTL_MS = Math.max(
+  0,
+  process.env.SANDBOX_VERIFY_TTL_MS !== undefined && process.env.SANDBOX_VERIFY_TTL_MS !== ""
+    ? Number(process.env.SANDBOX_VERIFY_TTL_MS)
+    : 300_000
+);
+const SANDBOX_PATH_EXPORT =
+  'export PATH="/root/.local/bin:/opt/shared/bin:/opt/shared/pyuser/bin:/opt/shared/npm/bin:$PATH"';
+const verifiedContainers = new Map(); // safeSessionId -> { containerName, verifiedAt }
+
+function invalidateSandboxCache(sessionId) {
+  verifiedContainers.delete(getSafeSessionId(sessionId));
+}
+
+function getCachedVerifiedContainer(safeSessionId) {
+  if (SANDBOX_VERIFY_TTL_MS <= 0) return null;
+  const entry = verifiedContainers.get(safeSessionId);
+  if (!entry) return null;
+  if (Date.now() - entry.verifiedAt < SANDBOX_VERIFY_TTL_MS) {
+    return entry.containerName;
+  }
+  verifiedContainers.delete(safeSessionId);
+  return null;
+}
+
+function markContainerVerified(safeSessionId, containerName) {
+  verifiedContainers.set(safeSessionId, { containerName, verifiedAt: Date.now() });
+}
+
+function isContainerGoneError(err) {
+  const txt = `${err?.stderr || ""}\n${err?.message || ""}`;
+  return /no such container|is not running|is restarting|cannot exec in a stopped state|container .* is dead/i.test(txt);
+}
 
 function touchSandbox(sessionId) {
   lastUsed.set(getSafeSessionId(sessionId), Date.now());
@@ -349,9 +386,15 @@ function dockerRunArgs(safeSessionId, containerName, hostWorkspace, imageToUse) 
   return args;
 }
 
-function ensureSandboxAsync(sessionId) {
+function ensureSandboxAsync(sessionId, { forceVerify = false } = {}) {
   const safe = getSafeSessionId(sessionId);
   touchSandbox(safe);
+  if (!forceVerify) {
+    const cached = getCachedVerifiedContainer(safe);
+    if (cached) return Promise.resolve(cached);
+  } else {
+    verifiedContainers.delete(safe);
+  }
   if (!sandboxPending.has(safe)) {
     sandboxPending.set(
       safe,
@@ -386,6 +429,7 @@ async function ensureSandboxOnceAsync(safeSessionId) {
       await execFileP("docker", ["start", containerName], { stdio: ["pipe", "pipe", "pipe"] });
     }
     await syncExtraAptPackagesAsync(containerName);
+    markContainerVerified(safeSessionId, containerName);
     return containerName;
   } catch (_) {
     const imageToUse = await ensureSandboxImageAsync();
@@ -394,13 +438,20 @@ async function ensureSandboxOnceAsync(safeSessionId) {
       stdio: ["pipe", "pipe", "pipe"]
     });
     await syncExtraAptPackagesAsync(containerName);
+    markContainerVerified(safeSessionId, containerName);
     return containerName;
   }
 }
 
-function ensureSandbox(sessionId) {
+function ensureSandbox(sessionId, { forceVerify = false } = {}) {
   const safe = getSafeSessionId(sessionId);
   touchSandbox(safe);
+  if (!forceVerify) {
+    const cached = getCachedVerifiedContainer(safe);
+    if (cached) return cached;
+  } else {
+    verifiedContainers.delete(safe);
+  }
   const containerName = getSafeContainerName(safe);
   const hostWorkspace = getSessionWorkspace(safe);
   ensureSharedDirs();
@@ -421,6 +472,7 @@ function ensureSandbox(sessionId) {
       execFileSync("docker", ["start", containerName], { stdio: ["pipe", "pipe", "pipe"] });
     }
     syncExtraAptPackagesSync(containerName);
+    markContainerVerified(safe, containerName);
     return containerName;
   } catch (_) {
     const imageToUse = ensureSandboxImage();
@@ -430,6 +482,7 @@ function ensureSandbox(sessionId) {
       encoding: "utf-8"
     });
     syncExtraAptPackagesSync(containerName);
+    markContainerVerified(safe, containerName);
     return containerName;
   }
 }
@@ -439,21 +492,35 @@ function ensureSandbox(sessionId) {
 // ============================================================
 
 function execInSandbox(sessionId, command, options = {}) {
-  const containerName = ensureSandbox(sessionId);
+  const containerName = ensureSandbox(sessionId, { forceVerify: Boolean(options._retriedAfterCacheMiss) });
   const timeoutMs = options.timeout || 30_000;
   const maxBuffer = options.maxBuffer || 1024 * 1024;
   const cwd = toSandboxCwd(options.cwd);
 
-  return execFileSync("docker", ["exec", "-i", "-w", cwd, containerName, "bash", "-lc", command], {
-    timeout: timeoutMs,
-    maxBuffer,
-    encoding: "utf-8",
-    stdio: ["pipe", "pipe", "pipe"]
-  });
+  try {
+    const out = execFileSync(
+      "docker",
+      ["exec", "-i", "-w", cwd, containerName, "bash", "-c", `${SANDBOX_PATH_EXPORT}\n${command}`],
+      {
+        timeout: timeoutMs,
+        maxBuffer,
+        encoding: "utf-8",
+        stdio: ["pipe", "pipe", "pipe"]
+      }
+    );
+    markContainerVerified(getSafeSessionId(sessionId), containerName);
+    return out;
+  } catch (err) {
+    if (!options._retriedAfterCacheMiss && isContainerGoneError(err)) {
+      invalidateSandboxCache(sessionId);
+      return execInSandbox(sessionId, command, { ...options, _retriedAfterCacheMiss: true });
+    }
+    throw err;
+  }
 }
 
 async function execInSandboxAsync(sessionId, command, options = {}) {
-  const containerName = await ensureSandboxAsync(sessionId);
+  const containerName = await ensureSandboxAsync(sessionId, { forceVerify: Boolean(options._retriedAfterCacheMiss) });
   const timeoutMs = options.timeout || 120_000;
   const timeoutSec = Math.max(1, Math.ceil(timeoutMs / 1000));
   const maxBuffer = options.maxBuffer || 4 * 1024 * 1024;
@@ -461,105 +528,115 @@ async function execInSandboxAsync(sessionId, command, options = {}) {
   const niceArgs = options.lowPriority ? ["nice", "-n", "10", "ionice", "-c2", "-n7"] : [];
   const shouldAbort = typeof options.shouldAbort === "function" ? options.shouldAbort : null;
 
-  return new Promise((resolve, reject) => {
-    // Bungkus dengan `timeout --kill-after=5` di dalam container agar proses child di dalam Docker
-    // benar-benar ikut mati saat timeout (bukan hanya memutus client `docker exec` di host).
-    const child = spawn(
-      "docker",
-      ["exec", "-i", "-w", cwd, containerName, ...niceArgs, "timeout", "--kill-after=5", String(timeoutSec), "bash", "-s"],
-      { stdio: ["pipe", "pipe", "pipe"] }
-    );
+  try {
+    const out = await new Promise((resolve, reject) => {
+      // Bungkus dengan `timeout --kill-after=5` di dalam container agar proses child di dalam Docker
+      // benar-benar ikut mati saat timeout (bukan hanya memutus client `docker exec` di host).
+      const child = spawn(
+        "docker",
+        ["exec", "-i", "-w", cwd, containerName, ...niceArgs, "timeout", "--kill-after=5", String(timeoutSec), "bash", "-s"],
+        { stdio: ["pipe", "pipe", "pipe"] }
+      );
 
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let aborted = false;
-    let overflow = false;
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      let aborted = false;
+      let overflow = false;
 
-    // Timer host diberi margin +3 detik setelah timeout di dalam container agar exit code 124 sempat kembali rapi.
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill("SIGKILL"); } catch (_) {}
-    }, timeoutMs + 3000);
-
-    const abortPoller = shouldAbort
-      ? setInterval(() => {
-          if (shouldAbort()) {
-            aborted = true;
-            try { child.kill("SIGKILL"); } catch (_) {}
-          }
-        }, 250)
-      : null;
-
-    const cleanupTimers = () => {
-      clearTimeout(timer);
-      if (abortPoller) clearInterval(abortPoller);
-    };
-
-    const checkOverflow = () => {
-      if (stdout.length + stderr.length > maxBuffer) {
-        overflow = true;
+      // Timer host diberi margin +3 detik setelah timeout di dalam container agar exit code 124 sempat kembali rapi.
+      const timer = setTimeout(() => {
+        timedOut = true;
         try { child.kill("SIGKILL"); } catch (_) {}
-      }
-    };
+      }, timeoutMs + 3000);
 
-    child.stdout.on("data", (chunk) => {
-      touchSandbox(sessionId);
-      stdout += chunk;
-      checkOverflow();
-    });
-    child.stderr.on("data", (chunk) => {
-      touchSandbox(sessionId);
-      stderr += chunk;
-      checkOverflow();
-    });
-    child.stdin.on("error", () => {});
-    child.on("error", (err) => {
-      cleanupTimers();
-      err.stdout = stdout;
-      err.stderr = stderr;
-      reject(err);
-    });
-    child.on("close", (code, signal) => {
-      cleanupTimers();
-      touchSandbox(sessionId);
-      if (aborted) {
-        const err = new Error("Perintah dibatalkan oleh pengguna (/stop)");
-        err.aborted = true;
-        err.stdout = stdout;
-        err.stderr = stderr;
-        reject(err);
-        return;
-      }
-      if (timedOut || code === 124) {
-        const err = new Error(`Perintah dihentikan setelah ${timeoutSec} detik`);
-        err.killed = true;
-        err.stdout = stdout;
-        err.stderr = stderr;
-        reject(err);
-        return;
-      }
-      if (overflow) {
-        const err = new Error("Output perintah (stdout/stderr) melebihi batas buffer dan dihentikan");
-        err.stdout = stdout;
-        err.stderr = stderr;
-        err.code = code;
-        reject(err);
-        return;
-      }
-      if (code !== 0) {
-        const err = new Error(`Perintah selesai dengan kode ${code ?? signal}`);
-        err.code = code;
-        err.stdout = stdout;
-        err.stderr = stderr;
-        reject(err);
-        return;
-      }
-      resolve(stdout);
-    });
+      const abortPoller = shouldAbort
+        ? setInterval(() => {
+            if (shouldAbort()) {
+              aborted = true;
+              try { child.kill("SIGKILL"); } catch (_) {}
+            }
+          }, 250)
+        : null;
 
-    child.stdin.end(`export PATH="/root/.local/bin:/opt/shared/bin:/opt/shared/pyuser/bin:/opt/shared/npm/bin:$PATH"\n${command}\n`);
-  });
+      const cleanupTimers = () => {
+        clearTimeout(timer);
+        if (abortPoller) clearInterval(abortPoller);
+      };
+
+      const checkOverflow = () => {
+        if (stdout.length + stderr.length > maxBuffer) {
+          overflow = true;
+          try { child.kill("SIGKILL"); } catch (_) {}
+        }
+      };
+
+      child.stdout.on("data", (chunk) => {
+        touchSandbox(sessionId);
+        stdout += chunk;
+        checkOverflow();
+      });
+      child.stderr.on("data", (chunk) => {
+        touchSandbox(sessionId);
+        stderr += chunk;
+        checkOverflow();
+      });
+      child.stdin.on("error", () => {});
+      child.on("error", (err) => {
+        cleanupTimers();
+        err.stdout = stdout;
+        err.stderr = stderr;
+        reject(err);
+      });
+      child.on("close", (code, signal) => {
+        cleanupTimers();
+        touchSandbox(sessionId);
+        if (aborted) {
+          const err = new Error("Perintah dibatalkan oleh pengguna (/stop)");
+          err.aborted = true;
+          err.stdout = stdout;
+          err.stderr = stderr;
+          reject(err);
+          return;
+        }
+        if (timedOut || code === 124) {
+          const err = new Error(`Perintah dihentikan setelah ${timeoutSec} detik`);
+          err.killed = true;
+          err.stdout = stdout;
+          err.stderr = stderr;
+          reject(err);
+          return;
+        }
+        if (overflow) {
+          const err = new Error("Output perintah (stdout/stderr) melebihi batas buffer dan dihentikan");
+          err.stdout = stdout;
+          err.stderr = stderr;
+          err.code = code;
+          reject(err);
+          return;
+        }
+        if (code !== 0) {
+          const err = new Error(`Perintah selesai dengan kode ${code ?? signal}`);
+          err.code = code;
+          err.stdout = stdout;
+          err.stderr = stderr;
+          reject(err);
+          return;
+        }
+        resolve(stdout);
+      });
+
+      child.stdin.end(`${SANDBOX_PATH_EXPORT}\n${command}\n`);
+    });
+    markContainerVerified(getSafeSessionId(sessionId), containerName);
+    return out;
+  } catch (err) {
+    if (!options._retriedAfterCacheMiss && isContainerGoneError(err)) {
+      invalidateSandboxCache(sessionId);
+      return execInSandboxAsync(sessionId, command, { ...options, _retriedAfterCacheMiss: true });
+    }
+    throw err;
+  }
 }
 
 function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
@@ -603,6 +680,14 @@ function startBackgroundInSandbox(sessionId, command, jobId, options = {}) {
       stdio: ["pipe", "pipe", "pipe"]
     });
   } catch (err) {
+    if (!options._retriedAfterCacheMiss && isContainerGoneError(err)) {
+      invalidateSandboxCache(sessionId);
+      const freshContainer = ensureSandbox(sessionId, { forceVerify: true });
+      execFileSync("docker", ["exec", "-d", "-w", sandboxCwd, freshContainer, ...nicePrefix, "bash", "-c", wrapper], {
+        stdio: ["pipe", "pipe", "pipe"]
+      });
+      return { logPath: options.separateStreams ? outPath : logPath, outPath, errPath, exitPath };
+    }
     for (const p of [logPath, outPath, errPath, scriptPath, exitPath, exitTmpPath]) {
       try { fs.unlinkSync(p); } catch (_) {}
     }
@@ -699,6 +784,7 @@ function resetSandbox(sessionId) {
   const safe = getSafeSessionId(sessionId);
   cleanupSessionRuntimeSafe(safe);
   lastUsed.delete(safe);
+  verifiedContainers.delete(safe);
   const containerName = getSafeContainerName(safe);
   syncedAptMtime.delete(containerName);
   try {
@@ -713,6 +799,7 @@ function stopSandbox(sessionId) {
   const safe = getSafeSessionId(sessionId);
   cleanupSessionRuntimeSafe(safe);
   lastUsed.delete(safe);
+  verifiedContainers.delete(safe);
   try {
     execFileSync("docker", ["stop", "-t", "3", getSafeContainerName(safe)], {
       stdio: ["pipe", "pipe", "pipe"],
@@ -853,6 +940,7 @@ function startSandboxIdleReaper({ idleMinutes = DEFAULT_IDLE_MINUTES, intervalMs
       }
 
       lastUsed.delete(slug);
+      verifiedContainers.delete(slug);
       console.log(`[Sandbox Reaper] Menidurkan ${name} (idle > ${idleMinutes} menit)`);
       execFileP("docker", ["stop", "-t", "3", name], { stdio: ["pipe", "pipe", "pipe"], timeout: 60_000 }).catch(
         () => {}
@@ -872,6 +960,9 @@ module.exports = {
   ensureSandboxImageAsync,
   ensureSharedDirs,
   touchSandbox,
+  invalidateSandboxCache,
+  isContainerGoneError,
+  SANDBOX_VERIFY_TTL_MS,
   execInSandbox,
   execInSandboxAsync,
   startBackgroundInSandbox,

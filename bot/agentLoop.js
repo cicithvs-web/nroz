@@ -365,9 +365,16 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     turnState.activeToolJobId = jobId ? String(jobId).trim() : null;
   };
 
-  // Di chat pribadi, push ke sendRichMessageDraft selama tidak sedang dipakai live terminal stream atau menunggu ask_user
-  const pushRichDraft = (payloadOpts) => {
-    if (!isPrivate || isDraftStreaming(chatId) || pendingAskCount(sessionId) > 0) return Promise.resolve(false);
+  // Di chat pribadi, push ke sendRichMessageDraft secara NON-BLOCKING (coalesced latest-only queue)
+  // agar roundtrip HTTPS ke Telegram tidak pernah menahan eksekusi SSE stream maupun tool calls!
+  let draftInFlight = null;
+  let queuedDraftPayload = null;
+  let draftClosed = false;
+
+  const sendSingleRichDraft = (payloadOpts) => {
+    if (draftClosed || !isPrivate || isDraftStreaming(chatId) || pendingAskCount(sessionId) > 0) {
+      return Promise.resolve(false);
+    }
     const md = buildRichDraftMarkdown({
       showThinking: SHOW_THINKING_ON,
       showSteps: SHOW_STEPS_ON,
@@ -378,7 +385,38 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     return sendRichDraft(chatId, turnDraftId, md, msg.message_thread_id, {
       can_stop: true,
       keep_on_stop: true
+    }).catch(() => false);
+  };
+
+  const pumpDraftQueue = () => {
+    if (draftInFlight || !queuedDraftPayload || draftClosed) return;
+    const next = queuedDraftPayload;
+    queuedDraftPayload = null;
+    draftInFlight = sendSingleRichDraft(next).finally(() => {
+      draftInFlight = null;
+      if (queuedDraftPayload && !draftClosed) pumpDraftQueue();
     });
+  };
+
+  const pushRichDraft = (payloadOpts) => {
+    if (draftClosed || !isPrivate || isDraftStreaming(chatId) || pendingAskCount(sessionId) > 0) {
+      return Promise.resolve(false);
+    }
+    queuedDraftPayload = payloadOpts;
+    pumpDraftQueue();
+    return draftInFlight || Promise.resolve(true);
+  };
+
+  // Tutup antrean draft sebelum mengirim jawaban final / stop agar tidak ada draft telat menimpa pesan akhir
+  const closeAndDrainDrafts = async () => {
+    draftClosed = true;
+    queuedDraftPayload = null;
+    if (draftInFlight) {
+      await Promise.race([
+        draftInFlight.catch(() => {}),
+        new Promise((r) => setTimeout(r, 1500))
+      ]);
+    }
   };
 
   // Pemantau progres 3-lapis: Lapis 1 heartbeat draft 0-token (~10s) + Lapis 3 AI Narrator read-only (>90s)
@@ -430,7 +468,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     if (typeof doomGuard.reset === "function") doomGuard.reset();
 
     if (isPrivate && !isDraftStreaming(chatId)) {
-      await pushRichDraft({
+      pushRichDraft({
         statusText: `🧭 Menyesuaikan pekerjaan dengan arahan barumu...`
       });
     }
@@ -438,10 +476,10 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
   };
 
   try {
-    // Di chat pribadi, matikan typing biasa dan tampilkan placeholder native <tg-thinking> seketika!
+    // Di chat pribadi, matikan typing biasa dan tampilkan placeholder native <tg-thinking> seketika (non-blocking)!
     if (isPrivate && !isDraftStreaming(chatId)) {
       stopTyping(typing);
-      await pushRichDraft({ statusText: `🧠 Menghubungi ${model || "AI"}...` });
+      pushRichDraft({ statusText: `🧠 Menghubungi ${model || "AI"}...` });
     }
 
     for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
@@ -452,6 +490,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         turnState.finishing = true;
         console.log(`[Tool Loop] Dihentikan oleh user di sesi ${sessionId}`);
         stopTypingFn();
+        await closeAndDrainDrafts();
         checkpoint("stopped");
         await replyTextFn(
           "🛑 Pekerjaan mandiri AI berhasil dihentikan atas permintaanmu." +
@@ -496,7 +535,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         toolCalls = [];
 
         if (mIdx > 0 && isPrivate && !isDraftStreaming(chatId)) {
-          await pushRichDraft({
+          pushRichDraft({
             statusText: `🔄 Model sebelumnya gangguan — beralih ke ${candidateLabel}...`
           });
         }
@@ -553,7 +592,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
               if (now - lastDraftTime >= RICH_DRAFT_INTERVAL_MS && totalLen !== lastDraftLen) {
                 lastDraftTime = now;
                 lastDraftLen = totalLen;
-                await pushRichDraft({
+                pushRichDraft({
                   content: assistantContent,
                   reasoning: assistantReasoning,
                   statusText: assistantContent ? "" : `💭 Sedang bernalar (${candidateLabel})...`
@@ -720,11 +759,11 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           if (type === "photo") turnMediaSent.photos++;
           if (type === "file") turnMediaSent.files++;
         },
-        onSubagentProgress: async ({ role, tool, args }) => {
+        onSubagentProgress: ({ role, tool, args }) => {
           const subDesc = `Subagent (${role}): ${describeToolCall(tool, args)}`;
           setTurnPhase("subagent", subDesc, { toolName: tool, jobId: args?.job_id || null });
           if (isPrivate) {
-            await pushRichDraft({
+            pushRichDraft({
               statusText: `🤖 ${subDesc}...`
             });
           }
@@ -749,7 +788,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         const ringkasanParalel = prepared.map((p) => p.langkah).join(" · ").slice(0, 180);
         setTurnPhase("tool", `${prepared.length} tool paralel: ${ringkasanParalel}`);
         if (isPrivate) {
-          await pushRichDraft({
+          pushRichDraft({
             statusText: `⚡ Menjalankan ${prepared.length} tool paralel: ${ringkasanParalel}...`
           });
         }
@@ -783,7 +822,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         }
 
         if (isPrivate) {
-          await pushRichDraft({ statusText: `🧠 Menganalisis hasil ${prepared.length} tool...` });
+          pushRichDraft({ statusText: `🧠 Menganalisis hasil ${prepared.length} tool...` });
         }
       } else {
         for (const toolCall of toolCalls) {
@@ -801,7 +840,9 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
               langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
                 ? `⚡ Sedang ${langkah}...`
                 : `⚡ Sedang melakukan ${langkah}...`;
-            await pushRichDraft({ statusText: actionText });
+            pushRichDraft({ statusText: actionText });
+          } else if (fnName === "ask_user") {
+            queuedDraftPayload = null;
           }
 
           let result;
@@ -828,7 +869,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
           if (isPrivate) {
             const prefix = ok ? "✅ Selesai: " : "⚠️ Gagal: ";
             const draftDetail = ringkas ? `${prefix}${langkah} (${ringkas.slice(0, 60)})` : `${prefix}${langkah}...`;
-            await pushRichDraft({ statusText: draftDetail });
+            pushRichDraft({ statusText: draftDetail });
           }
 
           currentMessages.push({ role: "tool", tool_call_id: toolCall.id, content: result });
@@ -913,6 +954,7 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         ? ""
         : `${model}${steps.length ? ` • ${steps.length} tool` : ""} • ${elapsedSec}s`;
 
+    await closeAndDrainDrafts();
     const sent = await sendFinalFn(answer, {
       reasoning: finalReasoning,
       steps,
@@ -946,6 +988,8 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     // 5. Padatkan riwayat ke Summary di background jika obrolan sudah banyak
     triggerBackgroundCompaction(sessionId);
   } finally {
+    draftClosed = true;
+    queuedDraftPayload = null;
     progressMonitor.stop();
     turnState.finishing = true;
     if (activeTurnSessions.get(sessionId) === turnState) activeTurnSessions.delete(sessionId);
