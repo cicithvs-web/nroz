@@ -18,15 +18,19 @@ const { assertPublicUrl, safeFetch } = require("./lib/netGuard");
 const DATA_FILE = process.env.SCHEDULER_DATA_FILE || path.join(__dirname, "scheduler_data.json");
 const DEFAULT_TZ = "Asia/Jakarta";
 const MAX_SEND_ATTEMPTS = 10;
-const REPEATS = ["none", "daily", "weekdays", "weekly", "monthly"];
+const REPEATS = ["none", "hourly", "daily", "weekdays", "weekly", "monthly"];
 
 const REPEAT_LABEL = {
   none: "sekali",
+  hourly: "setiap jam",
   daily: "setiap hari",
   weekdays: "setiap hari kerja (Sen–Jum)",
   weekly: "setiap minggu",
   monthly: "setiap bulan"
 };
+
+const MAX_INTERVAL_MINUTES = 7 * 24 * 60; // maksimal 7 hari (10080 menit)
+const MAX_QUEUE_RETRIES = 3;
 
 const TZ_ABBR = { "Asia/Jakarta": "WIB", "Asia/Pontianak": "WIB", "Asia/Makassar": "WITA", "Asia/Jayapura": "WIT" };
 
@@ -41,6 +45,93 @@ let reminderTickRunning = false;
 let watchdogTickRunning = false;
 let agentTickRunning = false;
 let agentTaskCounter = 0; // penambah id unik: tidak mungkin dua tugas punya id sama
+/** Set ID tugas agent yang sedang berjalan / mengantre di turnQueue (untuk anti-overlap). */
+const inFlightAgentTasks = new Set();
+/** Set ID tugas yang dibatalkan user saat sudah terlanjur masuk antrean turnQueue. */
+const cancelledTaskIds = new Set();
+
+function formatIntervalLabel(intervalMinutes) {
+  const mins = Math.floor(Number(intervalMinutes) || 0);
+  if (mins <= 0) return "";
+  if (mins % 60 === 0) {
+    const hrs = mins / 60;
+    return hrs === 1 ? "setiap 1 jam" : `setiap ${hrs} jam`;
+  }
+  return `setiap ${mins} menit`;
+}
+
+function formatScheduleRepeat(item) {
+  if (!item) return "sekali";
+  if (Number(item.intervalMinutes) > 0) return formatIntervalLabel(item.intervalMinutes);
+  if (item.repeat && item.repeat !== "none" && REPEAT_LABEL[item.repeat]) return REPEAT_LABEL[item.repeat];
+  return "sekali";
+}
+
+function isRecurringAgentTask(t) {
+  return Boolean(t && ((Number(t.intervalMinutes) > 0) || (t.repeat && t.repeat !== "none")));
+}
+
+function isAgentTaskInFlight(id) {
+  return inFlightAgentTasks.has(String(id || ""));
+}
+
+/**
+ * Normalisasi teks instruksi tugas untuk deteksi anti-duplikat cerdas (termasuk pola
+ * self-rescheduling yang angkanya/timestamp-nya sedikit berubah antar-ronde).
+ */
+function normalizeTaskLine(line) {
+  return String(line || "")
+    .toLowerCase()
+    .replace(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, " ")
+    .replace(/\b\d{1,2}[:.]\d{2}(?::\d{2})?\b/g, " ")
+    .replace(/\b\d+(?:[.,]\d+)*\b/g, " ")
+    .replace(/[^a-z\u00c0-\u024f\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractTaskWordSet(text) {
+  const norm = normalizeTaskLine(text);
+  const set = new Set();
+  for (const w of norm.split(" ")) {
+    if (w.length >= 3) set.add(w);
+  }
+  return set;
+}
+
+function isDuplicateAgentTaskText(existingText, newText) {
+  const aRaw = String(existingText || "").replace(/\s+/g, " ").trim().toLowerCase();
+  const bRaw = String(newText || "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (!aRaw || !bRaw) return false;
+  if (aRaw === bRaw) return true;
+
+  // Cek baris pertama / judul template untuk prompt multi-baris atau panjang
+  const aFirstRaw = String(existingText || "").split(/\r?\n/).find((l) => l.trim()) || "";
+  const bFirstRaw = String(newText || "").split(/\r?\n/).find((l) => l.trim()) || "";
+  const aFirst = normalizeTaskLine(aFirstRaw);
+  const bFirst = normalizeTaskLine(bFirstRaw);
+  if (aFirst.length >= 20 && bFirst.length >= 20) {
+    if (aFirst === bFirst) return true;
+    const shorter = aFirst.length <= bFirst.length ? aFirst : bFirst;
+    const longer = aFirst.length <= bFirst.length ? bFirst : aFirst;
+    if (shorter.length >= 25 && longer.startsWith(shorter)) return true;
+  }
+
+  // Cek kemiripan kata (Jaccard) untuk template panjang dengan angka/status yang diperbarui
+  const setA = extractTaskWordSet(existingText);
+  const setB = extractTaskWordSet(newText);
+  if (setA.size >= 8 && setB.size >= 8) {
+    let intersection = 0;
+    for (const w of setA) {
+      if (setB.has(w)) intersection++;
+    }
+    const union = setA.size + setB.size - intersection;
+    if (union > 0 && intersection / union >= 0.72) {
+      return true;
+    }
+  }
+  return false;
+}
 
 // ============================================================
 // UTILITAS ZONA WAKTU (tanpa dependensi, memakai Intl)
@@ -160,7 +251,22 @@ function parseAt(at, tz = DEFAULT_TZ, nowMs = Date.now()) {
  * beruntun).
  * @param {number} anchorDay tanggal asli untuk 'monthly' (31 -> akhir bulan di bulan pendek)
  */
-function nextOccurrence(prevMs, repeat, tz = DEFAULT_TZ, nowMs = Date.now(), anchorDay = null) {
+function nextOccurrence(prevMs, repeat, tz = DEFAULT_TZ, nowMs = Date.now(), anchorDay = null, intervalMinutes = null) {
+  const intMins = Number(intervalMinutes);
+  if (Number.isFinite(intMins) && intMins > 0) {
+    const stepMs = Math.max(1, Math.floor(intMins)) * 60_000;
+    const base = Number(prevMs);
+    if (base + stepMs > nowMs) return base + stepMs;
+    const missed = Math.floor((nowMs - base) / stepMs) + 1;
+    return base + missed * stepMs;
+  }
+  if (repeat === "hourly") {
+    const stepMs = 60 * 60_000;
+    const base = Number(prevMs);
+    if (base + stepMs > nowMs) return base + stepMs;
+    const missed = Math.floor((nowMs - base) / stepMs) + 1;
+    return base + missed * stepMs;
+  }
   if (!repeat || repeat === "none") return null;
   let parts = getZonedParts(prevMs, tz);
   const day0 = anchorDay || parts.day;
@@ -239,6 +345,8 @@ function loadData() {
     normalizeTarget(t);
     if (!REPEATS.includes(t.repeat)) t.repeat = "none";
     t.timezone = t.timezone || DEFAULT_TZ;
+    t.intervalMinutes = Number(t.intervalMinutes) > 0 ? Math.floor(Number(t.intervalMinutes)) : null;
+    t.queueRetries = Number(t.queueRetries) || 0;
     return t;
   });
 }
@@ -426,7 +534,8 @@ async function checkWatchdogs(now = Date.now()) {
 /**
  * Tick tugas agent terjadwal. Eksekusi agent TIDAK di-await di sini (bisa berjalan
  * ber-menit) — cukup dipicu sekali; antrean giliran per sesi di bot/turnQueue.js yang
- * mencegah dua tugas bertabrakan.
+ * mencegah dua tugas bertabrakan, dan `inFlightAgentTasks` mencegah tugas berulang
+ * yang sama menumpuk (anti-overlap) ketika eksekusi sebelumnya masih berjalan.
  */
 async function checkAgentTasks(now = Date.now()) {
   if (!botInstance || agentTickRunning) return;
@@ -440,28 +549,69 @@ async function checkAgentTasks(now = Date.now()) {
     const { runAgentTask } = require("./bot/agentTrigger.js");
 
     for (const t of due) {
-      const recurring = t.repeat && t.repeat !== "none";
+      const recurring = isRecurringAgentTask(t);
+      const alreadyRunning = inFlightAgentTasks.has(t.id);
+
       if (recurring) {
-        const nextMs = nextOccurrence(t.targetTime, t.repeat, t.timezone, now, t.anchorDay);
+        const nextMs = nextOccurrence(t.targetTime, t.repeat, t.timezone, now, t.anchorDay, t.intervalMinutes);
         t.targetTime = nextMs;
+        if (alreadyRunning) {
+          console.log(
+            `[Scheduler] Anti-overlap: lewati tick tugas ${t.id} karena eksekusi sebelumnya masih berjalan/antre; jadwal berikutnya ${formatInZone(nextMs, t.timezone)}.`
+          );
+          changed = true;
+          continue;
+        }
         t.lastFiredAt = now;
       } else {
+        if (alreadyRunning) continue;
         agentTasks = agentTasks.filter((x) => x.id !== t.id);
       }
       changed = true;
 
+      cancelledTaskIds.delete(t.id);
+      inFlightAgentTasks.add(t.id);
+
       runAgentTask({
+        taskId: t.id,
         sessionId: t.sessionId,
         chatId: t.chatId,
         threadId: t.threadId,
         sourceLabel: "Tugas Terjadwal",
         prompt: t.task,
-        notify: true
-      }).then((res) => {
-        if (!res.started) {
-          console.warn(`[Scheduler] Tugas agent ${t.id} tidak jalan: ${res.reason}`);
-        }
-      }).catch((err) => console.error(`[Scheduler] Tugas agent ${t.id} error:`, err.message));
+        notify: true,
+        shouldSkip: () => cancelledTaskIds.has(t.id)
+      })
+        .then((res) => {
+          if (!res.started) {
+            console.warn(`[Scheduler] Tugas agent ${t.id} tidak jalan: ${res.reason}`);
+            // Jika tugas sekali-jalan gagal masuk karena antrean sedang penuh, tunda otomatis +2 menit (maks 3x) agar tidak hilang diam-diam!
+            if (
+              !recurring &&
+              res.code === "QUEUE_FULL" &&
+              !cancelledTaskIds.has(t.id) &&
+              (Number(t.queueRetries) || 0) < MAX_QUEUE_RETRIES
+            ) {
+              const retryItem = {
+                ...t,
+                targetTime: Date.now() + 2 * 60_000,
+                queueRetries: (Number(t.queueRetries) || 0) + 1
+              };
+              const hasSimilar = agentTasks.some(
+                (existing) => existing.sessionId === retryItem.sessionId && isDuplicateAgentTaskText(existing.task, retryItem.task)
+              );
+              if (!hasSimilar) {
+                agentTasks.push(retryItem);
+                saveData();
+              }
+            }
+          }
+        })
+        .catch((err) => console.error(`[Scheduler] Tugas agent ${t.id} error:`, err.message))
+        .finally(() => {
+          inFlightAgentTasks.delete(t.id);
+          cancelledTaskIds.delete(t.id);
+        });
     }
   } finally {
     if (changed) saveData();
@@ -544,17 +694,61 @@ async function addWatchdog({ sessionId, chatId, threadId = null, url, intervalMi
 }
 
 /**
- * Menambahkan tugas agent terjadwal. Saat waktunya tiba, agent dibangunkan dengan `task`
- * (bukan sekadar teks pengingat) — lihat checkAgentTasks().
+ * Menambahkan tugas agent terjadwal (dengan anti-duplikat/upsert cerdas per sesi dan dukungan
+ * `intervalMinutes` untuk interval fleksibel seperti tiap 30/60 menit tanpa self-reschedule).
  */
-function addAgentTask({ sessionId, chatId, threadId = null, task, targetTime, repeat = "none", timezone = DEFAULT_TZ }) {
+function addAgentTask({
+  sessionId,
+  chatId,
+  threadId = null,
+  task,
+  targetTime,
+  repeat = "none",
+  intervalMinutes = null,
+  timezone = DEFAULT_TZ,
+  allowDuplicate = false
+}) {
   if (!REPEATS.includes(repeat)) throw new Error(`repeat harus salah satu dari: ${REPEATS.join(", ")}`);
   assertTimezone(timezone);
   const prompt = String(task || "").trim();
   if (!prompt) throw new Error("Instruksi tugas (task) tidak boleh kosong.");
   if (prompt.length > MAX_AGENT_TASK_LEN) throw new Error(`Instruksi tugas maksimal ${MAX_AGENT_TASK_LEN} karakter.`);
 
+  let cleanInterval = null;
+  if (intervalMinutes !== undefined && intervalMinutes !== null && intervalMinutes !== "") {
+    const mins = Number(intervalMinutes);
+    if (!Number.isFinite(mins) || mins < 1 || mins > MAX_INTERVAL_MINUTES) {
+      throw new Error(`every_minutes harus berupa angka antara 1 sampai ${MAX_INTERVAL_MINUTES} menit.`);
+    }
+    cleanInterval = Math.floor(mins);
+  }
+  const effectiveRepeat = cleanInterval ? "none" : repeat;
   const sid = String(sessionId ?? chatId);
+
+  // Anti-duplikat (upsert): jika sudah ada jadwal dengan template/instruksi sama di sesi ini,
+  // perbarui di tempat agar tugas self-reschedule tidak pernah membelah diri menjadi 2 kembar!
+  if (!allowDuplicate) {
+    const existing = agentTasks.find((t) => t.sessionId === sid && isDuplicateAgentTaskText(t.task, prompt));
+    if (existing) {
+      existing.task = prompt;
+      existing.targetTime = Number(targetTime);
+      existing.repeat = effectiveRepeat;
+      existing.intervalMinutes = cleanInterval;
+      existing.timezone = timezone;
+      existing.anchorDay = effectiveRepeat === "monthly" ? getZonedParts(Number(targetTime), timezone).day : null;
+      existing.queueRetries = 0;
+      existing.updatedAt = Date.now();
+      saveData();
+      Object.defineProperty(existing, "updatedExisting", {
+        value: true,
+        enumerable: false,
+        configurable: true,
+        writable: true
+      });
+      return existing;
+    }
+  }
+
   const perSession = agentTasks.filter((t) => t.sessionId === sid).length;
   if (perSession >= MAX_AGENT_TASKS_PER_SESSION) {
     throw new Error(`Batas ${MAX_AGENT_TASKS_PER_SESSION} tugas agent per sesi tercapai. Hapus yang tidak dipakai lewat /tasks.`);
@@ -567,10 +761,12 @@ function addAgentTask({ sessionId, chatId, threadId = null, task, targetTime, re
     threadId: threadId ?? null,
     task: prompt,
     targetTime: Number(targetTime),
-    repeat,
+    repeat: effectiveRepeat,
+    intervalMinutes: cleanInterval,
     timezone,
-    anchorDay: repeat === "monthly" ? getZonedParts(Number(targetTime), timezone).day : null,
+    anchorDay: effectiveRepeat === "monthly" ? getZonedParts(Number(targetTime), timezone).day : null,
     lastFiredAt: 0,
+    queueRetries: 0,
     createdAt: Date.now()
   };
   agentTasks.push(agentTask);
@@ -598,16 +794,22 @@ function getTask(id) {
 
 function removeTask(sessionId, id) {
   const sid = String(sessionId);
+  const cleanId = String(id || "").trim();
   const beforeR = reminders.length;
   const beforeW = watchdogs.length;
   const beforeA = agentTasks.length;
 
-  reminders = reminders.filter((r) => !(r.sessionId === sid && r.id === id));
-  watchdogs = watchdogs.filter((w) => !(w.sessionId === sid && w.id === id));
-  agentTasks = agentTasks.filter((t) => !(t.sessionId === sid && t.id === id));
+  reminders = reminders.filter((r) => !(r.sessionId === sid && r.id === cleanId));
+  watchdogs = watchdogs.filter((w) => !(w.sessionId === sid && w.id === cleanId));
+  agentTasks = agentTasks.filter((t) => !(t.sessionId === sid && t.id === cleanId));
 
   const removed = beforeR !== reminders.length || beforeW !== watchdogs.length || beforeA !== agentTasks.length;
   if (removed) saveData();
+  // Jika tugas baru saja terpicu dan masih duduk mengantre di turnQueue, tandai batal agar dilewati saat gilirannya tiba
+  if (inFlightAgentTasks.has(cleanId)) {
+    cancelledTaskIds.add(cleanId);
+    return true;
+  }
   return removed;
 }
 
@@ -620,10 +822,15 @@ module.exports = {
   listTasks,
   getTask,
   removeTask,
+  isAgentTaskInFlight,
+  isDuplicateAgentTaskText,
+  formatIntervalLabel,
+  formatScheduleRepeat,
   // diekspor untuk tool, tampilan /tasks, dan unit test
   DEFAULT_TZ,
   REPEATS,
   REPEAT_LABEL,
+  MAX_INTERVAL_MINUTES,
   parseAt,
   nextOccurrence,
   formatInZone,
@@ -632,5 +839,9 @@ module.exports = {
   splitSessionId,
   checkReminders,
   checkWatchdogs,
-  _reloadForTests: loadData
+  _reloadForTests: () => {
+    inFlightAgentTasks.clear();
+    cancelledTaskIds.clear();
+    loadData();
+  }
 };

@@ -40,91 +40,139 @@ function syntheticMsg(chatId, threadId) {
  * @param {number|null} [o.threadId]
  * @param {string} o.sourceLabel  label sumber untuk memori & chat, mis. "Tugas Terjadwal" / "Webhook: nama"
  * @param {string} o.prompt       instruksi pemicu
- * @param {boolean} [o.notify=true] kirim pesan "mulai mengerjakan" ke chat
- * @returns {Promise<{ started: boolean, reason?: string }>}
+ * @param {boolean} [o.notify=true] kirim pesan status antrean/mulai ke chat
+ * @param {string|null} [o.taskId=null] ID tugas terjadwal opsional
+ * @param {(() => boolean)|null} [o.shouldSkip=null] jika mengembalikan true saat giliran tiba, eksekusi dilewati
+ * @returns {Promise<{ started: boolean, queued?: boolean, skipped?: boolean, code?: string, reason?: string }>}
  */
-async function runAgentTask({ sessionId, chatId, threadId = null, sourceLabel, prompt, notify = true }) {
+async function runAgentTask({
+  sessionId,
+  chatId,
+  threadId = null,
+  sourceLabel,
+  prompt,
+  notify = true,
+  taskId = null,
+  shouldSkip = null
+}) {
   const sid = String(sessionId);
   const chatIdStr = String(chatId);
-  const triggerText = `⏰ [${sourceLabel}]\n\n${String(prompt || "").trim()}`;
+  const cleanPrompt = String(prompt || "").trim();
+  const triggerText = `⏰ [${sourceLabel}]\n\n${cleanPrompt}`;
 
   if (await isChatPaused(sid)) {
-    return { started: false, reason: "chat dijeda (/resume untuk mengaktifkan kembali)" };
+    return { started: false, code: "PAUSED", reason: "chat dijeda (/resume untuk mengaktifkan kembali)" };
   }
 
   const isWa = isWhatsAppChatId(chatIdStr);
 
-  if (notify) {
-    const startText =
-      `🤖 *Tugas Agent Terpicu* (${sourceLabel})\n\n${String(prompt || "").trim().slice(0, 800)}` +
-      `\n\n_Aku mulai kerjakan sekarang — hasilnya akan dilaporkan di chat ini._`;
+  const sendNotice = async (text) => {
     if (isWa) {
       const waBot = resolveBotForChatId(chatIdStr, sid);
       if (waBot) {
-        await waBot.sendMessage(chatIdStr, startText).catch((err) =>
-          console.warn(`[AgentTrigger] Gagal kirim notif mulai WA: ${err.message}`)
+        await waBot.sendMessage(chatIdStr, text).catch((err) =>
+          console.warn(`[AgentTrigger] Gagal kirim notif WA: ${err.message}`)
         );
       }
-    } else {
-      await sendMessageSafe(
-        chatIdStr,
-        startText,
-        threadId ? { message_thread_id: threadId } : {}
-      ).catch((err) => console.warn(`[AgentTrigger] Gagal kirim notif mulai: ${err.message}`));
+      return;
     }
-  }
+    await sendMessageSafe(chatIdStr, text, threadId ? { message_thread_id: threadId } : {}).catch((err) =>
+      console.warn(`[AgentTrigger] Gagal kirim notif: ${err.message}`)
+    );
+  };
+
+  let wasQueued = false;
+  let skippedByCancel = false;
 
   try {
-    await turnQueue.run(sid, async () => {
-      let typing;
-      let waTransport = null;
-      try {
-        if (isWa) {
-          waTransport = createTransportForChatId(chatIdStr, sid);
-          if (!waTransport) throw new Error("Sesi WhatsApp tujuan sedang tidak terhubung");
-        } else {
-          typing = startTyping(chatIdStr, threadId);
+    await turnQueue.run(
+      sid,
+      async () => {
+        if (typeof shouldSkip === "function" && shouldSkip()) {
+          skippedByCancel = true;
+          console.log(`[AgentTrigger] Tugas "${sourceLabel}"${taskId ? ` (${taskId})` : ""} dibatalkan saat menunggu di antrean.`);
+          return;
+        }
+        if (await isChatPaused(sid)) {
+          skippedByCancel = true;
+          return;
         }
 
-        const history = await getHistoryForAI(sid, getTurnHistoryBudget());
-        await saveMemory(sid, "user", triggerText);
-        appendRawLog(sid, "user", triggerText);
-
-        const messages = buildMessagesWithSystem([...history, { role: "user", content: triggerText }], sid);
-
-        await executeAICompletionAndReply({
-          msg: isWa
-            ? { chat: { id: chatIdStr, type: "private" }, from: { id: 777000, is_bot: true, first_name: "Nroz Scheduler" } }
-            : syntheticMsg(chatIdStr, threadId),
-          sessionId: sid,
-          messages,
-          userPromptForFiles: triggerText,
-          typing,
-          transport: waTransport
-        });
-      } catch (err) {
-        console.error(`[AgentTrigger] Gagal menjalankan tugas "${sourceLabel}":`, err.message);
-        const errText = `⚠️ Tugas terpicu (${sourceLabel}) gagal dijalankan: ${err.message}`;
-        if (waTransport) {
-          await waTransport.replyText(errText).catch(() => {});
-        } else if (!isWa) {
-          await sendMessageSafe(
-            chatIdStr,
-            errText,
-            threadId ? { message_thread_id: threadId } : {}
-          ).catch(() => {});
+        if (notify) {
+          const startText =
+            `🤖 *Tugas Agent Mulai Dikerjakan* (${sourceLabel})\n\n${cleanPrompt.slice(0, 800)}` +
+            `\n\n_Hasilnya akan dilaporkan di chat ini._`;
+          await sendNotice(startText);
         }
-      } finally {
-        if (waTransport) waTransport.stopTyping();
-        else stopTyping(typing);
+
+        let typing;
+        let waTransport = null;
+        try {
+          if (isWa) {
+            waTransport = createTransportForChatId(chatIdStr, sid);
+            if (!waTransport) throw new Error("Sesi WhatsApp tujuan sedang tidak terhubung");
+          } else {
+            typing = startTyping(chatIdStr, threadId);
+          }
+
+          const history = await getHistoryForAI(sid, getTurnHistoryBudget());
+          await saveMemory(sid, "user", triggerText);
+          appendRawLog(sid, "user", triggerText);
+
+          const messages = buildMessagesWithSystem([...history, { role: "user", content: triggerText }], sid);
+
+          await executeAICompletionAndReply({
+            msg: isWa
+              ? { chat: { id: chatIdStr, type: "private" }, from: { id: 777000, is_bot: true, first_name: "Nroz Scheduler" } }
+              : syntheticMsg(chatIdStr, threadId),
+            sessionId: sid,
+            messages,
+            userPromptForFiles: triggerText,
+            typing,
+            transport: waTransport
+          });
+        } catch (err) {
+          console.error(`[AgentTrigger] Gagal menjalankan tugas "${sourceLabel}":`, err.message);
+          const errText = `⚠️ Tugas terpicu (${sourceLabel}) gagal dijalankan: ${err.message}`;
+          if (waTransport) {
+            await waTransport.replyText(errText).catch(() => {});
+          } else if (!isWa) {
+            await sendNotice(errText);
+          }
+        } finally {
+          if (waTransport) waTransport.stopTyping();
+          else stopTyping(typing);
+        }
+      },
+      {
+        onQueued: (position) => {
+          wasQueued = true;
+          if (notify) {
+            const queueText =
+              `⏳ *Tugas Agent Masuk Antrean* (${sourceLabel} · urutan #${position})\n\n` +
+              `${cleanPrompt.slice(0, 500)}${cleanPrompt.length > 500 ? "…" : ""}\n\n` +
+              `_Sesi sedang mengerjakan tugas sebelumnya — tugas ini otomatis dimulai tepat setelah giliran tersebut selesai._`;
+            sendNotice(queueText).catch(() => {});
+          }
+        }
       }
-    });
-    return { started: true };
+    );
+
+    if (skippedByCancel) {
+      return { started: false, skipped: true, code: "CANCELLED", reason: "dibatalkan saat menunggu di antrean" };
+    }
+    return { started: true, queued: wasQueued };
   } catch (err) {
     if (err instanceof QueueFullError) {
-      return { started: false, reason: `antrean sesi penuh (${err.limit})` };
+      if (notify) {
+        await sendNotice(
+          `⚠️ *Tugas Terjadwal Tertunda* (${sourceLabel})\n\n` +
+            `Antrean sesi sedang penuh (${err.limit} tugas menunggu). Tugas sekali-jalan akan dicoba ulang otomatis 2 menit lagi.`
+        );
+      }
+      return { started: false, code: "QUEUE_FULL", reason: `antrean sesi penuh (${err.limit})` };
     }
-    return { started: false, reason: err.message };
+    return { started: false, code: "ERROR", reason: err.message };
   }
 }
 

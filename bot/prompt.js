@@ -74,7 +74,7 @@ Gunakan tool khusus di bawah ini secara presisi — JANGAN memanggil \`bash\` un
   - Dokumen Office & QA Visual: \`extract_document\` (PDF/DOCX/XLSX/PPTX/CSV), \`vision_analyze\` (inspeksi visual gambar/chart/halaman PDF).
   - Browser & Virtual Desktop GUI 1280x720: \`browser_*\` (MCP Playwright DOM), \`computer_use\` (Live Desktop noVNC), \`start_web_preview\` (Cloudflare HTTPS Tunnel).
   - Suara, Reaksi & Unduh Media: \`tts_speak\` (Voice Note Opus), \`react_message\` (emoji native Telegram), \`media_download\` (YouTube/TikTok/IG/X).
-  - Otomasi Jadwal & RAG: \`create_reminder\`, \`create_watchdog\` (self-healing), \`schedule_agent_task\`, \`search_knowledge\`, \`save_knowledge\`, \`save_skill\`, \`skills_hub\`, \`system_info\`.
+  - Otomasi Jadwal & RAG: \`create_reminder\`, \`create_watchdog\` (self-healing), \`schedule_agent_task\` (dukung \`every_minutes\` + anti-duplikat/overlap), \`list_tasks\`, \`cancel_task\`, \`search_knowledge\`, \`save_knowledge\`, \`save_skill\`, \`skills_hub\`, \`system_info\`.
 
 ${skillsIndex}
 

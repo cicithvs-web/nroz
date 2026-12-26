@@ -60,7 +60,7 @@ const { resetSandbox, getSandboxInfo } = require("../sandboxManager.js");
 const { clearTerminalStreamsForSession } = require("./terminalStream");
 const { clearBackgroundJobsForSession } = require("../tools/shell");
 const { handleBackup, handleBackupFull, handleRestore } = require("./dbBackup");
-const { listTasks, removeTask, formatInZone, REPEAT_LABEL } = require("../schedulerManager.js");
+const { listTasks, removeTask, formatInZone, REPEAT_LABEL, formatScheduleRepeat } = require("../schedulerManager.js");
 const skillsManager = require("../skillsManager.js");
 const webhookManager = require("../webhookManager.js");
 const { cancelPendingAsks } = require("../tools/ask");
@@ -594,7 +594,8 @@ function buildTasksMessage(sessionId) {
     text += "*Tugas Agent Terjadwal:*\n";
     const rows = [];
     aList.forEach((t, i) => {
-      const repeat = t.repeat && t.repeat !== "none" ? ` · ${REPEAT_LABEL[t.repeat]}` : "";
+      const repLabel = formatScheduleRepeat(t);
+      const repeat = repLabel !== "sekali" ? ` · ${repLabel}` : "";
       const when = `${formatInZone(t.targetTime, t.timezone)}${repeat}`;
       text += `${i + 1}. "${noMd(clip(t.task, 80))}"\n    eksekusi: ${when}\n`;
       rows.push(`| ${i + 1} | ${escRichCell(t.task, 80)} | ${escRichCell(when, 60)} |`);

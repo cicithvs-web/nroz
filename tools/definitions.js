@@ -1225,7 +1225,8 @@ const DEFERRED_TOOL_DEFINITIONS = [
     function: {
       name: "schedule_agent_task",
       description:
-        "Menjadwalkan TUGAS OTONOM berkala atau terjadwal: saat waktunya tiba, AI Agent dibangunkan dengan akses penuh semua tools untuk mengeksekusi 'task' dan melaporkan hasilnya ke user.",
+        "Menjadwalkan TUGAS OTONOM berkala atau terjadwal: saat waktunya tiba, AI Agent dibangunkan dengan akses penuh semua tools untuk mengeksekusi 'task' dan melaporkan hasilnya ke user. " +
+        "Mendukung interval native 'every_minutes' (mis. 30, 60 menit) & 'repeat: hourly' dengan ANTI-OVERLAP (otomatis melewati tick jika eksekusi sebelumnya masih berjalan) serta ANTI-DUPLIKAT otomatis (memperbarui jadwal serupa di sesi ini tanpa membuat kembaran). Untuk tugas berkala, WAJIB pakai 'every_minutes' atau 'repeat' alih-alih menjadwalkan ulang diri sendiri.",
       parameters: {
         type: "object",
         properties: {
@@ -1235,23 +1236,63 @@ const DEFERRED_TOOL_DEFINITIONS = [
           },
           minutes_from_now: {
             type: "number",
-            description: "Berapa menit lagi dari sekarang. Kosongkan jika memakai 'at'.",
+            description: "Berapa menit lagi eksekusi pertama dari sekarang. Kosongkan jika memakai 'at' atau 'every_minutes'.",
           },
           at: {
             type: "string",
             description: "Waktu absolut 'YYYY-MM-DD HH:mm' atau 'HH:mm'.",
           },
+          every_minutes: {
+            type: "number",
+            description: "Opsional. Interval pengulangan otomatis dalam menit (1–10080, mis. 60 untuk tiap 1 jam). Jika diisi dan 'at'/'minutes_from_now' kosong, eksekusi pertama otomatis N menit lagi.",
+          },
           repeat: {
             type: "string",
-            enum: ["none", "daily", "weekdays", "weekly", "monthly"],
-            description: "Pengulangan (default: 'none').",
+            enum: ["none", "hourly", "daily", "weekdays", "weekly", "monthly"],
+            description: "Pengulangan kalender (default: 'none'). Diabaikan jika 'every_minutes' diisi.",
           },
           timezone: {
             type: "string",
             description: "Zona waktu IANA, default 'Asia/Jakarta'.",
           },
+          allow_duplicate: {
+            type: "boolean",
+            description: "Opsional (default: false). Jika false, jadwal dengan template/instruksi sama di sesi ini akan diperbarui di tempat (anti-duplikat).",
+          },
         },
         required: ["task"],
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "list_tasks",
+      description:
+        "Melihat seluruh daftar tugas agent terjadwal, pengingat, dan watchdog aktif pada sesi ini beserta ID, waktu eksekusi berikutnya, interval, dan status sedang berjalan.",
+      parameters: {
+        type: "object",
+        properties: {},
+      },
+    },
+  },
+
+  {
+    type: "function",
+    function: {
+      name: "cancel_task",
+      description:
+        "Membatalkan & menghapus satu tugas terjadwal, pengingat, atau watchdog milik sesi ini berdasarkan 'task_id' (termasuk membatalkan tugas yang sudah masuk antrean).",
+      parameters: {
+        type: "object",
+        properties: {
+          task_id: {
+            type: "string",
+            description: "ID tugas yang akan dibatalkan (diperoleh dari 'list_tasks' atau 'schedule_agent_task').",
+          },
+        },
+        required: ["task_id"],
       },
     },
   },
@@ -1759,8 +1800,8 @@ const KEYWORD_ACTIVATION_RULES = [
     builtin: ["tts_speak", "react_message"],
   },
   {
-    re: /\b(ingatkan|reminder|pengingat|jadwal|schedule|berkala|rutin|tiap\s+(?:pagi|hari|minggu|jam)|pantau|watchdog|monitoring|uptime|self[- ]?healing)\b/i,
-    builtin: ["create_reminder", "create_watchdog", "schedule_agent_task"],
+    re: /\b(ingatkan|reminder|pengingat|jadwal|schedule|berkala|rutin|tiap\s+(?:pagi|hari|minggu|jam|\d+\s*(?:menit|jam))|pantau|watchdog|monitoring|uptime|self[- ]?healing|daftar\s+tugas|hapus\s+(?:tugas|jadwal)|batalkan\s+(?:tugas|jadwal)|\/tasks|list_tasks|cancel_task)\b/i,
+    builtin: ["create_reminder", "create_watchdog", "schedule_agent_task", "list_tasks", "cancel_task"],
   },
   {
     re: /\b(pdf|docx|xlsx|xlsm|excel|pptx|powerpoint|csv|tsv|dokumen|invoice|kontrak|scan|ocr|vision|gambar|foto|poster|chart|diagram|infografis|uploads\/)\b/i,

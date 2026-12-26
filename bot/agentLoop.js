@@ -75,6 +75,7 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "vision_analyze",
   "extract_document",
   "tool_search",
+  "list_tasks",
   "react_message"
 ]);
 

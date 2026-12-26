@@ -276,6 +276,8 @@ const TOOL_HANDLERS = {
   create_reminder: scheduling.toolCreateReminder,
   create_watchdog: scheduling.toolCreateWatchdog,
   schedule_agent_task: scheduling.toolScheduleAgentTask,
+  list_tasks: scheduling.toolListTasks,
+  cancel_task: scheduling.toolCancelTask,
   search_knowledge: knowledge.toolSearchKnowledge,
   save_knowledge: knowledge.toolSaveKnowledge,
   ask_user: ask.toolAskUser,

@@ -156,10 +156,22 @@ function describeToolCall(name, args = {}) {
     case "schedule_agent_task": {
       const kapan = args.at
         ? `pada ${oneLine(args.at, 20)}`
-        : `${oneLine(args.minutes_from_now, 6)} menit lagi`;
-      const ulang = args.repeat && args.repeat !== "none" ? ` (${oneLine(args.repeat, 10)})` : "";
+        : args.minutes_from_now
+        ? `${oneLine(args.minutes_from_now, 6)} menit lagi`
+        : args.every_minutes
+        ? `tiap ${oneLine(args.every_minutes, 6)} menit`
+        : "berkala";
+      const ulang = args.every_minutes
+        ? ` (tiap ${oneLine(args.every_minutes, 6)}m)`
+        : args.repeat && args.repeat !== "none"
+        ? ` (${oneLine(args.repeat, 10)})`
+        : "";
       return `menjadwalkan tugas otonom ${kapan}${ulang}: ${oneLine(args.task, 50)}`;
     }
+    case "list_tasks":
+      return "memeriksa daftar tugas terjadwal & pengingat aktif";
+    case "cancel_task":
+      return `membatalkan tugas terjadwal ${oneLine(args.task_id, 28, "?")}`;
     case "search_knowledge":
       return `mencari semantik "${oneLine(args.query, 50)}"${args.source ? ` di ${oneLine(args.source, 20)}` : ""}`;
     case "save_knowledge":

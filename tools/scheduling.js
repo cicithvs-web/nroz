@@ -85,14 +85,35 @@ async function toolCreateWatchdog({ url, interval_minutes, auto_heal_task, sessi
  * Tool: schedule_agent_task
  * Berbeda dari create_reminder (yang hanya mengirim teks): saat waktunya tiba, agent
  * dibangunkan dengan instruksi ini dan bekerja otonom memakai semua tools, lalu melapor
- * ke chat. Dipakai untuk pekerjaan berkala/mandiri, bukan sekadar pengingat.
+ * ke chat. Mendukung interval berulang native (`every_minutes` atau `repeat: "hourly"`)
+ * serta anti-duplikat (upsert) dan anti-overlap otomatis.
  */
-async function toolScheduleAgentTask({ task, minutes_from_now, at, repeat, timezone, sessionId, chatId, threadId }) {
+async function toolScheduleAgentTask({
+  task,
+  minutes_from_now,
+  at,
+  repeat,
+  every_minutes,
+  timezone,
+  allow_duplicate,
+  sessionId,
+  chatId,
+  threadId
+}) {
   if (!task || !String(task).trim()) return "❌ Parameter 'task' (instruksi tugas) wajib diisi.";
   const tz = timezone || scheduler.DEFAULT_TZ;
   const rep = repeat || "none";
   if (!scheduler.REPEATS.includes(rep)) {
     return `❌ 'repeat' harus salah satu dari: ${scheduler.REPEATS.join(", ")}.`;
+  }
+
+  let cleanEveryMins = null;
+  if (every_minutes !== undefined && every_minutes !== null && every_minutes !== "") {
+    const em = Number(every_minutes);
+    if (!Number.isFinite(em) || em < 1 || em > scheduler.MAX_INTERVAL_MINUTES) {
+      return `❌ 'every_minutes' harus berupa angka antara 1 sampai ${scheduler.MAX_INTERVAL_MINUTES} menit.`;
+    }
+    cleanEveryMins = Math.floor(em);
   }
 
   let targetTime;
@@ -103,8 +124,12 @@ async function toolScheduleAgentTask({ task, minutes_from_now, at, repeat, timez
       const mins = Number(minutes_from_now);
       if (Number.isNaN(mins) || mins <= 0) return "❌ 'minutes_from_now' harus berupa angka positif.";
       targetTime = Date.now() + mins * 60_000;
+    } else if (cleanEveryMins) {
+      targetTime = Date.now() + cleanEveryMins * 60_000;
+    } else if (rep === "hourly") {
+      targetTime = Date.now() + 60 * 60_000;
     } else {
-      return "❌ Isi salah satu: 'minutes_from_now' atau 'at'.";
+      return "❌ Isi salah satu: 'minutes_from_now', 'at', atau 'every_minutes'.";
     }
     if (targetTime <= Date.now()) {
       return `❌ Waktu ${scheduler.formatInZone(targetTime, tz)} sudah lewat. Pilih waktu yang akan datang.`;
@@ -117,23 +142,98 @@ async function toolScheduleAgentTask({ task, minutes_from_now, at, repeat, timez
       task,
       targetTime,
       repeat: rep,
-      timezone: tz
+      intervalMinutes: cleanEveryMins,
+      timezone: tz,
+      allowDuplicate: Boolean(allow_duplicate)
     });
 
     const taskPreview = String(task).trim();
+    const repeatDesc = scheduler.formatScheduleRepeat(t);
+    const header = t.updatedExisting
+      ? "🔄 Tugas agent terjadwal serupa sudah ada di sesi ini — jadwal diperbarui (anti-duplikat)!"
+      : "🤖 Tugas agent terjadwal berhasil didaftarkan!";
     return (
-      `🤖 Tugas agent terjadwal berhasil didaftarkan!\n` +
+      `${header}\n` +
       `• ID: ${t.id}\n` +
       `• Tugas: "${taskPreview.slice(0, 150)}${taskPreview.length > 150 ? "…" : ""}"\n` +
-      `• Eksekusi pertama: ${scheduler.formatInZone(t.targetTime, tz)}\n` +
-      `• Pengulangan: ${scheduler.REPEAT_LABEL[rep]}\n` +
-      `Saat waktunya tiba, kamu akan dibangunkan otomatis dengan instruksi ini untuk dikerjakan ` +
-      `sampai tuntas dengan semua tools yang tersedia, dan hasilnya dilaporkan ke chat ini. ` +
-      `User bisa melihat/membatalkannya lewat /tasks.`
+      `• Eksekusi berikutnya: ${scheduler.formatInZone(t.targetTime, tz)}\n` +
+      `• Pengulangan: ${repeatDesc}\n` +
+      (cleanEveryMins || rep !== "none"
+        ? `Interval berulang berjalan otomatis & dilindungi anti-overlap (tidak perlu menjadwalkan ulang diri sendiri). `
+        : "") +
+      `Gunakan \`list_tasks\` / \`cancel_task\` atau /tasks untuk memeriksa & membatalkan.`
     );
   } catch (err) {
     return `❌ Gagal menjadwalkan tugas agent: ${err.message}`;
   }
 }
 
-module.exports = { toolCreateReminder, toolCreateWatchdog, toolScheduleAgentTask };
+/**
+ * Tool: list_tasks
+ * Memungkinkan AI memeriksa seluruh tugas terjadwal, pengingat, & watchdog aktif di sesi ini.
+ */
+async function toolListTasks({ sessionId } = {}) {
+  const sid = String(sessionId || "default");
+  const { reminders, watchdogs, agentTasks } = scheduler.listTasks(sid);
+  if (reminders.length === 0 && watchdogs.length === 0 && agentTasks.length === 0) {
+    return "📋 Tidak ada tugas terjadwal, pengingat, atau watchdog yang aktif pada sesi ini.";
+  }
+
+  const clip = (s, n = 120) => {
+    const clean = String(s || "").replace(/\s+/g, " ").trim();
+    return clean.length > n ? `${clean.slice(0, n - 1)}…` : clean;
+  };
+  const sections = [];
+
+  if (agentTasks.length > 0) {
+    const lines = agentTasks.map((t, i) => {
+      const rep = scheduler.formatScheduleRepeat(t);
+      const when = scheduler.formatInZone(t.targetTime, t.timezone);
+      const liveTag = scheduler.isAgentTaskInFlight(t.id) ? " [sedang berjalan/antre]" : "";
+      return `${i + 1}. \`${t.id}\`${liveTag} — ${when} (${rep})\n   Tugas: "${clip(t.task, 140)}"`;
+    });
+    sections.push(`🤖 **Tugas Agent Terjadwal (${agentTasks.length}):**\n${lines.join("\n")}`);
+  }
+
+  if (reminders.length > 0) {
+    const lines = reminders.map((r, i) => {
+      const rep = scheduler.formatScheduleRepeat(r);
+      const when = scheduler.formatInZone(r.targetTime, r.timezone);
+      return `${i + 1}. \`${r.id}\` — ${when} (${rep})\n   Pesan: "${clip(r.message, 120)}"`;
+    });
+    sections.push(`⏰ **Pengingat (${reminders.length}):**\n${lines.join("\n")}`);
+  }
+
+  if (watchdogs.length > 0) {
+    const lines = watchdogs.map((w, i) => {
+      const status = w.isCurrentlyDown ? "DOWN" : w.lastChecked ? "Normal" : "Belum dicek";
+      return `${i + 1}. \`${w.id}\` — ${w.url} (tiap ${w.intervalMinutes} menit · ${status}${w.autoHealTask ? " · self-healing" : ""})`;
+    });
+    sections.push(`🚨 **Watchdog (${watchdogs.length}):**\n${lines.join("\n")}`);
+  }
+
+  return `${sections.join("\n\n")}\n\nGunakan \`cancel_task({ task_id: "<id>" })\` untuk membatalkan item tertentu.`;
+}
+
+/**
+ * Tool: cancel_task
+ * Membatalkan tugas terjadwal, pengingat, atau watchdog di sesi ini berdasarkan ID.
+ */
+async function toolCancelTask({ task_id, sessionId } = {}) {
+  const cleanId = String(task_id || "").trim();
+  if (!cleanId) return "❌ Parameter 'task_id' wajib diisi. Panggil `list_tasks` terlebih dahulu untuk melihat daftar ID.";
+  const sid = String(sessionId || "default");
+  const removed = scheduler.removeTask(sid, cleanId);
+  if (!removed) {
+    return `❌ Tugas dengan ID '${cleanId}' tidak ditemukan di sesi ini. Panggil \`list_tasks\` untuk melihat ID yang aktif.`;
+  }
+  return `🛑 Tugas \`${cleanId}\` berhasil dibatalkan dan dihapus dari jadwal sesi ini.`;
+}
+
+module.exports = {
+  toolCreateReminder,
+  toolCreateWatchdog,
+  toolScheduleAgentTask,
+  toolListTasks,
+  toolCancelTask
+};

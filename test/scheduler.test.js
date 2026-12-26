@@ -137,3 +137,268 @@ test("file data rusak disimpan sebagai salinan, tidak ditimpa diam-diam", () => 
 test("watchdog menolak URL internal", async () => {
   await assert.rejects(s.addWatchdog({ sessionId: "1", chatId: "1", url: "http://127.0.0.1:8080" }), /internal/);
 });
+
+test("anti-duplikat (upsert) addAgentTask mencegah 2 template self-reschedule kembar", () => {
+  const sid = "sess_dedup_1";
+  const now = Date.now();
+  const t1 = s.addAgentTask({
+    sessionId: sid,
+    chatId: sid,
+    task:
+      "TUGAS RUTIN MECUT AI — per ronde 1 JAM, cek proses dan lapor.\n" +
+      "Ronde sebelumnya (26 Des 16:40 WIB) = 4.169.684.147; laju 180 jt/jam.\n" +
+      "1. pgrep -c -f mecut.py\n2. Lapor singkat ke user.",
+    targetTime: now + 60 * 60_000
+  });
+  assert.equal(Boolean(t1.updatedExisting), false);
+
+  // Ronde ke-2 mendaftarkan template yang sama dengan angka/jam terbaru -> WAJIB update in-place, bukan bikin kembaran!
+  const t2 = s.addAgentTask({
+    sessionId: sid,
+    chatId: sid,
+    task:
+      "TUGAS RUTIN MECUT AI — per ronde 1 JAM, cek proses dan lapor.\n" +
+      "Ronde sebelumnya (26 Des 17:45 WIB) = 4.420.110.000; laju 210 jt/jam.\n" +
+      "1. pgrep -c -f mecut.py\n2. Lapor singkat ke user.",
+    targetTime: now + 120 * 60_000
+  });
+  assert.equal(t2.id, t1.id, "Harus memperbarui tugas yang sudah ada, bukan membuat ID baru");
+  assert.equal(t2.updatedExisting, true);
+  assert.equal(s.listTasks(sid).agentTasks.length, 1);
+  assert.match(s.getTask(t1.id).task, /4\.420\.110\.000/);
+
+  // Tugas berbeda di sesi yang sama tetap boleh berdampingan
+  const tOther = s.addAgentTask({
+    sessionId: sid,
+    chatId: sid,
+    task: "Cek harga emas Antam setiap pagi dan kirim ringkasan.",
+    targetTime: now + 30 * 60_000
+  });
+  assert.notEqual(tOther.id, t1.id);
+  assert.equal(s.listTasks(sid).agentTasks.length, 2);
+
+  assert.equal(s.removeTask(sid, t1.id), true);
+  assert.equal(s.removeTask(sid, tOther.id), true);
+});
+
+test("every_minutes & repeat hourly: nextOccurrence dan formatScheduleRepeat", () => {
+  const base = wib(2026, 12, 26, 10, 0);
+  // every_minutes = 60 normal
+  assert.equal(s.nextOccurrence(base, "none", TZ, base, null, 60), wib(2026, 12, 26, 11, 0));
+  // terlewat 2.5 jam -> lompat ke slot berikutnya di masa depan (13:00), bukan burst 3x
+  assert.equal(s.nextOccurrence(base, "none", TZ, wib(2026, 12, 26, 12, 30), null, 60), wib(2026, 12, 26, 13, 0));
+  // repeat hourly
+  assert.equal(s.nextOccurrence(base, "hourly", TZ, base), wib(2026, 12, 26, 11, 0));
+  assert.equal(s.formatScheduleRepeat({ intervalMinutes: 60, repeat: "none" }), "setiap 1 jam");
+  assert.equal(s.formatScheduleRepeat({ intervalMinutes: 120, repeat: "none" }), "setiap 2 jam");
+  assert.equal(s.formatScheduleRepeat({ intervalMinutes: 15, repeat: "none" }), "setiap 15 menit");
+  assert.equal(s.formatScheduleRepeat({ repeat: "hourly" }), "setiap jam");
+});
+
+test("anti-overlap checkAgentTasks & cancel saat sedang menunggu di antrean turnQueue", async () => {
+  const triggerPath = require.resolve("../bot/agentTrigger.js");
+  const prevTrigger = require.cache[triggerPath];
+
+  let fireCount = 0;
+  let releaseFirstRun = null;
+
+  require.cache[triggerPath] = {
+    id: triggerPath,
+    filename: triggerPath,
+    loaded: true,
+    exports: {
+      runAgentTask: async () => {
+        fireCount++;
+        await new Promise((r) => {
+          releaseFirstRun = r;
+        });
+        return { started: true };
+      }
+    }
+  };
+
+  try {
+    s.initScheduler({ sendMessage: async () => ({ message_id: 1 }) });
+    const sid = "sess_overlap_1";
+    const now = Date.now();
+    const t = s.addAgentTask({
+      sessionId: sid,
+      chatId: sid,
+      task: "Pantau kesehatan API tiap 5 menit",
+      targetTime: now - 1000,
+      intervalMinutes: 5
+    });
+
+    // Tick #1: mulai jalan
+    await s.checkAgentTasks(now);
+    assert.equal(fireCount, 1);
+    assert.equal(s.isAgentTaskInFlight(t.id), true);
+
+    // Paksa jatuh tempo lagi saat Tick #1 belum selesai -> anti-overlap harus LEWATI tanpa fire ulang!
+    const nextBefore = s.getTask(t.id).targetTime;
+    await s.checkAgentTasks(nextBefore + 1000);
+    assert.equal(fireCount, 1, "Tick ke-2 harus dilewati karena eksekusi pertama masih berjalan");
+    assert.ok(s.getTask(t.id).targetTime > nextBefore + 1000, "Jadwal harus tetap maju ke interval berikutnya");
+
+    // Selesaikan eksekusi pertama -> in-flight bersih, tick berikutnya boleh jalan lagi
+    releaseFirstRun();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(s.isAgentTaskInFlight(t.id), false);
+
+    const nextAfter = s.getTask(t.id).targetTime;
+    await s.checkAgentTasks(nextAfter + 1000);
+    assert.equal(fireCount, 2, "Setelah eksekusi sebelumnya selesai, tick berikutnya harus jalan normal");
+    releaseFirstRun();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(s.removeTask(sid, t.id), true);
+  } finally {
+    if (prevTrigger) require.cache[triggerPath] = prevTrigger;
+    else delete require.cache[triggerPath];
+  }
+});
+
+test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika dibatalkan saat antre", async () => {
+  const { turnQueue } = require("../bot/turnQueue");
+  const sendMod = require("../bot/send");
+  const dbMod = require("../dbHelper");
+  const loopMod = require("../bot/agentLoop");
+
+  const origSendSafe = sendMod.sendMessageSafe;
+  const origStartTyping = sendMod.startTyping;
+  const origStopTyping = sendMod.stopTyping;
+  const origIsPaused = dbMod.isChatPaused;
+  const origGetHistory = dbMod.getHistoryForAI;
+  const origSaveMemory = dbMod.saveMemory;
+  const origExecLoop = loopMod.executeAICompletionAndReply;
+
+  const triggerPath = require.resolve("../bot/agentTrigger.js");
+  const prevTrigger = require.cache[triggerPath];
+  delete require.cache[triggerPath];
+
+  const notices = [];
+  let executedPrompts = [];
+
+  try {
+    sendMod.sendMessageSafe = async (_chatId, text) => {
+      notices.push(text);
+      return { message_id: notices.length };
+    };
+    sendMod.startTyping = () => null;
+    sendMod.stopTyping = () => {};
+    dbMod.isChatPaused = async () => false;
+    dbMod.getHistoryForAI = async () => [];
+    dbMod.saveMemory = async () => {};
+    loopMod.executeAICompletionAndReply = async ({ userPromptForFiles }) => {
+      executedPrompts.push(userPromptForFiles);
+    };
+
+    const { runAgentTask } = require("../bot/agentTrigger.js");
+    const sid = `sess_trig_${process.pid}`;
+
+    // 1. Sibukkan sesi lebih dulu di turnQueue
+    let releaseBusy;
+    const busyPromise = turnQueue.run(
+      sid,
+      () =>
+        new Promise((r) => {
+          releaseBusy = r;
+        })
+    );
+
+    // 2. Masukkan tugas A (akan antre & jalan) dan tugas B (akan antre lalu dibatalkan)
+    let cancelB = false;
+    const taskA = runAgentTask({
+      sessionId: sid,
+      chatId: sid,
+      sourceLabel: "Tugas Terjadwal",
+      prompt: "Kerjakan laporan jam ini",
+      notify: true
+    });
+    const taskB = runAgentTask({
+      sessionId: sid,
+      chatId: sid,
+      sourceLabel: "Tugas Terjadwal",
+      prompt: "Tugas yang akan dibatalkan saat antre",
+      notify: true,
+      shouldSkip: () => cancelB
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    // Sebelum busy selesai, HARUS muncul notif Masuk Antrean dan BELUM boleh muncul Mulai Dikerjakan!
+    assert.ok(notices.some((n) => n.includes("Masuk Antrean") && n.includes("urutan #1")));
+    assert.ok(notices.some((n) => n.includes("Masuk Antrean") && n.includes("urutan #2")));
+    assert.equal(notices.some((n) => n.includes("Mulai Dikerjakan")), false, "Belum boleh bilang mulai sebelum giliran tiba");
+
+    // Batalkan task B sebelum gilirannya tiba
+    cancelB = true;
+    releaseBusy();
+    const [resA, resB] = await Promise.all([taskA, taskB, busyPromise]);
+
+    assert.equal(resA.started, true);
+    assert.equal(resA.queued, true);
+    assert.equal(resB.started, false);
+    assert.equal(resB.skipped, true);
+    assert.equal(executedPrompts.length, 1, "Hanya tugas A yang boleh tereksekusi; tugas B harus dilewati");
+    assert.match(executedPrompts[0], /Kerjakan laporan jam ini/);
+    assert.equal(notices.filter((n) => n.includes("Mulai Dikerjakan")).length, 1);
+  } finally {
+    sendMod.sendMessageSafe = origSendSafe;
+    sendMod.startTyping = origStartTyping;
+    sendMod.stopTyping = origStopTyping;
+    dbMod.isChatPaused = origIsPaused;
+    dbMod.getHistoryForAI = origGetHistory;
+    dbMod.saveMemory = origSaveMemory;
+    loopMod.executeAICompletionAndReply = origExecLoop;
+    if (prevTrigger) require.cache[triggerPath] = prevTrigger;
+    else delete require.cache[triggerPath];
+  }
+});
+
+test("tools: schedule_agent_task(every_minutes), list_tasks, & cancel_task via agentTools", async () => {
+  const { executeTool, TOOL_DEFINITIONS } = require("../agentTools");
+  const { autoActivateDeferredToolsForText, getActiveBuiltinToolDefinitions } = require("../tools/definitions");
+  const sid = `sess_tools_sched_${process.pid}`;
+
+  const names = TOOL_DEFINITIONS.map((t) => t.function?.name);
+  assert.ok(names.includes("list_tasks"));
+  assert.ok(names.includes("cancel_task"));
+
+  // Auto-aktivasi kata kunci jadwal langsung mengaktifkan list_tasks & cancel_task
+  autoActivateDeferredToolsForText(sid, "Tolong cek daftar tugas terjadwal rutin tiap 60 menit");
+  const activeNames = new Set(getActiveBuiltinToolDefinitions(sid).map((t) => t.function.name));
+  assert.equal(activeNames.has("schedule_agent_task"), true);
+  assert.equal(activeNames.has("list_tasks"), true);
+  assert.equal(activeNames.has("cancel_task"), true);
+
+  const created = await executeTool(
+    "schedule_agent_task",
+    { task: "Cek kesehatan layanan produksi setiap jam", every_minutes: 60 },
+    { sessionId: sid, chatId: sid }
+  );
+  assert.match(created, /setiap 1 jam/);
+  assert.match(created, /anti-overlap/i);
+
+  const idMatch = created.match(/ID:\s*(agt_\S+)/);
+  assert.ok(idMatch, "Output schedule_agent_task harus mencantumkan ID");
+  const taskId = idMatch[1];
+
+  // Panggil lagi dengan tugas sama -> harus update (anti-duplikat)
+  const updated = await executeTool(
+    "schedule_agent_task",
+    { task: "Cek kesehatan layanan produksi setiap jam", every_minutes: 30 },
+    { sessionId: sid, chatId: sid }
+  );
+  assert.match(updated, /anti-duplikat/i);
+  assert.match(updated, /setiap 30 menit/);
+
+  const listed = await executeTool("list_tasks", {}, { sessionId: sid });
+  assert.match(listed, new RegExp(taskId));
+  assert.match(listed, /Tugas Agent Terjadwal \(1\)/);
+
+  const cancelled = await executeTool("cancel_task", { task_id: taskId }, { sessionId: sid });
+  assert.match(cancelled, /berhasil dibatalkan/);
+
+  const listedAfter = await executeTool("list_tasks", {}, { sessionId: sid });
+  assert.match(listedAfter, /Tidak ada tugas terjadwal/);
+});
