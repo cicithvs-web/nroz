@@ -371,21 +371,27 @@ function isPermanentSendError(err) {
   return /\b403\b|chat not found|bot was (blocked|kicked)|user is deactivated|have no rights|thread not found|PEER_ID_INVALID/i.test(msg);
 }
 
-async function sendWithFallback(chatId, text, opts) {
+function escRichSchedCell(val, maxLen = 140) {
+  const s = String(val ?? "").replace(/\s+/g, " ").trim();
+  const clipped = s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  return clipped.replace(/\|/g, "\\|").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/`/g, "'");
+}
+
+function escRichSchedLine(val, maxLen = 800) {
+  const s = String(val ?? "").trim();
+  const clipped = s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
+  return clipped.replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+async function sendWithFallback(chatId, richMarkdown, opts = {}) {
+  const { sendRichSafe, richMarkdownToLegacyFallback } = require("./bot/send");
   if (typeof chatId === "string" && chatId.startsWith("wa:")) {
     const { resolveBotForChatId } = require("./whatsapp");
     const waBot = resolveBotForChatId(chatId);
     if (!waBot) throw new Error("Sesi WhatsApp tujuan sedang tidak terhubung");
-    return await waBot.sendMessage(chatId, text, opts);
+    return await waBot.sendMessage(chatId, richMarkdownToLegacyFallback(richMarkdown), opts);
   }
-  try {
-    return await botInstance.sendMessage(chatId, text, { parse_mode: "Markdown", ...opts });
-  } catch (err) {
-    if (!/can't parse entities/i.test(err.message)) throw err;
-    const plain = { ...opts };
-    delete plain.parse_mode;
-    return await botInstance.sendMessage(chatId, text.replace(/[*_`]/g, ""), plain);
-  }
+  return await sendRichSafe(chatId, richMarkdown, opts, { bot: botInstance, maxAttempts: 1 });
 }
 
 function targetOpts(item, extra = {}) {
@@ -409,14 +415,19 @@ async function checkReminders(now = Date.now()) {
     const due = reminders.filter((r) => r.targetTime <= now).sort((a, b) => a.targetTime - b.targetTime);
     for (const r of due) {
       const recurring = r.repeat && r.repeat !== "none";
-      let text = `⏰ *PENGINGAT (REMINDER)!*\n\n🔔 ${r.message}`;
       let nextMs = null;
+      let footerNote = `Pengingat sekali · ${formatInZone(now, r.timezone)}`;
       if (recurring) {
         nextMs = nextOccurrence(r.targetTime, r.repeat, r.timezone, now, r.anchorDay);
-        text += `\n\n🔁 ${REPEAT_LABEL[r.repeat]} · berikutnya ${formatInZone(nextMs, r.timezone)}`;
+        footerNote = `${REPEAT_LABEL[r.repeat]} · berikutnya ${formatInZone(nextMs, r.timezone)}`;
       }
+      const msgBody = escRichSchedLine(r.message, 1200)
+        .split(/\r?\n/)
+        .map((l) => `> ${l}`)
+        .join("\n");
+      const text = `### Pengingat\n\n${msgBody}\n\n<footer>${footerNote}</footer>`;
       const opts = targetOpts(r, recurring
-        ? { reply_markup: { inline_keyboard: [[{ text: "🛑 Hentikan pengingat ini", callback_data: `task_cancel:${r.id}` }]] } }
+        ? { reply_markup: { inline_keyboard: [[{ text: "Hentikan pengingat ini", callback_data: `task_cancel:${r.id}` }]] } }
         : {});
 
       try {
@@ -474,17 +485,26 @@ async function checkWatchdogs(now = Date.now()) {
 
       if (isDown && !w.isCurrentlyDown) {
         w.isCurrentlyDown = true;
-        const healNote = w.autoHealTask
-          ? `\n🔧 *Self-Healing Aktif:* Agent sedang otomatis mendiagnosis & memperbaiki layanan ini...`
-          : `\nBot akan memberitahukanmu kembali saat website kembali normal.`;
+        const rows = [
+          `| Target | \`${escRichSchedCell(w.url, 120)}\` |`,
+          `| Masalah | \`${escRichSchedCell(errorDetail, 140)}\` |`,
+          `| Terdeteksi | ${formatInZone(now)} |`
+        ];
+        if (w.autoHealTask) {
+          rows.push(`| Self-Healing | Aktif — Agent sedang mendiagnosis & memperbaiki otomatis |`);
+        }
+        const footerNote = w.autoHealTask
+          ? "Laporan perbaikan akan dikirim otomatis setelah selesai"
+          : "Notifikasi akan dikirim kembali saat layanan sudah normal";
         try {
           await sendWithFallback(
             w.chatId,
-            `🚨 *PERINGATAN SERVER / WEBSITE DOWN!*\n\n` +
-              `• Target: ${w.url}\n` +
-              `• Masalah: \`${String(errorDetail).replace(/`/g, "'")}\`\n` +
-              `• Waktu terdeteksi: ${formatInZone(now)}\n` +
-              healNote,
+            `### Peringatan Layanan Down\n\n` +
+              `> Target pemantauan tidak merespons normal.\n\n` +
+              `| Detail | Informasi |\n` +
+              `| :--- | :--- |\n` +
+              `${rows.join("\n")}\n\n` +
+              `<footer>${footerNote}</footer>`,
             targetOpts(w)
           );
         } catch (_) {}
@@ -517,9 +537,12 @@ async function checkWatchdogs(now = Date.now()) {
         try {
           await sendWithFallback(
             w.chatId,
-            `✅ *KABAR BAIK: WEBSITE SUDAH KEMBALI NORMAL!*\n\n` +
-              `• Target: ${w.url}\n` +
-              `• Waktu pulih: ${formatInZone(now)}`,
+            `### Layanan Kembali Normal\n\n` +
+              `> Target pemantauan sudah merespons normal kembali.\n\n` +
+              `| Detail | Informasi |\n` +
+              `| :--- | :--- |\n` +
+              `| Target | \`${escRichSchedCell(w.url, 120)}\` |\n` +
+              `| Waktu Pulih | ${formatInZone(now)} |`,
             targetOpts(w)
           );
         } catch (_) {}

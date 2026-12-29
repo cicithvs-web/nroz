@@ -258,13 +258,13 @@ test("anti-overlap checkAgentTasks & cancel saat sedang menunggu di antrean turn
   }
 });
 
-test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika dibatalkan saat antre", async () => {
+test("bot/agentTrigger: notif Rich Message Masuk Antrean vs Mulai Dikerjakan dan skip jika dibatalkan saat antre", async () => {
   const { turnQueue } = require("../bot/turnQueue");
   const sendMod = require("../bot/send");
   const dbMod = require("../dbHelper");
   const loopMod = require("../bot/agentLoop");
 
-  const origSendSafe = sendMod.sendMessageSafe;
+  const origSendRichSafe = sendMod.sendRichSafe;
   const origStartTyping = sendMod.startTyping;
   const origStopTyping = sendMod.stopTyping;
   const origIsPaused = dbMod.isChatPaused;
@@ -280,8 +280,8 @@ test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika di
   let executedPrompts = [];
 
   try {
-    sendMod.sendMessageSafe = async (_chatId, text) => {
-      notices.push(text);
+    sendMod.sendRichSafe = async (_chatId, richMd) => {
+      notices.push(richMd);
       return { message_id: notices.length };
     };
     sendMod.startTyping = () => null;
@@ -293,8 +293,21 @@ test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika di
       executedPrompts.push(userPromptForFiles);
     };
 
-    const { runAgentTask } = require("../bot/agentTrigger.js");
+    const { runAgentTask, buildTriggerStartRich } = require("../bot/agentTrigger.js");
     const sid = `sess_trig_${process.pid}`;
+
+    // Verifikasi kartu Rich Message untuk prompt panjang berisi **bold** dan `inline code` tidak terpotong rusak
+    const longPrompt =
+      "TUGAS RUTIN MECUT AI — TUTUP **29 Des 2026**\n" +
+      "Jalankan `pkill -f mecut.py` lalu `cd /workspace/work && bash run_fleet.sh` " +
+      "x".repeat(900) +
+      " `--models dkey/gpt-6`";
+    const card = buildTriggerStartRich({ sourceLabel: "Tugas Terjadwal", prompt: longPrompt });
+    assert.match(card, /^### Tugas Agent Mulai Dikerjakan/);
+    assert.match(card, /<details><summary>Lihat detail instruksi<\/summary>/);
+    assert.match(card, /```text\n/);
+    assert.match(card, /<footer>/);
+    assert.equal((card.match(/```/g) || []).length, 2, "Code fence harus selalu tertutup rapi");
 
     // 1. Sibukkan sesi lebih dulu di turnQueue
     let releaseBusy;
@@ -326,8 +339,8 @@ test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika di
 
     await new Promise((r) => setTimeout(r, 25));
     // Sebelum busy selesai, HARUS muncul notif Masuk Antrean dan BELUM boleh muncul Mulai Dikerjakan!
-    assert.ok(notices.some((n) => n.includes("Masuk Antrean") && n.includes("urutan #1")));
-    assert.ok(notices.some((n) => n.includes("Masuk Antrean") && n.includes("urutan #2")));
+    assert.ok(notices.some((n) => n.includes("### Tugas Agent Masuk Antrean") && n.includes("urutan #1")));
+    assert.ok(notices.some((n) => n.includes("### Tugas Agent Masuk Antrean") && n.includes("urutan #2")));
     assert.equal(notices.some((n) => n.includes("Mulai Dikerjakan")), false, "Belum boleh bilang mulai sebelum giliran tiba");
 
     // Batalkan task B sebelum gilirannya tiba
@@ -341,9 +354,9 @@ test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika di
     assert.equal(resB.skipped, true);
     assert.equal(executedPrompts.length, 1, "Hanya tugas A yang boleh tereksekusi; tugas B harus dilewati");
     assert.match(executedPrompts[0], /Kerjakan laporan jam ini/);
-    assert.equal(notices.filter((n) => n.includes("Mulai Dikerjakan")).length, 1);
+    assert.equal(notices.filter((n) => n.includes("### Tugas Agent Mulai Dikerjakan")).length, 1);
   } finally {
-    sendMod.sendMessageSafe = origSendSafe;
+    sendMod.sendRichSafe = origSendRichSafe;
     sendMod.startTyping = origStartTyping;
     sendMod.stopTyping = origStopTyping;
     dbMod.isChatPaused = origIsPaused;
@@ -353,6 +366,47 @@ test("bot/agentTrigger: notif Masuk Antrean vs Mulai Dikerjakan dan skip jika di
     if (prevTrigger) require.cache[triggerPath] = prevTrigger;
     else delete require.cache[triggerPath];
   }
+});
+
+test("sendRichSafe: kirim sendRichMessage native bila bot mendukung _request & fallback aman bila gagal", async () => {
+  const { sendRichSafe } = require("../bot/send");
+  const richCalls = [];
+  const legacyCalls = [];
+
+  const richBot = {
+    _request: async (method, payload) => {
+      richCalls.push({ method, payload });
+      return { message_id: 101 };
+    },
+    sendMessage: async (chatId, text, opts) => {
+      legacyCalls.push({ chatId, text, opts });
+      return { message_id: 102 };
+    }
+  };
+
+  await sendRichSafe("12345", "### Judul\n\n> Isi **tebal**\n\n<footer>catatan</footer>", { message_thread_id: 9 }, { bot: richBot });
+  assert.equal(richCalls.length, 1);
+  assert.equal(richCalls[0].method, "sendRichMessage");
+  assert.equal(richCalls[0].payload.form.message_thread_id, 9);
+  const parsed = JSON.parse(richCalls[0].payload.form.rich_message);
+  assert.match(parsed.markdown, /^### Judul/);
+  assert.equal(legacyCalls.length, 0);
+
+  // Jika sendRichMessage gagal, fallback otomatis ke sendMessage legacy tanpa simbol ### / <footer>
+  const failingRichBot = {
+    _request: async () => {
+      throw new Error("Bad Request: method unavailable");
+    },
+    sendMessage: async (chatId, text, opts) => {
+      legacyCalls.push({ chatId, text, opts });
+      return { message_id: 103 };
+    }
+  };
+  await sendRichSafe("12345", "### Judul\n\n> Isi **tebal**\n\n<footer>catatan</footer>", {}, { bot: failingRichBot });
+  assert.equal(legacyCalls.length, 1);
+  assert.equal(legacyCalls[0].opts.parse_mode, "Markdown");
+  assert.doesNotMatch(legacyCalls[0].text, /###|<footer>|\*\*/);
+  assert.match(legacyCalls[0].text, /\*Judul\*/);
 });
 
 test("tools: schedule_agent_task(every_minutes), list_tasks, & cancel_task via agentTools", async () => {

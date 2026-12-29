@@ -7,6 +7,7 @@ const { OWNER_ID } = require("./config");
 const { getUserAccess, setUserAccess } = require("../dbHelper.js");
 const { getTask, removeTask } = require("../schedulerManager.js");
 const { buildTasksMessage, handleBurnCallback, handleUpgradeFullCallback } = require("./commands");
+const { replyRich } = require("./send");
 const { handleFallbackCallback } = require("./fallbackUi");
 const { getSessionId } = require("./access");
 const { handleAskCallback } = require("../tools/ask");
@@ -34,24 +35,33 @@ async function handleTaskCancel(query) {
 
   const chat_id = query.message.chat.id;
   const message_id = query.message.message_id;
-  const isTaskList = /Daftar Tugas/.test(query.message.text || "");
+  const kbRows = query.message.reply_markup?.inline_keyboard || [];
+  const hasListButtons = kbRows.some((row) =>
+    Array.isArray(row) && row.some((btn) => /^(?:Batalkan (?:tugas|pengingat)|Hentikan pemantau)\s*#/i.test(btn?.text || ""))
+  );
+  const isTaskList = /Daftar Tugas/.test(query.message.text || "") || hasListButtons;
   try {
     if (isTaskList) {
-      // Perbarui daftar /tasks di tempat
-      const { text, keyboard } = buildTasksMessage(sessionId);
-      await bot.editMessageText(text, {
-        chat_id,
-        message_id,
-        parse_mode: "Markdown",
-        reply_markup: { inline_keyboard: keyboard }
-      });
+      // Perbarui daftar /tasks dengan Rich Message baru (ganti pesan lama agar tetap Rich Message rapi)
+      const { richText, keyboard } = buildTasksMessage(sessionId);
+      try {
+        await bot.deleteMessage(chat_id, message_id);
+      } catch (_) {
+        await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id, message_id }).catch(() => {});
+      }
+      await replyRich(
+        query.message,
+        richText,
+        keyboard.length ? { reply_markup: { inline_keyboard: keyboard } } : {}
+      );
     } else {
-      // Pesan pengingat berulang: hapus tombolnya dan beri keterangan
-      await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id, message_id });
-      await bot.sendMessage(chat_id, "🛑 Pengingat berulang ini sudah dihentikan.", {
-        reply_to_message_id: message_id,
-        ...(query.message.message_thread_id ? { message_thread_id: query.message.message_thread_id } : {})
-      });
+      // Pesan pengingat berulang: hapus tombolnya dan beri keterangan Rich Message
+      await bot.editMessageReplyMarkup({ inline_keyboard: [] }, { chat_id, message_id }).catch(() => {});
+      await replyRich(
+        query.message,
+        `### Pengingat Dihentikan\n\n> Pengingat berulang ini sudah dihentikan.`,
+        { reply_to_message_id: message_id }
+      );
     }
   } catch (err) {
     console.warn("[Tasks] Gagal memperbarui pesan setelah pembatalan:", err.message);

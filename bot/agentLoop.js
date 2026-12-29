@@ -26,7 +26,7 @@ const {
   recordModelFailure
 } = require("./config");
 const { cleanFileTags, buildRichDraftMarkdown } = require("./text");
-const { sendRichLongMessage, getSendOptions, replyText, sendRichDraft, stopTyping } = require("./send");
+const { sendRichLongMessage, getSendOptions, replyText, replyRich, richMarkdownToLegacyFallback, sendRichDraft, stopTyping } = require("./send");
 const { handleGeneratedFiles } = require("./fileDelivery");
 const { triggerBackgroundCompaction } = require("./compaction");
 const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./midTurnCompressor");
@@ -427,7 +427,12 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
     isPrivate,
     client,
     onHeartbeatDraft: (statusText) => pushRichDraft({ statusText }),
-    onGroupStatus: !isPrivate ? (text) => replyTextFn(text) : null
+    onGroupStatus: !isPrivate
+      ? (richMd) =>
+          transport
+            ? replyTextFn(richMarkdownToLegacyFallback(richMd))
+            : replyRich(msg, richMd)
+      : null
   });
 
   turnState.onSteered = (preview) => {

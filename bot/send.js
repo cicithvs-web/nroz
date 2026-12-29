@@ -84,7 +84,8 @@ async function sendMessageSafe(chatId, text, options = {}) {
  * Mengirim pesan kaya native Telegram (`sendRichMessage`, mendukung Chat Pribadi & Grup/Supergroup).
  * `richInput` bisa berupa string Markdown atau objek InputRichMessage (`{ markdown }`, `{ html }`, `{ blocks }`).
  */
-async function sendRichMessage(chatId, richInput, options = {}) {
+async function sendRichMessage(chatId, richInput, options = {}, botOverride = null, maxAttempts = 3) {
+  const targetBot = botOverride || ctx.bot;
   const richPayload =
     typeof richInput === "string" ? { markdown: richInput } : richInput || { markdown: "" };
 
@@ -107,7 +108,7 @@ async function sendRichMessage(chatId, richInput, options = {}) {
         ? options.reply_markup
         : JSON.stringify(options.reply_markup);
   }
-  return await callTelegramWithRetry(() => ctx.bot._request("sendRichMessage", { form }));
+  return await callTelegramWithRetry(() => targetBot._request("sendRichMessage", { form }), maxAttempts);
 }
 
 /**
@@ -202,16 +203,55 @@ async function replyText(msg, text, extraOpts = {}) {
   return await sendMessageSafe(msg.chat.id, text, options);
 }
 
-/** Konversi Rich Markdown (tabel/<details>/<footer>) ke Markdown legacy sederhana untuk fallback. */
+/** Konversi Rich Markdown (tabel/<details>/<footer>) ke Markdown legacy sederhana untuk fallback / WhatsApp. */
 function richMarkdownToLegacyFallback(md) {
   return String(md || "")
     .replace(/<details(?:\s+open)?>\s*<summary>([\s\S]*?)<\/summary>/gi, "\n$1\n")
     .replace(/<\/details>/gi, "")
     .replace(/<footer>([\s\S]*?)<\/footer>/gi, "\n_$1_")
     .replace(/^#{1,6}\s+(.+)$/gm, "*$1*")
+    .replace(/^>\s?/gm, "")
     .replace(/\*\*/g, "*")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+/**
+ * Mengirim Native Telegram Rich Message (`sendRichMessage`) dengan fallback otomatis ke
+ * Markdown legacy (`sendMessageSafe` / `bot.sendMessage`) bila `USE_RICH_MESSAGE=off`,
+ * bot mock tanpa `_request`, atau parser Telegram menolak payload.
+ */
+async function sendRichSafe(chatId, richMarkdown, extraOpts = {}, { bot = null, maxAttempts = 3 } = {}) {
+  const raw = String(richMarkdown || "").trim();
+  const targetBot = bot || ctx.bot;
+  const sendLegacy = async () => {
+    const legacy = richMarkdownToLegacyFallback(raw);
+    const legacyOpts = { parse_mode: "Markdown", ...extraOpts };
+    if (bot && bot !== ctx.bot) {
+      try {
+        return await callTelegramWithRetry(() => bot.sendMessage(chatId, legacy, legacyOpts), maxAttempts);
+      } catch (err) {
+        if (isParseError(err) && legacyOpts.parse_mode) {
+          const plainOpts = { ...legacyOpts };
+          delete plainOpts.parse_mode;
+          return await callTelegramWithRetry(() => bot.sendMessage(chatId, legacy.replace(/[*_`]/g, ""), plainOpts), maxAttempts);
+        }
+        throw err;
+      }
+    }
+    return await sendMessageSafe(chatId, legacy, legacyOpts);
+  };
+
+  if ((process.env.USE_RICH_MESSAGE || "on").toLowerCase() === "off" || !targetBot || typeof targetBot._request !== "function") {
+    return await sendLegacy();
+  }
+
+  try {
+    return await sendRichMessage(chatId, { markdown: raw }, extraOpts, targetBot, maxAttempts);
+  } catch (err) {
+    console.warn("[SendRichSafe] Fallback ke sendMessageSafe:", err.message);
+    return await sendLegacy();
+  }
 }
 
 /**
@@ -220,26 +260,8 @@ function richMarkdownToLegacyFallback(md) {
  * `sendMessageSafe` bila `USE_RICH_MESSAGE=off` atau parser menolak payload.
  */
 async function replyRich(msg, richMarkdown, extraOpts = {}) {
-  const raw = String(richMarkdown || "").trim();
   const threadOpt = msg && msg.message_thread_id ? { message_thread_id: msg.message_thread_id } : {};
-  const opts = { ...threadOpt, ...extraOpts };
-
-  if ((process.env.USE_RICH_MESSAGE || "on").toLowerCase() === "off") {
-    return await sendMessageSafe(msg.chat.id, richMarkdownToLegacyFallback(raw), {
-      parse_mode: "Markdown",
-      ...opts
-    });
-  }
-
-  try {
-    return await sendRichMessage(msg.chat.id, { markdown: raw }, opts);
-  } catch (err) {
-    console.warn("[ReplyRich] Fallback ke sendMessageSafe:", err.message);
-    return await sendMessageSafe(msg.chat.id, richMarkdownToLegacyFallback(raw), {
-      parse_mode: "Markdown",
-      ...opts
-    });
-  }
+  return await sendRichSafe(msg.chat.id, richMarkdown, { ...threadOpt, ...extraOpts });
 }
 
 // === TELEGRAM NATIVE RICH DRAFT STREAMING (`sendRichMessageDraft`) + HERMES AI ACTION BUDGET ===
@@ -395,6 +417,7 @@ function stopTyping(interval) {
 module.exports = {
   sendMessageSafe,
   sendRichMessage,
+  sendRichSafe,
   sendRichLongMessage,
   sendLongMessage,
   getSendOptions,

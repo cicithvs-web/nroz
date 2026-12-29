@@ -421,9 +421,11 @@ function createTurnProgressMonitor({
             const nextStatus = buildLiveHeartbeatStatus(refreshedSnap);
             if (nextStatus) onHeartbeatDraft(nextStatus).catch(() => {});
           } else if (!isPrivate && typeof onGroupStatus === "function") {
-            onGroupStatus(`📡 *Kabar Progres (${formatDuration(refreshedSnap.totalElapsedSec)}):* ${res.summary}`).catch(
-              () => {}
-            );
+            const groupRich =
+              `### Kabar Progres (${formatDuration(refreshedSnap.totalElapsedSec)})\n\n` +
+              `> ${escMdInline(res.summary, 400)}\n\n` +
+              `<footer>Tugas masih aktif berjalan · ketik /status untuk rincian lengkap</footer>`;
+            onGroupStatus(groupRich).catch(() => {});
           }
         }
       } catch (_) {

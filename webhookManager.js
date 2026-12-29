@@ -57,7 +57,13 @@ function truncateEventText(bodyText) {
 }
 
 function buildNotifyText(hook, bodyText) {
-  return `🔗 *Webhook: ${hook.name}*\n\n${truncateEventText(bodyText) || "(payload kosong)"}`;
+  const payload = truncateEventText(bodyText) || "(payload kosong)";
+  const safePayload = payload.replace(/```/g, "``'");
+  return (
+    `### Webhook: \`${hook.name}\`\n\n` +
+    `\`\`\`text\n${safePayload}\n\`\`\`\n\n` +
+    `<footer>Event masuk dari layanan eksternal (mode notify)</footer>`
+  );
 }
 
 function buildAgentPrompt(hook, bodyText) {
@@ -119,14 +125,10 @@ async function deliver(hook, bodyText) {
   }
 
   // mode notify
-  const text = buildNotifyText(hook, bodyText);
+  const richMd = buildNotifyText(hook, bodyText);
   const opts = hook.threadId ? { message_thread_id: hook.threadId } : {};
-  try {
-    await botInstance.sendMessage(hook.chatId, text, { parse_mode: "Markdown", ...opts });
-  } catch (err) {
-    if (!/can't parse entities/i.test(err.message)) throw err;
-    await botInstance.sendMessage(hook.chatId, text.replace(/[*_`]/g, ""), opts);
-  }
+  const { sendRichSafe } = require("./bot/send");
+  await sendRichSafe(hook.chatId, richMd, opts, { bot: botInstance });
   return { ok: true, code: 200, reason: "" };
 }
 
