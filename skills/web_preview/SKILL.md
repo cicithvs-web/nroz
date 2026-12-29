@@ -7,30 +7,25 @@ description: Panduan menjalankan aplikasi web lokal di sandbox dan membuka link 
 
 Skill ini digunakan setiap kali user meminta membuat aplikasi web interaktif, landing page, dashboard, game HTML5 canvas, REST API, atau layanan backend yang perlu dibuka langsung di browser oleh user.
 
-## Alur Kerja Menjalankan Web App & Preview Publik
+## Alur Kerja Cepat (Fast Shipping) Web App & Preview Publik
 
-1. **Langkah 1: Siapkan Kode Web App di `/workspace/work/`**
-   - Buat file web (HTML/CSS/JS, Node.js Express, Python Flask/FastAPI, Vite/React, dll).
-   - Pastikan server diset mendengarkan host `0.0.0.0` (bukan hanya `127.0.0.1` localhost), dan port yang spesifik (misalnya `3000`, `8080`, atau `5000`).
+1. **Langkah 1: Tulis File Web Sekaligus di `/workspace/work/<proyek>/`**
+   - Langsung buat file web (`index.html`, `styles.css`, `script.js`, atau backend Node/Python) secara paralel dalam **1 ronde** (tidak perlu `mkdir` terpisah atau membaca `/opt/templates`).
+   - Pastikan server mendengarkan host `0.0.0.0` pada port tertentu (mis. `3000`, `8080`, atau `8137`).
 
-2. **Langkah 2: Jalankan Server di Background**
-   - Jalankan server menggunakan tool `run_command` dengan opsi `background: true`:
+2. **Langkah 2: Verifikasi Singkat & Nyalakan Server di Background**
+   - Jalankan cek sintaks (`node --check`) + server background lewat `bash` dengan `run_in_background: true`:
      ```json
      {
-       "command": "cd /workspace/work/myapp && node server.js",
-       "background": true
+       "command": "python3 -m http.server 8080 --bind 0.0.0.0",
+       "workdir": "/workspace/work/myapp",
+       "run_in_background": true
      }
      ```
-   - Opsi `background: true` memastikan terminal tidak macet/hang menunggu proses server yang berjalan terus-menerus.
+   - Jika ingin mengambil screenshot cepat via Playwright, langsung pakai path terpasang: `executablePath: '/usr/local/bin/chromium'` dan `import { chromium } from '/usr/lib/node_modules/playwright-core/index.mjs'` — cukup **1× pass** (jangan mengulang skrip screenshot berkali-kali).
 
 3. **Langkah 3: Buka Tunnel Publik dengan `start_web_preview`**
-   - Panggil tool `start_web_preview`:
-     ```json
-     {
-       "port": 3000
-     }
-     ```
-   - Tool ini akan otomatis mendeteksi IP sandbox container dan menyambungkan Cloudflare Tunnel aman (HTTPS).
+   - Panggil `start_web_preview({ port: 8080 })` untuk langsung mendapatkan link publik HTTPS (`https://*.trycloudflare.com`).
 
-4. **Langkah 4: Kirimkan Link ke User**
-   - Berikan link publik HTTPS (`https://*.trycloudflare.com`) ke chat Telegram user agar user bisa langsung mengklik dan menguji web app tersebut dari browser HP atau laptop mereka!
+4. **Langkah 4: Kirim Hasil ke User**
+   - Kirim link HTTPS publik (dan jika mengirim foto/ZIP, panggil `send_photo` / `send_file` sekaligus dalam 1 ronde paralel).

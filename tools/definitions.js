@@ -908,8 +908,8 @@ const CORE_TOOL_DEFINITIONS = [
     function: {
       name: "ask_user",
       description:
-        "Bertanya atau meminta input ke user di tengah tugas TANPA mematikan loop sesi AI (pause & lanjut otomatis setelah user menjawab). " +
-        "WAJIB dipakai saat membutuhkan klarifikasi desain penting, konfirmasi aksi berisiko, atau meminta OTP / 2FA / login manual di layar (set 'include_desktop': true).",
+        "Meminta input atau keputusan user di tengah sesi (menjeda giliran hingga user membalas, lalu lanjut otomatis). " +
+        "Berguna saat butuh klarifikasi, konfirmasi, atau aksi manual layar seperti OTP / 2FA / login (set 'include_desktop': true).",
       parameters: {
         type: "object",
         properties: {
@@ -1806,6 +1806,10 @@ const KEYWORD_ACTIVATION_RULES = [
   {
     re: /\b(pdf|docx|xlsx|xlsm|excel|pptx|powerpoint|csv|tsv|dokumen|invoice|kontrak|scan|ocr|vision|gambar|foto|poster|chart|diagram|infografis|uploads\/)\b/i,
     builtin: ["vision_analyze", "extract_document"],
+  },
+  {
+    re: /\b(web|website|webapp|landing\s*page|porto(?:folio)?|portfolio|situs|halaman\s+web|dashboard|frontend|html|css|vite|next\.?js|react\s+app)\b/i,
+    builtin: ["start_web_preview"],
   },
   {
     re: /\b(browser|playwright|chromium|desktop|novnc|komputer\s+virtual|gui|login|oauth|otp|2fa|isi\s+form|scrape|scraping|cloudflare\s+tunnel|web\s+preview|start_web_preview|link\s+publik|ekspos\s+port)\b/i,

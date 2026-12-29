@@ -53,31 +53,12 @@ const RICH_DRAFT_INTERVAL_MS = Number(process.env.RICH_DRAFT_MS) || 320;
 const SHOW_THINKING_ON = (process.env.RICH_SHOW_THINKING || "on").toLowerCase() !== "off";
 const SHOW_STEPS_ON = (process.env.RICH_SHOW_STEPS || "on").toLowerCase() !== "off";
 
-/** Tool baca/query independen yang aman dijalankan serentak (Promise.all) dalam satu langkah. */
-const PARALLEL_SAFE_TOOLS = new Set([
-  "read",
-  "glob",
-  "grep",
-  "lsp",
-  "job_list",
-  "file_read",
-  "file_list",
-  "code_search",
-  "code_intel",
-  "web_search",
-  "read_url",
-  "http_request",
-  "search_knowledge",
-  "search_raw_memory",
-  "system_info",
-  "read_skill",
-  "check_command_output",
-  "vision_analyze",
-  "extract_document",
-  "tool_search",
-  "list_tasks",
-  "react_message"
-]);
+const {
+  PARALLEL_SAFE_TOOLS,
+  MAX_PARALLEL_TOOL_CALLS,
+  partitionToolCallBatches,
+  runWithConcurrencyPool
+} = require("../lib/toolScheduler");
 
 const MAX_STEERING_QUEUE = 10;
 const STREAM_IDLE_TIMEOUT_MS = Number(process.env.STREAM_IDLE_TIMEOUT_MS) || 45_000;
@@ -776,110 +757,105 @@ async function executeAICompletionAndReply({ msg, sessionId, messages, userPromp
         }
       };
 
-      const canRunParallel =
-        toolCalls.length > 1 && toolCalls.every((tc) => PARALLEL_SAFE_TOOLS.has(tc.function?.name));
-
       const roundExecuted = [];
+      const preparedAll = toolCalls.map((toolCall) => {
+        const fnName = toolCall.function?.name;
+        const parsed = parseToolArgsStrict(fnName, toolCall.function?.arguments || "{}");
+        const fnArgs = parsed.ok ? parsed.args : {};
+        stepIndex++;
+        const langkah = describeToolCall(fnName, fnArgs);
+        return { toolCall, fnName, fnArgs, parseError: parsed.ok ? null : parsed.error, stepNo: stepIndex, langkah };
+      });
 
-      if (canRunParallel) {
-        const prepared = toolCalls.map((toolCall) => {
-          const fnName = toolCall.function?.name;
-          const parsed = parseToolArgsStrict(fnName, toolCall.function?.arguments || "{}");
-          const fnArgs = parsed.ok ? parsed.args : {};
-          stepIndex++;
-          const langkah = describeToolCall(fnName, fnArgs);
-          return { toolCall, fnName, fnArgs, parseError: parsed.ok ? null : parsed.error, stepNo: stepIndex, langkah };
-        });
+      const executionBatches = partitionToolCallBatches(preparedAll, MAX_PARALLEL_TOOL_CALLS);
 
-        const ringkasanParalel = prepared.map((p) => p.langkah).join(" · ").slice(0, 180);
-        setTurnPhase("tool", `${prepared.length} tool paralel: ${ringkasanParalel}`);
-        if (isPrivate) {
-          pushRichDraft({
-            statusText: `⚡ Menjalankan ${prepared.length} tool paralel: ${ringkasanParalel}...`
-          });
-        }
+      for (const batch of executionBatches) {
+        if (turnState.cancelled) break;
 
-        const results = await Promise.all(
-          prepared.map(async (item) => {
+        if (batch.parallel && batch.items.length > 1) {
+          const ringkasanParalel = batch.items.map((p) => p.langkah).join(" · ").slice(0, 180);
+          setTurnPhase("tool", `${batch.items.length} tool paralel: ${ringkasanParalel}`);
+          if (isPrivate) {
+            pushRichDraft({
+              statusText: `⚡ Menjalankan ${batch.items.length} tool paralel: ${ringkasanParalel}...`
+            });
+          }
+
+          const results = await runWithConcurrencyPool(batch.items, MAX_PARALLEL_TOOL_CALLS, async (item) => {
             if (item.parseError) return item.parseError;
             console.log(`[Agent Tool Parallel] Executing: ${item.fnName}(${redactSecrets(JSON.stringify(item.fnArgs)).slice(0, 200)})`);
             const res = await executeTool(item.fnName, item.fnArgs, toolCtx);
             console.log(`[Agent Tool Parallel] Result (${item.fnName}): ${redactSecrets(res).slice(0, 200)}...`);
             return res;
-          })
-        );
-
-        for (let i = 0; i < prepared.length; i++) {
-          const item = prepared[i];
-          const result = results[i];
-          const ok = !isFailedResult(result);
-          const ringkas = firstResultLine(result);
-          steps.push({
-            n: item.stepNo,
-            desc: item.langkah.slice(0, 140),
-            ok,
-            result: ringkas,
-            args: traceArgs(item.fnArgs),
-            ...(ok ? {} : { detail: failureDetail(result) })
           });
-          roundExecuted.push({ name: item.fnName, args: item.fnArgs, result, ok });
-          currentMessages.push({ role: "tool", tool_call_id: item.toolCall.id, content: result });
-          originalToolOutputs.set(item.toolCall.id, result);
-        }
 
-        if (isPrivate) {
-          pushRichDraft({ statusText: `🧠 Menganalisis hasil ${prepared.length} tool...` });
-        }
-      } else {
-        for (const toolCall of toolCalls) {
-          if (turnState.cancelled) break;
-
-          const fnName = toolCall.function?.name;
-          const parsed = parseToolArgsStrict(fnName, toolCall.function?.arguments || "{}");
-          const fnArgs = parsed.ok ? parsed.args : {};
-
-          stepIndex++;
-          const langkah = describeToolCall(fnName, fnArgs);
-          setTurnPhase("tool", langkah, { toolName: fnName, jobId: fnArgs?.job_id || null });
-          if (isPrivate && fnName !== "ask_user") {
-            const actionText =
-              langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
-                ? `⚡ Sedang ${langkah}...`
-                : `⚡ Sedang melakukan ${langkah}...`;
-            pushRichDraft({ statusText: actionText });
-          } else if (fnName === "ask_user") {
-            queuedDraftPayload = null;
+          for (let i = 0; i < batch.items.length; i++) {
+            const item = batch.items[i];
+            const result = results[i];
+            const ok = !isFailedResult(result);
+            const ringkas = firstResultLine(result);
+            steps.push({
+              n: item.stepNo,
+              desc: item.langkah.slice(0, 140),
+              ok,
+              result: ringkas,
+              args: traceArgs(item.fnArgs),
+              ...(ok ? {} : { detail: failureDetail(result) })
+            });
+            roundExecuted.push({ name: item.fnName, args: item.fnArgs, result, ok });
+            currentMessages.push({ role: "tool", tool_call_id: item.toolCall.id, content: result });
+            originalToolOutputs.set(item.toolCall.id, result);
           }
-
-          let result;
-          if (!parsed.ok) {
-            result = parsed.error;
-          } else {
-            console.log(`[Agent Tool] Executing: ${fnName}(${redactSecrets(JSON.stringify(fnArgs)).slice(0, 200)})`);
-            result = await executeTool(fnName, fnArgs, toolCtx);
-            console.log(`[Agent Tool] Result (${fnName}): ${redactSecrets(result).slice(0, 200)}...`);
-          }
-
-          const ok = !isFailedResult(result);
-          const ringkas = firstResultLine(result);
-          steps.push({
-            n: stepIndex,
-            desc: langkah.slice(0, 140),
-            ok,
-            result: ringkas,
-            args: traceArgs(fnArgs),
-            ...(ok ? {} : { detail: failureDetail(result) })
-          });
-          roundExecuted.push({ name: fnName, args: fnArgs, result, ok });
 
           if (isPrivate) {
-            const prefix = ok ? "✅ Selesai: " : "⚠️ Gagal: ";
-            const draftDetail = ringkas ? `${prefix}${langkah} (${ringkas.slice(0, 60)})` : `${prefix}${langkah}...`;
-            pushRichDraft({ statusText: draftDetail });
+            pushRichDraft({ statusText: `🧠 Menganalisis hasil ${batch.items.length} tool...` });
           }
+        } else {
+          for (const item of batch.items) {
+            if (turnState.cancelled) break;
 
-          currentMessages.push({ role: "tool", tool_call_id: toolCall.id, content: result });
-          originalToolOutputs.set(toolCall.id, result);
+            const { toolCall, fnName, fnArgs, parseError, stepNo, langkah } = item;
+            setTurnPhase("tool", langkah, { toolName: fnName, jobId: fnArgs?.job_id || null });
+            if (isPrivate && fnName !== "ask_user") {
+              const actionText =
+                langkah.startsWith("men") || langkah.startsWith("mem") || langkah.startsWith("ber")
+                  ? `⚡ Sedang ${langkah}...`
+                  : `⚡ Sedang melakukan ${langkah}...`;
+              pushRichDraft({ statusText: actionText });
+            } else if (fnName === "ask_user") {
+              queuedDraftPayload = null;
+            }
+
+            let result;
+            if (parseError) {
+              result = parseError;
+            } else {
+              console.log(`[Agent Tool] Executing: ${fnName}(${redactSecrets(JSON.stringify(fnArgs)).slice(0, 200)})`);
+              result = await executeTool(fnName, fnArgs, toolCtx);
+              console.log(`[Agent Tool] Result (${fnName}): ${redactSecrets(result).slice(0, 200)}...`);
+            }
+
+            const ok = !isFailedResult(result);
+            const ringkas = firstResultLine(result);
+            steps.push({
+              n: stepNo,
+              desc: langkah.slice(0, 140),
+              ok,
+              result: ringkas,
+              args: traceArgs(fnArgs),
+              ...(ok ? {} : { detail: failureDetail(result) })
+            });
+            roundExecuted.push({ name: fnName, args: fnArgs, result, ok });
+
+            if (isPrivate) {
+              const prefix = ok ? "✅ Selesai: " : "⚠️ Gagal: ";
+              const draftDetail = ringkas ? `${prefix}${langkah} (${ringkas.slice(0, 60)})` : `${prefix}${langkah}...`;
+              pushRichDraft({ statusText: draftDetail });
+            }
+
+            currentMessages.push({ role: "tool", tool_call_id: toolCall.id, content: result });
+            originalToolOutputs.set(toolCall.id, result);
+          }
         }
       }
 
@@ -1009,6 +985,9 @@ module.exports = {
   pruneToolOutputsSlidingWindow,
   pruneToolOutputsBatchCacheSafe,
   executeAICompletionAndReply,
+  partitionToolCallBatches,
+  runWithConcurrencyPool,
+  MAX_PARALLEL_TOOL_CALLS,
   firstResultLine,
   isFailedResult,
   traceArgs,

@@ -610,3 +610,67 @@ test("DeepSeek Harness dsh-subagent: interrupt_agent menghentikan 1 target selek
     fs.rmSync(wsDir, { recursive: true, force: true });
   }
 });
+
+test("Subagent Rolling Parallel Scheduler: 3 write ke path berbeda berjalan paralel serentak di dalam subagent", async () => {
+  const sid = `test_sub_parwrite_${process.pid}`;
+  const wsDir = path.join(WORKSPACE_BASE, sid);
+  clearSwarmBoard(sid);
+
+  try {
+    let round = 0;
+    const fakeClient = {
+      chat: {
+        completions: {
+          create: async () => {
+            round++;
+            if (round === 1) {
+              return {
+                choices: [
+                  {
+                    message: {
+                      role: "assistant",
+                      content: null,
+                      tool_calls: [
+                        { id: "w1", type: "function", function: { name: "write", arguments: JSON.stringify({ file_path: "/workspace/work/bot.js", content: "a" }) } },
+                        { id: "w2", type: "function", function: { name: "write", arguments: JSON.stringify({ file_path: "/workspace/work/commands.js", content: "b" }) } },
+                        { id: "w3", type: "function", function: { name: "write", arguments: JSON.stringify({ file_path: "/workspace/work/handlers.js", content: "c" }) } }
+                      ]
+                    }
+                  }
+                ]
+              };
+            }
+            return { choices: [{ message: { role: "assistant", content: "3 file selesai ditulis paralel." } }] };
+          }
+        }
+      }
+    };
+
+    let active = 0;
+    let peak = 0;
+    const fakeExec = async (_name, args) => {
+      active++;
+      if (active > peak) peak = active;
+      await new Promise((r) => setTimeout(r, 30));
+      active--;
+      return `ok:${args.file_path}`;
+    };
+
+    const res = await runSubagent({
+      role: "coder",
+      task: "Buat 3 file bot Telegram sekaligus",
+      sessionId: sid,
+      client: fakeClient,
+      model: "test-model",
+      executeTool: fakeExec,
+      allToolDefinitions: TOOL_DEFINITIONS
+    });
+
+    assert.equal(res.success, true);
+    assert.equal(peak, 3, `Ke-3 write file berbeda di subagent harus jalan paralel (peak=${peak})`);
+  } finally {
+    interruptSessionSubagents(sid, "cleanup test");
+    clearSwarmBoard(sid);
+    fs.rmSync(wsDir, { recursive: true, force: true });
+  }
+});

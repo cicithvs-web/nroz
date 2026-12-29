@@ -21,6 +21,11 @@ const { formatTodoForInjection } = require("../tools/todo");
 const { getTranscriptTurnId } = require("./turnTranscript");
 
 const DEFAULT_COMPRESS_THRESHOLD_CHARS = Number(process.env.MID_TURN_COMPRESS_CHARS) || 90_000;
+/** Batas jumlah pesan maksimum sebelum kompresi dipicu agar tidak terkena error gateway `400 Too many messages (max 100)`. */
+const DEFAULT_MAX_API_MESSAGES =
+  process.env.MID_TURN_MAX_MESSAGES !== undefined && process.env.MID_TURN_MAX_MESSAGES !== ""
+    ? Number(process.env.MID_TURN_MAX_MESSAGES)
+    : 80;
 const KEEP_RECENT_GROUPS = 6;
 const MIN_KEEP_GROUPS = 2;
 // Minimal grup langkah yang dipadatkan sekali jalan, agar LLM peringkas tidak dipanggil untuk 1-2 langkah saja.
@@ -185,6 +190,7 @@ async function maybeCompressMidTurnMessages(
     model = "",
     sessionId = "default",
     thresholdChars = DEFAULT_COMPRESS_THRESHOLD_CHARS,
+    maxMessages = DEFAULT_MAX_API_MESSAGES,
     keepRecentGroups = KEEP_RECENT_GROUPS,
     minCompressGroups = MIN_COMPRESS_GROUPS,
     originalToolOutputs = null,
@@ -197,9 +203,14 @@ async function maybeCompressMidTurnMessages(
     return { compressed: false, beforeChars: 0, afterChars: 0 };
   }
 
+  const msgCap = Number.isFinite(Number(maxMessages)) && Number(maxMessages) > 0 ? Math.floor(Number(maxMessages)) : 0;
   const beforeChars = estimateMessagesChars(messages);
-  if (beforeChars < thresholdChars) {
-    return { compressed: false, beforeChars, afterChars: beforeChars };
+  const beforeCount = messages.length;
+  const isOverLimit = () =>
+    estimateMessagesChars(messages) >= thresholdChars || (msgCap > 0 && messages.length > msgCap);
+
+  if (!isOverLimit()) {
+    return { compressed: false, beforeChars, afterChars: beforeChars, beforeCount, afterCount: beforeCount };
   }
 
   // Batas awal giliran aktif: dari pemanggil, atau setelah pesan transkrip riwayat terakhir.
@@ -223,7 +234,7 @@ async function maybeCompressMidTurnMessages(
     if (id && !historyTurnIds.includes(id)) historyTurnIds.push(id);
   }
   for (const id of historyTurnIds) {
-    if (estimateMessagesChars(messages) < thresholdChars) break;
+    if (!isOverLimit()) break;
     let removedBeforeStart = 0;
     for (let i = messages.length - 1; i >= 0; i--) {
       if (getTranscriptTurnId(messages[i]) === id) {
@@ -237,10 +248,18 @@ async function maybeCompressMidTurnMessages(
   if (droppedHistoryMessages > 0) {
     const afterDrop = estimateMessagesChars(messages);
     console.log(
-      `[Mid-Turn Compression] Sesi ${sessionId}: membuang ${droppedHistoryMessages} pesan transkrip riwayat (${beforeChars} -> ${afterDrop} chars)`
+      `[Mid-Turn Compression] Sesi ${sessionId}: membuang ${droppedHistoryMessages} pesan transkrip riwayat (${beforeChars} -> ${afterDrop} chars, ${beforeCount} -> ${messages.length} msgs)`
     );
-    if (afterDrop < thresholdChars) {
-      return { compressed: true, beforeChars, afterChars: afterDrop, droppedHistoryMessages, compressedUnits: 0 };
+    if (!isOverLimit()) {
+      return {
+        compressed: true,
+        beforeChars,
+        afterChars: afterDrop,
+        beforeCount,
+        afterCount: messages.length,
+        droppedHistoryMessages,
+        compressedUnits: 0
+      };
     }
   }
 
@@ -254,7 +273,15 @@ async function maybeCompressMidTurnMessages(
   }
   const noStage2 = (extra = {}) => {
     const afterChars = estimateMessagesChars(messages);
-    return { compressed: droppedHistoryMessages > 0, beforeChars, afterChars, droppedHistoryMessages, ...extra };
+    return {
+      compressed: droppedHistoryMessages > 0,
+      beforeChars,
+      afterChars,
+      beforeCount,
+      afterCount: messages.length,
+      droppedHistoryMessages,
+      ...extra
+    };
   };
   if (firstToolTurnIdx === -1) {
     return noStage2();
@@ -262,14 +289,19 @@ async function maybeCompressMidTurnMessages(
 
   const units = groupAtomicTurnUnits(messages, firstToolTurnIdx);
 
-  // Kalau grup terbaru yang disisakan sendiri sudah memakan sebagian besar ambang, sisakan lebih sedikit
-  // (minimal MIN_KEEP_GROUPS). Tanpa ini kompresi terpicu lagi tiap ronde dan memanggil LLM peringkas terus-menerus.
+  // Kalau grup terbaru yang disisakan sendiri sudah memakan sebagian besar ambang (karakter maupun jumlah pesan),
+  // sisakan lebih sedikit (minimal MIN_KEEP_GROUPS). Tanpa ini kompresi terpicu lagi tiap ronde / tetap > maxMessages.
   let keep = Math.min(keepRecentGroups, units.length);
-  while (keep > MIN_KEEP_GROUPS && estimateMessagesChars(units.slice(units.length - keep).flat()) > thresholdChars * 0.4) {
+  while (
+    keep > MIN_KEEP_GROUPS &&
+    (estimateMessagesChars(units.slice(units.length - keep).flat()) > thresholdChars * 0.4 ||
+      (msgCap > 0 && firstToolTurnIdx + 1 + units.slice(units.length - keep).flat().length > msgCap))
+  ) {
     keep--;
   }
-  const minCompress = Math.min(minCompressGroups, Math.max(1, units.length - keep));
-  if (units.length - keep < Math.max(minCompress, 2)) {
+  const triggeredByCount = msgCap > 0 && messages.length > msgCap;
+  const minCompress = triggeredByCount ? 1 : Math.min(minCompressGroups, Math.max(1, units.length - keep));
+  if (units.length - keep < (triggeredByCount ? 1 : Math.max(minCompress, 2))) {
     return noStage2();
   }
   keepRecentGroups = keep;
@@ -360,10 +392,19 @@ async function maybeCompressMidTurnMessages(
   }
   const afterChars = estimateMessagesChars(messages);
   console.log(
-    `[Mid-Turn Compression] Sesi ${sessionId}: memadatkan ${unitsToCompress.length} grup langkah (${beforeChars} -> ${afterChars} chars)`
+    `[Mid-Turn Compression] Sesi ${sessionId}: memadatkan ${unitsToCompress.length} grup langkah (${beforeChars} -> ${afterChars} chars, ${beforeCount} -> ${messages.length} msgs)`
   );
 
-  return { compressed: true, beforeChars, afterChars, compressedUnits: unitsToCompress.length, droppedHistoryMessages };
+  return {
+    compressed: true,
+    beforeChars,
+    afterChars,
+    beforeCount,
+    afterCount: messages.length,
+    compressedByCount: triggeredByCount,
+    compressedUnits: unitsToCompress.length,
+    droppedHistoryMessages
+  };
 }
 
 module.exports = {
@@ -371,5 +412,6 @@ module.exports = {
   buildLlmDigest,
   buildDeterministicFallbackSummary,
   maybeCompressMidTurnMessages,
-  DEFAULT_COMPRESS_THRESHOLD_CHARS
+  DEFAULT_COMPRESS_THRESHOLD_CHARS,
+  DEFAULT_MAX_API_MESSAGES
 };

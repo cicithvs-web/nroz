@@ -152,22 +152,21 @@ function getSkillsPromptIndex(sessionId = null) {
   const userLearned = allSkills.filter((s) => s.scope === "workspace");
 
   const lines = [
-    "Katalog Keahlian Khusus (Skills):",
-    "Kamu memiliki pustaka skill teknis mendalam. Jika tugas user membutuhkan salah satu keahlian ini, " +
-      "KAMU BISA MEMBACA PANDUAN LENGKAPNYA menggunakan tool `read_skill({ skill_name: \"...\" })` sebelum mengeksekusi:",
+    "## Skills",
+    "Panduan skill yang tersedia (baca lewat `read_skill({ skill_name })` bila relevan):",
   ];
 
   if (globals.length > 0) {
-    lines.push("\n[Keahlian Bawaan Sistem]:");
+    lines.push("\n[Bawaan]:");
     for (const s of globals) {
       lines.push(`- \`${s.name}\`: ${s.description}`);
     }
   }
 
   if (userLearned.length > 0) {
-    lines.push("\n[Keahlian Khusus Hasil Belajar (Workspace)]: ");
+    lines.push("\n[Workspace]:");
     for (const s of userLearned) {
-      lines.push(`- \`${s.name}\` (Skill Pribadi): ${s.description}`);
+      lines.push(`- \`${s.name}\`: ${s.description}`);
     }
   }
 

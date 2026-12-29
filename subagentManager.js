@@ -23,6 +23,11 @@ const { maybeCompressMidTurnMessages, estimateMessagesChars } = require("./bot/m
 const { discoverRepoInstructions } = require("./workspaceMemoryManager");
 const { writeTextAtomic } = require("./lib/atomicFile");
 const {
+  MAX_PARALLEL_TOOL_CALLS,
+  partitionToolCallBatches,
+  runWithConcurrencyPool
+} = require("./lib/toolScheduler");
+const {
   registerSwarmMember,
   updateSwarmMember,
   finishSwarmMember,
@@ -1513,23 +1518,28 @@ async function runSubagent({
       ...(message?.reasoning_details ? { reasoning_details: message.reasoning_details } : {})
     });
 
-    const canRunParallel =
-      toolCalls.length > 1 && toolCalls.every((tc) => SUBAGENT_PARALLEL_SAFE_TOOLS.has(tc.function?.name));
-
-    const runSingleSubagentTool = async (tc) => {
+    const preparedSubCalls = toolCalls.map((tc) => {
       const fnName = tc.function?.name;
       let fnArgs = {};
+      let parseError = null;
       const rawArgsStr = tc.function?.arguments;
       if (typeof rawArgsStr === "string" && rawArgsStr.trim()) {
         try {
           fnArgs = JSON.parse(rawArgsStr);
         } catch (parseErr) {
-          return {
-            role: "tool",
-            tool_call_id: tc.id,
-            content: `❌ Argumen JSON untuk tool '${fnName}' rusak (${parseErr.message}). Perbaiki format JSON lalu panggil ulang.`
-          };
+          parseError = `❌ Argumen JSON untuk tool '${fnName}' rusak (${parseErr.message}). Perbaiki format JSON lalu panggil ulang.`;
         }
+      }
+      return { tc, fnName, fnArgs, parseError };
+    });
+
+    const runSingleSubagentTool = async ({ tc, fnName, fnArgs: parsedArgs, parseError }) => {
+      if (parseError) {
+        return {
+          role: "tool",
+          tool_call_id: tc.id,
+          content: parseError
+        };
       }
 
       if (!SUBAGENT_ALLOWED_TOOL_NAMES.has(fnName)) {
@@ -1541,6 +1551,7 @@ async function runSubagent({
       }
 
       // Arahkan seluruh path tool file/patch/shell ke dalam worktree terisolasi agar tidak menimpa repo utama
+      let fnArgs = parsedArgs;
       if (worktreeInfo) {
         fnArgs = scopeToolArgsToWorktree(fnName, fnArgs, worktreeInfo);
       }
@@ -1596,34 +1607,41 @@ async function runSubagent({
     };
 
     const executedBatch = [];
-    if (canRunParallel) {
-      const toolMessages = await Promise.all(toolCalls.map((tc) => runSingleSubagentTool(tc)));
-      currentMessages.push(...toolMessages);
-      for (let i = 0; i < toolCalls.length; i++) {
-        originalToolOutputs.set(toolCalls[i].id, toolMessages[i].content);
-        let a = {};
-        try { a = JSON.parse(toolCalls[i].function?.arguments || "{}"); } catch (_) {}
-        executedBatch.push({
-          name: toolCalls[i].function?.name,
-          args: a,
-          result: toolMessages[i].content,
-          ok: !isSubagentFailedResult(toolMessages[i].content)
-        });
-      }
-    } else {
-      for (const tc of toolCalls) {
-        if (isAborted()) break;
-        const msgObj = await runSingleSubagentTool(tc);
-        currentMessages.push(msgObj);
-        originalToolOutputs.set(tc.id, msgObj.content);
-        let a = {};
-        try { a = JSON.parse(tc.function?.arguments || "{}"); } catch (_) {}
-        executedBatch.push({
-          name: tc.function?.name,
-          args: a,
-          result: msgObj.content,
-          ok: !isSubagentFailedResult(msgObj.content)
-        });
+    const subBatches = partitionToolCallBatches(preparedSubCalls, MAX_PARALLEL_TOOL_CALLS, {
+      readSafeSet: SUBAGENT_PARALLEL_SAFE_TOOLS
+    });
+
+    for (const batch of subBatches) {
+      if (isAborted()) break;
+      if (batch.parallel && batch.items.length > 1) {
+        const toolMessages = await runWithConcurrencyPool(batch.items, MAX_PARALLEL_TOOL_CALLS, (item) =>
+          runSingleSubagentTool(item)
+        );
+        currentMessages.push(...toolMessages);
+        for (let i = 0; i < batch.items.length; i++) {
+          const item = batch.items[i];
+          const msgObj = toolMessages[i];
+          originalToolOutputs.set(item.tc.id, msgObj.content);
+          executedBatch.push({
+            name: item.fnName,
+            args: item.fnArgs,
+            result: msgObj.content,
+            ok: !isSubagentFailedResult(msgObj.content)
+          });
+        }
+      } else {
+        for (const item of batch.items) {
+          if (isAborted()) break;
+          const msgObj = await runSingleSubagentTool(item);
+          currentMessages.push(msgObj);
+          originalToolOutputs.set(item.tc.id, msgObj.content);
+          executedBatch.push({
+            name: item.fnName,
+            args: item.fnArgs,
+            result: msgObj.content,
+            ok: !isSubagentFailedResult(msgObj.content)
+          });
+        }
       }
     }
 

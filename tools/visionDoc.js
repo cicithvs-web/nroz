@@ -22,21 +22,73 @@ const MIME_BY_EXT = {
   ".gif": "image/gif"
 };
 
-function getActiveLlm(context = {}) {
-  let activeClient = context.client || null;
-  let activeModel = context.model || null;
+const VISION_COMPRESS_MIN_BYTES = Number(process.env.VISION_COMPRESS_MIN_BYTES) || 150 * 1024;
+const VISION_MAX_DIM = Math.max(512, Number(process.env.VISION_MAX_DIM) || 1280);
+const VISION_JPEG_QUALITY = Math.max(50, Math.min(95, Number(process.env.VISION_JPEG_QUALITY) || 82));
+const VISION_TIMEOUT_MS = Math.max(10_000, Number(process.env.VISION_TIMEOUT_MS) || 30_000);
+
+const PYTHON_VISION_COMPRESS = `
+import sys, io
+from PIL import Image
+raw = sys.stdin.buffer.read()
+max_dim = int(sys.argv[1])
+qual = int(sys.argv[2])
+im = Image.open(io.BytesIO(raw))
+if getattr(im, "n_frames", 1) > 1:
+    im.seek(0)
+if max(im.size) > max_dim:
+    im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+    bg = Image.new("RGB", im.size, (255, 255, 255))
+    rgba = im.convert("RGBA")
+    bg.paste(rgba, mask=rgba.split()[-1])
+    im = bg
+elif im.mode != "RGB":
+    im = im.convert("RGB")
+out = io.BytesIO()
+im.save(out, format="JPEG", quality=qual, optimize=True)
+sys.stdout.buffer.write(out.getvalue())
+`;
+
+/**
+ * Mengompresi & mengecilkan gambar screenshot berukuran besar (>150 KB) menjadi JPEG ringan
+ * (maks 1280px, kualitas 82) sebelum base64 agar payload Vision turun 4-8x dan tidak mudah timeout.
+ */
+function compressImageForVision(imgBuffer, mime, { minBytes = VISION_COMPRESS_MIN_BYTES, maxDim = VISION_MAX_DIM, quality = VISION_JPEG_QUALITY } = {}) {
+  if (!Buffer.isBuffer(imgBuffer) || imgBuffer.length <= minBytes || mime === "image/gif") {
+    return { buffer: imgBuffer, mime, compressed: false };
+  }
   try {
-    const { getClient, getConfig, getClientForModel } = require("../bot/config");
-    activeModel = activeModel || getConfig()?.model;
-    if (typeof getClientForModel === "function" && activeModel) {
-      const resolved = getClientForModel(activeModel, activeClient || getClient());
-      activeClient = resolved.client;
-      activeModel = resolved.target.modelName || activeModel;
-    } else {
-      activeClient = activeClient || getClient();
+    const out = execFileSync("python3", ["-c", PYTHON_VISION_COMPRESS, String(maxDim), String(quality)], {
+      input: imgBuffer,
+      maxBuffer: 10 * 1024 * 1024,
+      timeout: 8_000,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+    if (Buffer.isBuffer(out) && out.length > 0 && out.length < imgBuffer.length) {
+      return { buffer: out, mime: "image/jpeg", compressed: true, origBytes: imgBuffer.length, newBytes: out.length };
     }
   } catch (_) {}
-  return { activeClient, activeModel };
+  return { buffer: imgBuffer, mime, compressed: false };
+}
+
+function getActiveLlm(context = {}) {
+  let activeClient = context.client || null;
+  const envVisionModel = (process.env.VISION_MODEL || "").trim();
+  let activeModel = envVisionModel || context.model || null;
+  let createWithRetry = null;
+  try {
+    const cfgMod = require("../bot/config");
+    createWithRetry = cfgMod.createChatCompletionWithRetry || null;
+    activeModel = activeModel || cfgMod.getConfig()?.model;
+    if (typeof cfgMod.getClientForModel === "function" && activeModel) {
+      const resolved = cfgMod.getClientForModel(activeModel, activeClient || cfgMod.getClient());
+      activeClient = resolved.client;
+    } else {
+      activeClient = activeClient || cfgMod.getClient();
+    }
+  } catch (_) {}
+  return { activeClient, activeModel, createWithRetry };
 }
 
 /** Render satu halaman PDF menjadi buffer PNG menggunakan `pdftoppm` (poppler-utils). */
@@ -102,7 +154,11 @@ async function toolVisionAnalyze(args = {}) {
     return `❌ Gagal menyiapkan gambar dari ${rawPath}: ${err.message}`;
   }
 
-  const { activeClient, activeModel } = getActiveLlm(args);
+  const prepared = compressImageForVision(imgBuffer, mime);
+  const sendBuf = prepared.buffer;
+  const sendMime = prepared.mime;
+
+  const { activeClient, activeModel, createWithRetry } = getActiveLlm(args);
   if (!activeClient || !activeModel) {
     return "❌ Client/model LLM belum dikonfigurasi untuk analisis Vision.";
   }
@@ -111,26 +167,37 @@ async function toolVisionAnalyze(args = {}) {
     String(args.question || args.prompt || "").trim() ||
     "Periksa gambar ini secara teliti: deskripsikan isi utamanya, baca teks/angka penting yang terlihat, dan sebutkan jika ada cacat visual (teks terpotong, tumpang tindih, kontras buruk, atau elemen rusak).";
 
-  try {
-    const res = await activeClient.chat.completions.create(
+  const payload = {
+    model: activeModel,
+    messages: [
       {
-        model: activeModel,
-        messages: [
+        role: "user",
+        content: [
+          { type: "text", text: question },
           {
-            role: "user",
-            content: [
-              { type: "text", text: question },
-              {
-                type: "image_url",
-                image_url: { url: `data:${mime};base64,${imgBuffer.toString("base64")}` }
-              }
-            ]
+            type: "image_url",
+            image_url: { url: `data:${sendMime};base64,${sendBuf.toString("base64")}` }
           }
-        ],
-        stream: false
-      },
-      { timeout: 45_000, maxRetries: 1, sessionId }
-    );
+        ]
+      }
+    ],
+    stream: false
+  };
+
+  try {
+    const useCascade = typeof createWithRetry === "function" && !args._skipCascadeForTest;
+    const res = useCascade
+      ? await createWithRetry(activeClient, payload, {
+          maxAttempts: 2,
+          baseDelayMs: 800,
+          label: "Vision",
+          reqOpts: { timeout: VISION_TIMEOUT_MS, sessionId }
+        })
+      : await activeClient.chat.completions.create(payload, {
+          timeout: VISION_TIMEOUT_MS,
+          maxRetries: 1,
+          sessionId
+        });
     const analysis = res?.choices?.[0]?.message?.content?.trim();
     if (!analysis) return "⚠️ Model tidak mengembalikan deskripsi visual.";
     return `👁️ **[Hasil Analisis Visual: ${sourceLabel}]**\n\n${analysis}`;
@@ -309,5 +376,9 @@ async function toolExtractDocument(args = {}) {
 module.exports = {
   toolVisionAnalyze,
   toolExtractDocument,
-  renderPdfPageToPng
+  renderPdfPageToPng,
+  compressImageForVision,
+  VISION_COMPRESS_MIN_BYTES,
+  VISION_MAX_DIM,
+  VISION_TIMEOUT_MS
 };
