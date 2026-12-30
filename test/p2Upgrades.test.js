@@ -10,6 +10,7 @@ const { toolCodeIntel } = require("../tools/codeIntel");
 const { executeTool } = require("../agentTools");
 const {
   detectMassWorkspaceWipe,
+  detectPkillSelfMatch,
   setSessionApprovalMode,
   clearSessionApprovals,
   registerPreToolHook,
@@ -449,5 +450,91 @@ test("Menu setMyCommands mendaftarkan /approval & /canceltask dengan format vali
   for (const item of OWNER_COMMANDS) {
     assert.match(item.command, /^[a-z0-9_]{1,32}$/, `Nama command Telegram tidak valid: ${item.command}`);
     assert.ok(item.description && item.description.length <= 256, `Deskripsi terlalu panjang: ${item.command}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. Shell Self-Kill Guard (`pkill -f` di SSH / subshell / wrapper sandbox)
+// ---------------------------------------------------------------------------
+
+test("Shell Self-Kill Guard: menangkap pkill -f bunuh diri di SSH, subshell, & wrapper sandbox tanpa false positive", async () => {
+  const sid = `test_pkill_guard_${process.pid}_${Date.now()}`;
+
+  // 1. Insiden nyata sesi 6110457883 (`bg238.sh`): pkill -f di dalam sshpass + ssh inline
+  const realBg238Cmd =
+    `export SSHPASS='dummy'; sshpass -e ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 33575 root@example.com ` +
+    `'/root/start-userbot.sh; sleep 2; echo "=== test ==="; pkill -f "userbot-m/start.js"; sleep 8; pm2 list | tail -6' 2>&1 | tail -25`;
+  const hitBg238 = detectPkillSelfMatch(realBg238Cmd);
+  assert.ok(hitBg238, "Harus menangkap pkill -f di inline SSH");
+  assert.equal(hitBg238.pattern, "userbot-m/start.js");
+  assert.equal(hitBg238.suggestedPattern, "[u]serbot-m/start.js");
+
+  // 2. Perbaikan pola bracket (`[u]serbot-m/start.js` & `star[t].js`) -> LOLOS
+  assert.equal(
+    detectPkillSelfMatch(
+      `sshpass -e ssh -p 33575 root@example.com '/root/start-userbot.sh; pkill -f "[u]serbot-m/start.js"; sleep 8; pm2 list'`
+    ),
+    null
+  );
+  assert.equal(
+    detectPkillSelfMatch(
+      `ssh root@example.com '/root/start-userbot.sh; pkill -f "userbot-m/star[t].js"; pm2 list'`
+    ),
+    null
+  );
+
+  // 3. Kasus halus: bahkan dengan bracket, pola tetap cocok dengan bagian lain perintah yang sama (`cd /root/userbot-m`)
+  const hitCollision = detectPkillSelfMatch(`ssh root@example.com 'cd /root/userbot-m && pkill -f "[u]serbot-m"'`);
+  assert.ok(hitCollision, "Harus menangkap tabrakan dengan segmen lain dalam cmdline SSH yang sama");
+  assert.equal(hitCollision.suggestedPattern, null, "Bracket tidak bisa menyelamatkan tabrakan segmen lain");
+  assert.match(hitCollision.reason, /bagian lain perintah yang sama/);
+
+  // 4. Anchor `^node` (aman di `bash -c`) vs `^bash` (bunuh diri)
+  assert.equal(detectPkillSelfMatch(`ssh root@example.com 'pkill -f "^node /root/userbot-m/start.js"'`), null);
+  assert.ok(detectPkillSelfMatch(`ssh root@example.com 'pkill -f "^bash"'`));
+
+  // 5. Variasi flag & pembungkus: -9f, --full, -fu, bash -c, sh -c, su -c, docker exec, eval, $(...), variabel inline, alternasi `|`
+  assert.ok(detectPkillSelfMatch(`bash -c 'pkill -9f "node server.js"; echo done'`));
+  assert.ok(detectPkillSelfMatch(`timeout 30 sh -c "pkill --full 'worker.py'"`));
+  assert.ok(detectPkillSelfMatch(`docker exec -it web sh -c 'pkill -fu root "uvicorn"'`));
+  assert.ok(detectPkillSelfMatch(`su - root -c 'pkill -ef "celery"'`));
+  assert.ok(detectPkillSelfMatch(`ssh root@example.com 'APP=start.js; pkill -f "$APP"'`));
+  assert.ok(detectPkillSelfMatch(`ssh root@example.com 'eval "pkill -f mybot.py"'`));
+  assert.ok(detectPkillSelfMatch(`ssh root@example.com 'RES=$(pkill -f "mybot.py" 2>&1)'`));
+
+  const hitAlt = detectPkillSelfMatch(`ssh root@example.com 'pkill -f "app.py|bot.py"'`);
+  assert.ok(hitAlt);
+  assert.equal(hitAlt.suggestedPattern, "[a]pp.py|[b]ot.py");
+  assert.equal(detectPkillSelfMatch(`ssh root@example.com 'pkill -f "[a]pp.py|[b]ot.py"'`), null);
+
+  // 6. Perintah langsung di sandbox (non-inline): proses normal aman, pola yang kena wrapper sandbox diblokir
+  assert.equal(detectPkillSelfMatch(`pkill -f "node /workspace/work/app/server.js"`), null);
+  assert.equal(detectPkillSelfMatch(`pkill -f "userbot-m/start.js"`), null);
+  assert.equal(detectPkillSelfMatch(`pkill -x node`), null);
+  assert.equal(detectPkillSelfMatch(`pkill -9 -P 1234 -f "bash"`), null);
+  assert.ok(detectPkillSelfMatch(`pkill -f "bash"`));
+  assert.ok(detectPkillSelfMatch(`pkill -f "/workspace"`));
+  assert.ok(detectPkillSelfMatch(`pkill -f "\\.sh"`));
+  assert.ok(detectPkillSelfMatch(`pkill -f ".*"`));
+
+  // 7. Zero false positive: heredoc penulisan file, echo, grep, komentar, & pkill -x -f exact
+  assert.equal(detectPkillSelfMatch(`grep -rn 'pkill -f "userbot-m/start.js"' /workspace/work`), null);
+  assert.equal(detectPkillSelfMatch(`echo 'ssh root@host "pkill -f start.js"'`), null);
+  assert.equal(detectPkillSelfMatch(`# ssh root@host 'pkill -f "userbot-m/start.js"'\necho ok`), null);
+  assert.equal(
+    detectPkillSelfMatch(`cat << 'EOF' > /root/restart.sh\n#!/usr/bin/env bash\npkill -f "userbot-m/start.js"\nEOF`),
+    null
+  );
+  assert.equal(detectPkillSelfMatch(`ssh root@example.com 'pkill -x -f "userbot-m/start.js"'`), null);
+  assert.equal(detectPkillSelfMatch(`ssh root@example.com bash -s << 'EOF'\npkill -f "userbot-m/start.js"\nEOF`), null);
+
+  // 8. Integrasi penuh via `executeTool("bash", ...)` bahkan saat `/approval off`
+  try {
+    setSessionApprovalMode(sid, "off");
+    const blocked = await executeTool("bash", { command: realBg238Cmd }, { sessionId: sid });
+    assert.match(blocked, /Shell Self-Kill Guard — pkill_f_self_match/);
+    assert.match(blocked, /\[u\]serbot-m\/start\.js/);
+  } finally {
+    setSessionApprovalMode(sid, "reset");
   }
 });
